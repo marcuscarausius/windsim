@@ -1,0 +1,1936 @@
+/**
+ * CPU Reference Solver for WindSim's 8-Level Hybrid Sigma-P Hydrostatic Primitive
+ * Equations (HPE) Global NWP Model on an Equiangular Cubed Sphere.
+ *
+ * Uses identical Float32Array memory layouts as the WGSL WebGPU compute solver so
+ * both solvers can be benchmarked and verified side-by-side with exact parity.
+ *
+ * Dynamical core:
+ *   - 3D tangent-plane Cartesian velocity (vx, vy, vz) with exact geodesic parallel transport
+ *   - Simmons-Burridge hydrostatic integration with isothermal reference-state splitting (f32-safe)
+ *   - Exact 2nd-order WLS tangent gradients + Venkatakrishnan / Barth-Jespersen TVD limiters
+ *   - Symmetric Rhie-Chow face velocity + conservative finite-volume advection
+ *   - Unsplit 3-stage SSP-RK3 time integration + conservative biharmonic hyperdiffusion (nabla^4)
+ *
+ * Column physics (operator-split every physicsInterval dynamics steps):
+ *   - Exact orbital + 24-hour rotating-sun (or diurnal-mean) insolation
+ *   - Frierson (2006) 2-stream gray SW/LW radiation with cloud & water-vapor greenhouse
+ *   - Stability-dependent bulk aerodynamic surface fluxes + implicit Thomas-algorithm vertical PBL
+ *   - Large-scale saturation condensation + Simplified Betts-Miller (SBM) moist convection
+ *   - Native parcel CAPE, CIN, deep shear, and parameterized thunderstorm / squall intensity
+ *   - Interactive slab ocean (with ocean-only horizontal heat diffusion) + land soil moisture bucket
+ */
+
+import {
+  CELL_GEOM_FLOATS,
+  CubedSphereGrid,
+  EDGE_GEOM_FLOATS,
+} from './cubedSphere';
+import {
+  CP_DRY,
+  CP_WATER,
+  EPS_VAPOR,
+  GRAVITY,
+  HYBRID_A,
+  HYBRID_B,
+  KAPPA,
+  L_VAPOR,
+  NUM_LEVELS,
+  P_REF,
+  P_SEA_LEVEL,
+  PlanetParams,
+  RHO_WATER,
+  R_DRY,
+  R_VAPOR,
+  STEFAN_BOLTZMANN,
+  T_REF,
+  computeSunDirection,
+  recommendedDynamicsDt,
+} from './planetConfig';
+
+/** 3D cell stride: 2 x vec4<f32> = 8 floats: [vx, vy, vz, theta, q, phiPrime, omega, cloud] */
+export const STATE3D_FLOATS = 8;
+/** 2D surface stride: 1 x vec4<f32> = 4 floats: [ps, Ts, ws, precipRate] */
+export const SURF2D_FLOATS = 4;
+/** 2D diagnostics stride: 4 x vec4<f32> = 16 floats */
+export const DIAG2D_FLOATS = 16;
+/**
+ * Diagnostic layout per 2D cell (16 floats = 4 x vec4):
+ *   vec0: [u10_vx, u10_vy, u10_vz, mslpPa]
+ *   vec1: [cape, cin, stormIdx, precipMmDay]
+ *   vec2: [cloudFrac, deepShear, v500Mag, omega700]
+ *   vec3: [t2mK, insolationWm2, gustBoostMs, pTendPaHr]
+ */
+
+/** Per-3D-cell gradient buffer stride: 6 x vec4<f32> = 24 floats */
+export const GRAD3D_FLOATS = 24;
+/**
+ * Gradient layout per 3D cell:
+ *   0..3:  [pgfX, pgfY, pgfZ, TvPrime]
+ *   4..7:  [gThetaX, gThetaY, gThetaZ, pMid]
+ *   8..11: [gQX, gQY, gQZ, dp]
+ *  12..15: [gVxX, gVxY, gVxZ, 0]
+ *  16..19: [gVyX, gVyY, gVyZ, 0]
+ *  20..23: [gVzX, gVzY, gVzZ, 0]
+ */
+
+export interface NwpOptions {
+  /** Override dynamics timestep (s); default uses recommendedDynamicsDt(grid.N, params.radiusM) */
+  dtDyn?: number;
+  /** Number of dynamics steps between column physics passes (default 3) */
+  physicsInterval?: number;
+  /** Enable full column physics (set false for dry dynamical-core benchmarks) */
+  enablePhysics?: boolean;
+  /** Enable biharmonic hyperdiffusion (default true) */
+  enableHyperdiff?: boolean;
+  /** e-folding damping timescale at 2*dx (seconds, default 21600 = 6 hr) */
+  hyperdiffTauSec?: number;
+}
+
+export interface GlobalDiagnosticsSummary {
+  simTimeSec: number;
+  dayOfYear: number;
+  hourOfDay: number;
+  declDeg: number;
+  totalMassKg: number;
+  minMslpHpa: number;
+  maxMslpHpa: number;
+  maxWind10Kt: number;
+  meanTemp2mC: number;
+  maxCape: number;
+  itczLatDeg: number;
+  meanTradeU10Ms: number;
+  meanMidLatU10Ms: number;
+  hasNonFinite: boolean;
+}
+
+/** Bolton (1980) saturation vapor pressure (Pa) */
+export function saturationVaporPressurePa(TK: number): number {
+  const Tc = Math.max(-80.0, Math.min(60.0, TK - 273.15));
+  return 611.2 * Math.exp((17.67 * Tc) / (Tc + 243.5));
+}
+
+/** Saturation specific humidity q_sat (kg/kg) */
+export function saturationSpecificHumidity(TK: number, pPa: number): number {
+  const es = Math.min(0.5 * pPa, saturationVaporPressurePa(TK));
+  return (EPS_VAPOR * es) / Math.max(1.0, pPa - (1.0 - EPS_VAPOR) * es);
+}
+
+/**
+ * Exact Simmons-Burridge full-level pressure p_k, layer thickness dp_k, and alpha_k
+ * guaranteeing exact algebraic consistency with isothermal hydrostatic reference splitting.
+ */
+export function levelPressureGeometry(
+  ps: number,
+  k: number,
+): { pTop: number; pBot: number; dp: number; alpha: number; pMid: number } {
+  const pTop = HYBRID_A[k] * P_REF + HYBRID_B[k] * ps;
+  const pBot = HYBRID_A[k + 1] * P_REF + HYBRID_B[k + 1] * ps;
+  const dp = Math.max(10.0, pBot - pTop);
+  const lnRatio = Math.log(pBot / Math.max(1.0, pTop));
+  const alpha = Math.max(1e-4, Math.min(0.99, 1.0 - (pTop / dp) * lnRatio));
+  const pMid = pBot * Math.exp(-alpha);
+  return { pTop, pBot, dp, alpha, pMid };
+}
+
+/** Smooth Venkatakrishnan limiter for non-chattering 2nd-order TVD reconstruction */
+function venkatLimiter(deltaMax: number, deltaMin: number, deltaFace: number, epsSq: number): number {
+  if (deltaFace > 1e-12) {
+    const a = Math.max(0.0, deltaMax);
+    const b = deltaFace;
+    const num = a * a + 2.0 * a * b + epsSq;
+    const den = a * a + 2.0 * b * b + a * b + epsSq;
+    return Math.max(0.0, Math.min(1.0, num / den));
+  }
+  if (deltaFace < -1e-12) {
+    const a = Math.max(0.0, -deltaMin);
+    const b = -deltaFace;
+    const num = a * a + 2.0 * a * b + epsSq;
+    const den = a * a + 2.0 * b * b + a * b + epsSq;
+    return Math.max(0.0, Math.min(1.0, num / den));
+  }
+  return 1.0;
+}
+
+/** Strict Barth-Jespersen limiter (guarantees monotonicity and q >= 0) */
+function barthLimiter(deltaMax: number, deltaMin: number, deltaFace: number): number {
+  if (deltaFace > 1e-12) {
+    return Math.min(1.0, Math.max(0.0, deltaMax / deltaFace));
+  }
+  if (deltaFace < -1e-12) {
+    return Math.min(1.0, Math.max(0.0, deltaMin / deltaFace));
+  }
+  return 1.0;
+}
+
+export class NwpCpuSolver {
+  public readonly grid: CubedSphereGrid;
+  public params: PlanetParams;
+  public readonly dtDyn: number;
+  public readonly physicsInterval: number;
+  public enablePhysics: boolean;
+  public enableHyperdiff: boolean;
+  public readonly nu4: number;
+
+  public simTimeSec = 0;
+  public stepCount = 0;
+
+  /**
+   * Pooled state arrays mirroring GPU statePool / surfPool:
+   *   slot 0: active state (u0)
+   *   slot 1: RK3 stage 1 (u1)
+   *   slot 2: RK3 stage 2 (u2)
+   *   slot 3: Laplacian scratch
+   */
+  public readonly state3dSlots: Float32Array[];
+  public readonly surf2dSlots: Float32Array[];
+  public readonly grad3d: Float32Array;
+  public readonly diag2d: Float32Array;
+
+  /** Previous-hour surface pressure snapshot for barometer tendency (Pa/hr) */
+  private readonly prevPs: Float32Array;
+  private prevPsTimeSec = 0;
+  /** Scratch for ocean-only horizontal heat diffusion */
+  private readonly oceanTempScratch: Float32Array;
+
+  constructor(grid: CubedSphereGrid, params: PlanetParams, opts: NwpOptions = {}) {
+    this.grid = grid;
+    this.params = { ...params };
+    this.dtDyn = opts.dtDyn ?? recommendedDynamicsDt(grid.N, params.radiusM);
+    this.physicsInterval = Math.max(1, opts.physicsInterval ?? 3);
+    this.enablePhysics = opts.enablePhysics ?? true;
+    this.enableHyperdiff = opts.enableHyperdiff ?? true;
+
+    const tau2dx = opts.hyperdiffTauSec ?? 36000.0; // 10 hours at 2*dx (crisper baroclinic eddies)
+    const dx4 = Math.pow(grid.meanDxM, 4);
+    // 2D biharmonic max eigenvalue is 64 / dx_min^4
+    const maxStableNu4 = (0.18 * Math.pow(grid.minDxM, 4)) / (64.0 * this.dtDyn);
+    this.nu4 = Math.min(maxStableNu4, dx4 / (64.0 * tau2dx));
+
+    const n3 = grid.numCells * NUM_LEVELS * STATE3D_FLOATS;
+    const n2 = grid.numCells * SURF2D_FLOATS;
+    this.state3dSlots = [
+      new Float32Array(n3),
+      new Float32Array(n3),
+      new Float32Array(n3),
+      new Float32Array(n3),
+    ];
+    this.surf2dSlots = [
+      new Float32Array(n2),
+      new Float32Array(n2),
+      new Float32Array(n2),
+    ];
+    this.grad3d = new Float32Array(grid.numCells * NUM_LEVELS * GRAD3D_FLOATS);
+    this.diag2d = new Float32Array(grid.numCells * DIAG2D_FLOATS);
+    this.prevPs = new Float32Array(grid.numCells);
+    this.oceanTempScratch = new Float32Array(grid.numCells);
+
+    this.initRealisticClimate();
+  }
+
+  public get state3d(): Float32Array {
+    return this.state3dSlots[0];
+  }
+
+  public get surf2d(): Float32Array {
+    return this.surf2dSlots[0];
+  }
+
+  /**
+   * Initialize an exact isothermal resting atmosphere over any topography
+   * (used to verify exact lake-at-rest and zero mountain PGF error).
+   */
+  public initIsothermalRest(Tiso = T_REF): void {
+    const { numCells, cellGeom } = this.grid;
+    const s3 = this.state3dSlots[0];
+    const s2 = this.surf2dSlots[0];
+    s3.fill(0);
+    s2.fill(0);
+    this.diag2d.fill(0);
+    this.simTimeSec = 0;
+    this.stepCount = 0;
+    this.prevPsTimeSec = 0;
+
+    for (let c = 0; c < numCells; c++) {
+      const elev = cellGeom[c * CELL_GEOM_FLOATS + 12];
+      const ps = P_SEA_LEVEL * Math.exp((-GRAVITY * elev) / (R_DRY * Tiso));
+      s2[c * SURF2D_FLOATS + 0] = ps;
+      s2[c * SURF2D_FLOATS + 1] = Tiso;
+      s2[c * SURF2D_FLOATS + 2] = 0.05;
+      s2[c * SURF2D_FLOATS + 3] = 0.0;
+      this.prevPs[c] = ps;
+
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const { pMid } = levelPressureGeometry(ps, k);
+        const theta = Tiso * Math.pow(P_REF / pMid, KAPPA);
+        const idx = (c * NUM_LEVELS + k) * STATE3D_FLOATS;
+        s3[idx + 0] = 0;
+        s3[idx + 1] = 0;
+        s3[idx + 2] = 0;
+        s3[idx + 3] = theta;
+        s3[idx + 4] = 0;
+      }
+    }
+    this.computeHydrostatic(0);
+    this.updateDiagnostics();
+  }
+
+  /**
+   * Initialize Jablonowski & Williamson (2006) baroclinic wave benchmark:
+   * analytically balanced mid-latitude zonal jets + localized Gaussian wind perturbation
+   * that grows spontaneously into strong cyclonic low-pressure systems over days 4-10.
+   */
+  public initBaroclinicWaveTest(perturbAmp = 1.0): void {
+    const { numCells, cellGeom, latRad, lonRad } = this.grid;
+    const s3 = this.state3dSlots[0];
+    const s2 = this.surf2dSlots[0];
+    s3.fill(0);
+    s2.fill(0);
+    this.diag2d.fill(0);
+    this.simTimeSec = 0;
+    this.stepCount = 0;
+    this.prevPsTimeSec = 0;
+
+    const u0 = 35.0; // m/s jet peak
+    const T0 = 288.0;
+    const gamma = 0.005; // K/m lapse rate
+    const dT = 4.8e5; // empirical stratospheric temperature jump
+    const eta0 = 0.252;
+    const etaT = 0.2;
+    const omega = (2.0 * Math.PI) / this.params.dayLengthSec;
+    const a = this.params.radiusM;
+    const lonC = Math.PI / 9.0; // 20 deg E
+    const latC = (2.0 * Math.PI) / 9.0; // 40 deg N
+    const etaSfc = 1.0;
+    const cosEtaVs = Math.cos((etaSfc - eta0) * (Math.PI * 0.5));
+    const u0Sfc = u0 * Math.pow(cosEtaVs, 1.5);
+
+    for (let c = 0; c < numCells; c++) {
+      const base = c * CELL_GEOM_FLOATS;
+      const ex = cellGeom[base + 4];
+      const ey = cellGeom[base + 5];
+      const ez = cellGeom[base + 6];
+      const lat = latRad[c];
+      const lon = lonRad[c];
+      const sinLat = Math.sin(lat);
+      const cosLat = Math.cos(lat);
+      const sin2Lat = Math.sin(2.0 * lat);
+
+      // Exact Jablonowski-Williamson (2006) Eq. (7) balanced surface geopotential Phi_s(lat),
+      // encoded via hydrostatically equivalent surface pressure on a flat sphere (elev = 0)
+      const fs1 =
+        (-2.0 * Math.pow(sinLat, 6) * (cosLat * cosLat + 1.0 / 3.0) + 10.0 / 63.0) * u0Sfc;
+      const fs2 =
+        ((8.0 / 5.0) * Math.pow(cosLat, 3) * (sinLat * sinLat + 2.0 / 3.0) - Math.PI / 4.0) *
+        a *
+        omega;
+      const phiSfcBalanced = u0Sfc * (fs1 + fs2);
+      const ps = P_REF * Math.exp(phiSfcBalanced / (R_DRY * T0));
+      s2[c * SURF2D_FLOATS + 0] = ps;
+      s2[c * SURF2D_FLOATS + 1] = T0;
+      s2[c * SURF2D_FLOATS + 2] = 0.05;
+      s2[c * SURF2D_FLOATS + 3] = 0.0;
+      this.prevPs[c] = ps;
+
+      // Great-circle distance to perturbation center (lonC, latC)
+      const cosDist = Math.max(
+        -1,
+        Math.min(1, Math.sin(latC) * sinLat + Math.cos(latC) * cosLat * Math.cos(lon - lonC)),
+      );
+      const rDist = Math.acos(cosDist);
+      const uPert = perturbAmp * Math.exp(-Math.pow(rDist / 0.1, 2));
+
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const { pMid } = levelPressureGeometry(ps, k);
+        const eta = pMid / P_REF;
+        const etaV = (eta - eta0) * (Math.PI * 0.5);
+        const cosEtaV = Math.cos(etaV);
+        const sinEtaV = Math.sin(etaV);
+
+        // Balanced zonal wind u(lat, eta)
+        const uZonal = u0 * Math.pow(cosEtaV, 1.5) * sin2Lat * sin2Lat + uPert;
+
+        // Horizontal-mean temperature T_mean(eta)
+        let tMean = T0 * Math.pow(eta, (R_DRY * gamma) / GRAVITY);
+        if (eta < etaT) {
+          tMean += dT * Math.pow(etaT - eta, 5);
+        }
+
+        // Meridional balanced temperature perturbation from thermal wind
+        const f1 =
+          (-2.0 * Math.pow(sinLat, 6) * (cosLat * cosLat + 1.0 / 3.0) + 10.0 / 63.0) *
+          2.0 *
+          u0 *
+          Math.pow(cosEtaV, 1.5);
+        const f2 =
+          ((8.0 / 5.0) * Math.pow(cosLat, 3) * (sinLat * sinLat + 2.0 / 3.0) - Math.PI / 4.0) *
+          a *
+          omega;
+        const T =
+          tMean +
+          0.75 *
+            ((eta * Math.PI * u0) / R_DRY) *
+            sinEtaV *
+            Math.sqrt(Math.max(0, cosEtaV)) *
+            (f1 + f2);
+
+        const theta = Math.max(180.0, T) * Math.pow(P_REF / pMid, KAPPA);
+        const idx = (c * NUM_LEVELS + k) * STATE3D_FLOATS;
+        s3[idx + 0] = uZonal * ex;
+        s3[idx + 1] = uZonal * ey;
+        s3[idx + 2] = uZonal * ez;
+        s3[idx + 3] = theta;
+        s3[idx + 4] = 0.0; // dry test
+      }
+    }
+
+    this.computeHydrostatic(0);
+    this.updateDiagnostics();
+  }
+
+  /**
+   * Warm-start realistic moist planetary climate close to radiative-convective
+   * and thermal-wind equilibrium, seeded with subtle mid-latitude baroclinic waves
+   * so trade winds, ITCZ, and low-pressure cyclones appear rapidly.
+   */
+  public initRealisticClimate(): void {
+    const { numCells, cellGeom, latRad, lonRad } = this.grid;
+    const s3 = this.state3dSlots[0];
+    const s2 = this.surf2dSlots[0];
+    s3.fill(0);
+    s2.fill(0);
+    this.diag2d.fill(0);
+    this.simTimeSec = 0;
+    this.stepCount = 0;
+    this.prevPsTimeSec = 0;
+
+    const sun = computeSunDirection(0, this.params);
+    const thermalEqLat = sun.declRad * 0.45;
+
+    for (let c = 0; c < numCells; c++) {
+      const base = c * CELL_GEOM_FLOATS;
+      const ex = cellGeom[base + 4];
+      const ey = cellGeom[base + 5];
+      const ez = cellGeom[base + 6];
+      const elev = cellGeom[base + 12];
+      const landFrac = cellGeom[base + 13];
+      const lat = latRad[c];
+      const lon = lonRad[c];
+
+      // Realistic equator-to-pole surface temperature profile (~30 C equator, ~-18 C poles)
+      const dLat = lat - thermalEqLat;
+      const cosL = Math.cos(Math.max(-Math.PI * 0.5, Math.min(Math.PI * 0.5, dLat)));
+      const tSea = 254.0 + 48.5 * Math.pow(Math.max(0, cosL), 1.45);
+      const tSfc = Math.max(232.0, tSea - 0.0062 * elev);
+
+      // Hydrostatic surface pressure with realistic Equatorial Trough, Subtropical Highs (~30 deg),
+      // and Subpolar Lows (~60 deg)
+      const absL = Math.abs(lat);
+      const subTropHi = 950.0 * Math.exp(-Math.pow((absL - 0.54) / 0.22, 2));
+      const subPolLo = -1400.0 * Math.exp(-Math.pow((absL - 1.05) / 0.24, 2));
+      const eqTrough = -550.0 * Math.exp(-Math.pow((lat - thermalEqLat) / 0.20, 2));
+      const beltP = subTropHi + subPolLo + eqTrough;
+      // Planetary baroclinic wave seed in mid-latitudes so cyclones spin up promptly
+      const midEnv = Math.exp(-Math.pow((absL - 0.78) / 0.26, 2));
+      const waveSeed =
+        midEnv *
+        (320.0 * Math.sin(4.0 * lon + 1.5 * lat) +
+          240.0 * Math.cos(6.0 * lon - 2.0 * lat) +
+          180.0 * Math.sin(5.0 * lon + 0.7));
+      const mslp = P_SEA_LEVEL + beltP + waveSeed;
+      const tMeanCol = Math.max(230.0, tSfc + 0.0031 * elev);
+      const ps = mslp * Math.exp((-GRAVITY * elev) / (R_DRY * tMeanCol));
+
+      s2[c * SURF2D_FLOATS + 0] = ps;
+      s2[c * SURF2D_FLOATS + 1] = tSfc;
+      // Initial land moisture wetter in tropics/mid-latitudes, drier in subtropics
+      const subtropDry = 1.0 - 0.65 * Math.exp(-Math.pow((absL - 0.44) / 0.22, 2));
+      s2[c * SURF2D_FLOATS + 2] = landFrac > 0.5 ? 0.07 * subtropDry : 0.15;
+      s2[c * SURF2D_FLOATS + 3] = 0.0;
+      this.prevPs[c] = ps;
+
+      // Vertical profile: realistic lapse rate, moist PBL, strong thermal-wind jet + trades/westerlies
+      const sin2Lat = Math.sin(2.0 * lat);
+      const tradeEnv = Math.exp(-Math.pow((absL - 0.28) / 0.20, 2));
+      const westEnv = Math.exp(-Math.pow((absL - 0.82) / 0.22, 2));
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const { pMid } = levelPressureGeometry(ps, k);
+        const sigma = pMid / ps;
+        // Tropospheric lapse rate ~6.5 K/km down to ~205 K tropopause
+        const zApprox = Math.max(0, -7800.0 * Math.log(Math.max(0.02, sigma)));
+        const tTropopause = 202.0 + 16.0 * Math.sin(lat) * Math.sin(lat);
+        const T = Math.max(tTropopause, tSfc - 0.0065 * zApprox);
+        const theta = T * Math.pow(P_REF / pMid, KAPPA);
+
+        // Initial specific humidity (~76% RH near surface decaying sharply aloft)
+        const rh = sigma > 0.25 ? (0.76 * Math.pow(sigma, 1.4)) * (0.65 + 0.35 * (1 - landFrac)) : 0.05;
+        const q = rh * saturationSpecificHumidity(T, pMid);
+
+        // Balanced initial zonal flow: 36 m/s upper jet + surface trades (-7 m/s) & westerlies (+7 m/s)
+        const jetProfile = Math.exp(-Math.pow((sigma - 0.24) / 0.26, 2));
+        const uJet = 36.0 * jetProfile * sin2Lat * sin2Lat;
+        const uSfcBelts = (-7.0 * tradeEnv + 7.5 * westEnv) * Math.pow(sigma, 1.2);
+        const uPert = 3.5 * midEnv * Math.sin(4.0 * lon + 1.0) * (1.0 - 0.4 * sigma);
+        const uTot = uJet + uSfcBelts + uPert;
+
+        const idx = (c * NUM_LEVELS + k) * STATE3D_FLOATS;
+        s3[idx + 0] = uTot * ex;
+        s3[idx + 1] = uTot * ey;
+        s3[idx + 2] = uTot * ez;
+        s3[idx + 3] = theta;
+        s3[idx + 4] = q;
+      }
+    }
+
+    this.computeHydrostatic(0);
+    this.updateDiagnostics();
+  }
+
+  /** Advance simulation by one full dynamics step (SSP-RK3 + optional hyperdiff + operator-split physics) */
+  public step(): void {
+    const dt = this.dtDyn;
+
+    // SSP-RK3 Stage 0: slot 0 -> slot 1 (u1 = u0 + dt * L(u0))
+    this.computeHydrostatic(0);
+    this.computeGradients(0);
+    this.computeFluxAndStage(0, 0, 1, 0, dt);
+
+    // SSP-RK3 Stage 1: slot 1 -> slot 2 (u2 = 0.75 u0 + 0.25 (u1 + dt * L(u1)))
+    this.computeHydrostatic(1);
+    this.computeGradients(1);
+    this.computeFluxAndStage(0, 1, 2, 1, dt);
+
+    // SSP-RK3 Stage 2: slot 2 -> slot 0 (u_new = (1/3) u0 + (2/3) (u2 + dt * L(u2)))
+    this.computeHydrostatic(2);
+    this.computeGradients(2);
+    this.computeFluxAndStage(0, 2, 0, 2, dt);
+
+    // Conservative biharmonic hyperdiffusion (nabla^4)
+    if (this.enableHyperdiff) {
+      this.applyHyperdiffusion(dt);
+    }
+
+    this.stepCount++;
+    this.simTimeSec += dt;
+
+    // Operator-split column physics every physicsInterval dynamics steps
+    if (this.enablePhysics && this.stepCount % this.physicsInterval === 0) {
+      this.stepColumnPhysics(dt * this.physicsInterval);
+    } else if (!this.enablePhysics) {
+      this.computeHydrostatic(0);
+      this.updateDiagnostics();
+    }
+
+    // Update barometer tendency snapshot every ~1 simulated hour
+    if (this.simTimeSec - this.prevPsTimeSec >= 3600.0) {
+      const s2 = this.surf2dSlots[0];
+      const dtHr = (this.simTimeSec - this.prevPsTimeSec) / 3600.0;
+      for (let c = 0; c < this.grid.numCells; c++) {
+        const ps = s2[c * SURF2D_FLOATS + 0];
+        this.diag2d[c * DIAG2D_FLOATS + 15] = (ps - this.prevPs[c]) / dtHr;
+        this.prevPs[c] = ps;
+      }
+      this.prevPsTimeSec = this.simTimeSec;
+    }
+  }
+
+  /** Step multiple dynamics steps */
+  public stepMany(numSteps: number): void {
+    for (let s = 0; s < numSteps; s++) {
+      this.step();
+    }
+  }
+
+  /**
+   * Pass A1: Exact Simmons-Burridge hydrostatic integration with isothermal reference splitting.
+   * Writes perturbation geopotential phiPrime into state3d[slot][idx + 5].
+   */
+  public computeHydrostatic(slot: number): void {
+    const { numCells, cellGeom } = this.grid;
+    const s3 = this.state3dSlots[slot];
+    const s2 = this.surf2dSlots[slot];
+
+    for (let c = 0; c < numCells; c++) {
+      const ps = s2[c * SURF2D_FLOATS + 0];
+      const elev = cellGeom[c * CELL_GEOM_FLOATS + 12];
+      // Surface perturbation geopotential: g*z_s - (-R_d * T_ref * ln(ps / P_REF))
+      let phiHalf = GRAVITY * elev + R_DRY * T_REF * Math.log(ps / P_REF);
+
+      for (let k = NUM_LEVELS - 1; k >= 0; k--) {
+        const idx = (c * NUM_LEVELS + k) * STATE3D_FLOATS;
+        const theta = s3[idx + 3];
+        const q = Math.max(0.0, s3[idx + 4]);
+        const { pTop, pBot, alpha, pMid } = levelPressureGeometry(ps, k);
+        const T = theta * Math.pow(pMid / P_REF, KAPPA);
+        const TvPrime = T * (1.0 + 0.608 * q) - T_REF;
+
+        const phiFull = phiHalf + alpha * R_DRY * TvPrime;
+        s3[idx + 5] = phiFull;
+        phiHalf += R_DRY * TvPrime * Math.log(pBot / Math.max(1.0, pTop));
+      }
+    }
+  }
+
+  /**
+   * Pass A2: Exact 2nd-order WLS tangent gradients, PGF, and Venkatakrishnan/Barth limiters.
+   */
+  public computeGradients(slot: number): void {
+    const { numCells, cellGeom, edgeGeom, neighborIdx } = this.grid;
+    const s3 = this.state3dSlots[slot];
+    const s2 = this.surf2dSlots[slot];
+    const grad = this.grad3d;
+
+    for (let c = 0; c < numCells; c++) {
+      const cBase = c * CELL_GEOM_FLOATS;
+      const rx = cellGeom[cBase + 0];
+      const ry = cellGeom[cBase + 1];
+      const rz = cellGeom[cBase + 2];
+      const psC = s2[c * SURF2D_FLOATS + 0];
+
+      const n0 = neighborIdx[c * 4 + 0];
+      const n1 = neighborIdx[c * 4 + 1];
+      const n2 = neighborIdx[c * 4 + 2];
+      const n3 = neighborIdx[c * 4 + 3];
+
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const idx = (c * NUM_LEVELS + k) * STATE3D_FLOATS;
+        const vxC = s3[idx + 0];
+        const vyC = s3[idx + 1];
+        const vzC = s3[idx + 2];
+        const thC = s3[idx + 3];
+        const qC = s3[idx + 4];
+        const phiC = s3[idx + 5];
+
+        const aTop = HYBRID_A[k];
+        const bTop = HYBRID_B[k];
+        const aBot = HYBRID_A[k + 1];
+        const bBot = HYBRID_B[k + 1];
+        const pTopC = aTop * P_REF + bTop * psC;
+        const pBotC = aBot * P_REF + bBot * psC;
+        const dp = Math.max(10.0, pBotC - pTopC);
+        const alphaC = Math.max(1e-4, Math.min(0.99, 1.0 - (pTopC / dp) * Math.log(pBotC / Math.max(1.0, pTopC))));
+        const pMid = pBotC * Math.exp(-alphaC);
+        const lnPC = Math.log(pMid);
+        const TC = thC * Math.pow(pMid / P_REF, KAPPA);
+        const TvPrime = TC * (1.0 + 0.608 * Math.max(0.0, qC)) - T_REF;
+
+        let gPhiX = 0; let gPhiY = 0; let gPhiZ = 0;
+        let gLnPX = 0; let gLnPY = 0; let gLnPZ = 0;
+        let gThX = 0; let gThY = 0; let gThZ = 0;
+        let gQX = 0; let gQY = 0; let gQZ = 0;
+        let gVxX = 0; let gVxY = 0; let gVxZ = 0;
+        let gVyX = 0; let gVyY = 0; let gVyZ = 0;
+        let gVzX = 0; let gVzY = 0; let gVzZ = 0;
+
+        let thMax = 0; let thMin = 0;
+        let qMax = 0; let qMin = 0;
+        let vxMax = 0; let vxMin = 0;
+        let vyMax = 0; let vyMin = 0;
+        let vzMax = 0; let vzMin = 0;
+
+        for (let d = 0; d < 4; d++) {
+          const nb = d === 0 ? n0 : d === 1 ? n1 : d === 2 ? n2 : n3;
+          const psNb = s2[nb * SURF2D_FLOATS + 0];
+          const wBase = cBase + 16 + d * 4;
+          const wx = cellGeom[wBase + 0];
+          const wy = cellGeom[wBase + 1];
+          const wz = cellGeom[wBase + 2];
+
+          const nbIdx = (nb * NUM_LEVELS + k) * STATE3D_FLOATS;
+          const nbBase = nb * CELL_GEOM_FLOATS;
+          const nrx = cellGeom[nbBase + 0];
+          const nry = cellGeom[nbBase + 1];
+          const nrz = cellGeom[nbBase + 2];
+
+          const pTopN = aTop * P_REF + bTop * psNb;
+          const pBotN = aBot * P_REF + bBot * psNb;
+          const dpN = Math.max(10.0, pBotN - pTopN);
+          const alphaN = Math.max(1e-4, Math.min(0.99, 1.0 - (pTopN / dpN) * Math.log(pBotN / Math.max(1.0, pTopN))));
+          const pMidN = pBotN * Math.exp(-alphaN);
+          const dPhi = s3[nbIdx + 5] - phiC;
+          const dLnP = Math.log(pMidN) - lnPC;
+          const dTh = s3[nbIdx + 3] - thC;
+          const dQ = s3[nbIdx + 4] - qC;
+
+          // Inline parallel transport from neighbor to cell c
+          const nvx = s3[nbIdx + 0];
+          const nvy = s3[nbIdx + 1];
+          const nvz = s3[nbIdx + 2];
+          const ptDen = 1.0 + nrx * rx + nry * ry + nrz * rz;
+          const ptFac = ptDen > 1e-12 ? (nvx * rx + nvy * ry + nvz * rz) / ptDen : 0.0;
+          const dVx = nvx - ptFac * (nrx + rx) - vxC;
+          const dVy = nvy - ptFac * (nry + ry) - vyC;
+          const dVz = nvz - ptFac * (nrz + rz) - vzC;
+
+          gPhiX += wx * dPhi; gPhiY += wy * dPhi; gPhiZ += wz * dPhi;
+          gLnPX += wx * dLnP; gLnPY += wy * dLnP; gLnPZ += wz * dLnP;
+          gThX += wx * dTh; gThY += wy * dTh; gThZ += wz * dTh;
+          gQX += wx * dQ; gQY += wy * dQ; gQZ += wz * dQ;
+          gVxX += wx * dVx; gVxY += wy * dVx; gVxZ += wz * dVx;
+          gVyX += wx * dVy; gVyY += wy * dVy; gVyZ += wz * dVy;
+          gVzX += wx * dVz; gVzY += wy * dVz; gVzZ += wz * dVz;
+
+          if (dTh > thMax) thMax = dTh;
+          if (dTh < thMin) thMin = dTh;
+          if (dQ > qMax) qMax = dQ;
+          if (dQ < qMin) qMin = dQ;
+          if (dVx > vxMax) vxMax = dVx;
+          if (dVx < vxMin) vxMin = dVx;
+          if (dVy > vyMax) vyMax = dVy;
+          if (dVy < vyMin) vyMin = dVy;
+          if (dVz > vzMax) vzMax = dVz;
+          if (dVz < vzMin) vzMin = dVz;
+        }
+
+        // Compute cell-wide minimum slope limiter across all 4 cell edge midpoints
+        let psiTh = 1.0;
+        let psiQ = 1.0;
+        let psiVx = 1.0;
+        let psiVy = 1.0;
+        let psiVz = 1.0;
+
+        for (let d = 0; d < 4; d++) {
+          const eBase = (c * 4 + d) * EDGE_GEOM_FLOATS;
+          const drmX = edgeGeom[eBase + 12];
+          const drmY = edgeGeom[eBase + 13];
+          const drmZ = edgeGeom[eBase + 14];
+
+          const dfTh = gThX * drmX + gThY * drmY + gThZ * drmZ;
+          const dfQ = gQX * drmX + gQY * drmY + gQZ * drmZ;
+          const dfVx = gVxX * drmX + gVxY * drmY + gVxZ * drmZ;
+          const dfVy = gVyX * drmX + gVyY * drmY + gVyZ * drmZ;
+          const dfVz = gVzX * drmX + gVzY * drmY + gVzZ * drmZ;
+
+          psiTh = Math.min(psiTh, venkatLimiter(thMax, thMin, dfTh, 0.25));
+          psiQ = Math.min(psiQ, barthLimiter(qMax, qMin, dfQ));
+          psiVx = Math.min(psiVx, venkatLimiter(vxMax, vxMin, dfVx, 0.25));
+          psiVy = Math.min(psiVy, venkatLimiter(vyMax, vyMin, dfVy, 0.25));
+          psiVz = Math.min(psiVz, venkatLimiter(vzMax, vzMin, dfVz, 0.25));
+        }
+
+        // Pressure gradient acceleration (strictly projected tangent to sphere)
+        let pgfX = -(gPhiX + R_DRY * TvPrime * gLnPX);
+        let pgfY = -(gPhiY + R_DRY * TvPrime * gLnPY);
+        let pgfZ = -(gPhiZ + R_DRY * TvPrime * gLnPZ);
+        const pgfRad = pgfX * rx + pgfY * ry + pgfZ * rz;
+        pgfX -= pgfRad * rx;
+        pgfY -= pgfRad * ry;
+        pgfZ -= pgfRad * rz;
+
+        const gBase = (c * NUM_LEVELS + k) * GRAD3D_FLOATS;
+        grad[gBase + 0] = pgfX;
+        grad[gBase + 1] = pgfY;
+        grad[gBase + 2] = pgfZ;
+        grad[gBase + 3] = TvPrime;
+
+        grad[gBase + 4] = gThX * psiTh;
+        grad[gBase + 5] = gThY * psiTh;
+        grad[gBase + 6] = gThZ * psiTh;
+        grad[gBase + 7] = pMid;
+
+        grad[gBase + 8] = gQX * psiQ;
+        grad[gBase + 9] = gQY * psiQ;
+        grad[gBase + 10] = gQZ * psiQ;
+        grad[gBase + 11] = dp;
+
+        grad[gBase + 12] = gVxX * psiVx;
+        grad[gBase + 13] = gVxY * psiVx;
+        grad[gBase + 14] = gVxZ * psiVx;
+        grad[gBase + 15] = 0;
+
+        grad[gBase + 16] = gVyX * psiVy;
+        grad[gBase + 17] = gVyY * psiVy;
+        grad[gBase + 18] = gVyZ * psiVy;
+        grad[gBase + 19] = 0;
+
+        grad[gBase + 20] = gVzX * psiVz;
+        grad[gBase + 21] = gVzY * psiVz;
+        grad[gBase + 22] = gVzZ * psiVz;
+        grad[gBase + 23] = 0;
+      }
+    }
+  }
+
+  /**
+   * Pass B: Symmetric finite-volume horizontal flux divergence, exact vertical mass flux
+   * and advection, Coriolis force, top-lid Rayleigh sponge, and SSP-RK3 stage combination.
+   */
+  public computeFluxAndStage(
+    baseSlot: number,
+    inSlot: number,
+    outSlot: number,
+    stage: number,
+    dt: number,
+  ): void {
+    const { numCells, cellGeom, edgeGeom, neighborIdx } = this.grid;
+    const s3Base = this.state3dSlots[baseSlot];
+    const s3In = this.state3dSlots[inSlot];
+    const s3Out = this.state3dSlots[outSlot];
+    const s2Base = this.surf2dSlots[baseSlot];
+    const s2In = this.surf2dSlots[inSlot];
+    const s2Out = this.surf2dSlots[outSlot];
+    const grad = this.grad3d;
+
+    const omegaRot = (2.0 * Math.PI) / this.params.dayLengthSec;
+    const tauRC = 0.28 * dt; // Rhie-Chow checkerboard stabilization (minimal eddy damping)
+    const spongeRate = 1.0 / (2.5 * 86400.0); // gentle top-level wave sponge
+
+    // Local column arrays (mirroring WGSL per-thread register arrays!)
+    const divM = new Float64Array(NUM_LEVELS);
+    const divTh = new Float64Array(NUM_LEVELS);
+    const divQ = new Float64Array(NUM_LEVELS);
+    const divVx = new Float64Array(NUM_LEVELS);
+    const divVy = new Float64Array(NUM_LEVELS);
+    const divVz = new Float64Array(NUM_LEVELS);
+    const vertFluxM = new Float64Array(NUM_LEVELS + 1);
+
+    for (let c = 0; c < numCells; c++) {
+      const cBase = c * CELL_GEOM_FLOATS;
+      const rx = cellGeom[cBase + 0];
+      const ry = cellGeom[cBase + 1];
+      const rz = cellGeom[cBase + 2];
+      const invArea = cellGeom[cBase + 11];
+
+      const ps0 = s2Base[c * SURF2D_FLOATS + 0];
+      const psIn = s2In[c * SURF2D_FLOATS + 0];
+
+      let sumDivM = 0.0;
+
+      // Horizontal fluxes for each vertical layer k = 0..7
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const idx = (c * NUM_LEVELS + k) * STATE3D_FLOATS;
+        const gBase = (c * NUM_LEVELS + k) * GRAD3D_FLOATS;
+
+        const vxC = s3In[idx + 0];
+        const vyC = s3In[idx + 1];
+        const vzC = s3In[idx + 2];
+        const thC = s3In[idx + 3];
+        const qC = s3In[idx + 4];
+        const phiC = s3In[idx + 5];
+
+        const pgfCX = grad[gBase + 0];
+        const pgfCY = grad[gBase + 1];
+        const pgfCZ = grad[gBase + 2];
+        const tvPC = grad[gBase + 3];
+        const pMidC = grad[gBase + 7];
+        const dpC = grad[gBase + 11];
+        const lnPC = Math.log(pMidC);
+
+        let fM = 0.0;
+        let fTh = 0.0;
+        let fQ = 0.0;
+        let fVx = 0.0;
+        let fVy = 0.0;
+        let fVz = 0.0;
+
+        for (let d = 0; d < 4; d++) {
+          const eBase = (c * 4 + d) * EDGE_GEOM_FLOATS;
+          const nx = edgeGeom[eBase + 0];
+          const ny = edgeGeom[eBase + 1];
+          const nz = edgeGeom[eBase + 2];
+          const edgeLen = edgeGeom[eBase + 3];
+
+          const mx = edgeGeom[eBase + 4];
+          const my = edgeGeom[eBase + 5];
+          const mz = edgeGeom[eBase + 6];
+          const distCenter = edgeGeom[eBase + 7];
+
+          const ex = edgeGeom[eBase + 8];
+          const ey = edgeGeom[eBase + 9];
+          const ez = edgeGeom[eBase + 10];
+          const nb = neighborIdx[c * 4 + d];
+
+          const drmX = edgeGeom[eBase + 12];
+          const drmY = edgeGeom[eBase + 13];
+          const drmZ = edgeGeom[eBase + 14];
+          const cosNO = edgeGeom[eBase + 15];
+
+          const nbBase = nb * CELL_GEOM_FLOATS;
+          const nrx = cellGeom[nbBase + 0];
+          const nry = cellGeom[nbBase + 1];
+          const nrz = cellGeom[nbBase + 2];
+
+          const nbIdx = (nb * NUM_LEVELS + k) * STATE3D_FLOATS;
+          const nbGBase = (nb * NUM_LEVELS + k) * GRAD3D_FLOATS;
+
+          const vxN = s3In[nbIdx + 0];
+          const vyN = s3In[nbIdx + 1];
+          const vzN = s3In[nbIdx + 2];
+          const phiN = s3In[nbIdx + 5];
+
+          const tvPN = grad[nbGBase + 3];
+          const pMidN = grad[nbGBase + 7];
+          const dpN = grad[nbGBase + 11];
+
+          // Inline parallel transport of velocities and cell PGFs to shared edge midpoint m
+          const denCM = 1.0 + rx * mx + ry * my + rz * mz;
+          const invDenCM = denCM > 1e-12 ? 1.0 / denCM : 0.0;
+          const fVCm = (vxC * mx + vyC * my + vzC * mz) * invDenCM;
+          const vCmX = vxC - fVCm * (rx + mx);
+          const vCmY = vyC - fVCm * (ry + my);
+          const vCmZ = vzC - fVCm * (rz + mz);
+          const fPCm = (pgfCX * mx + pgfCY * my + pgfCZ * mz) * invDenCM;
+          const pCmX = pgfCX - fPCm * (rx + mx);
+          const pCmY = pgfCY - fPCm * (ry + my);
+          const pCmZ = pgfCZ - fPCm * (rz + mz);
+
+          const denNM = 1.0 + nrx * mx + nry * my + nrz * mz;
+          const invDenNM = denNM > 1e-12 ? 1.0 / denNM : 0.0;
+          const fVNm = (vxN * mx + vyN * my + vzN * mz) * invDenNM;
+          const vNmX = vxN - fVNm * (nrx + mx);
+          const vNmY = vyN - fVNm * (nry + my);
+          const vNmZ = vzN - fVNm * (nrz + mz);
+          const pgfNX = grad[nbGBase + 0];
+          const pgfNY = grad[nbGBase + 1];
+          const pgfNZ = grad[nbGBase + 2];
+          const fPNm = (pgfNX * mx + pgfNY * my + pgfNZ * mz) * invDenNM;
+          const pNmX = pgfNX - fPNm * (nrx + mx);
+          const pNmY = pgfNY - fPNm * (nry + my);
+          const pNmZ = pgfNZ - fPNm * (nrz + mz);
+
+          // Centered normal velocity at midpoint (exact anti-symmetric L<->R!)
+          const unBar = 0.5 * ((vCmX + vNmX) * nx + (vCmY + vNmY) * ny + (vCmZ + vNmZ) * nz);
+
+          // Rhie-Chow checkerboard stabilization (vanishes identically at hydrostatic rest!)
+          const pgfFace =
+            -(phiN - phiC) / distCenter -
+            R_DRY * 0.5 * (tvPC + tvPN) * ((Math.log(pMidN) - lnPC) / distCenter);
+          const pgfAvg = 0.5 * ((pCmX + pNmX) * ex + (pCmY + pNmY) * ey + (pCmZ + pNmZ) * ez);
+          const un = unBar + tauRC * (pgfFace - pgfAvg) * cosNO;
+
+          // Symmetric face layer thickness & exact conservative mass flux
+          const dpFace = 0.5 * (dpC + dpN);
+          const fluxM = dpFace * un * edgeLen;
+
+          // Upwind 2nd-order TVD reconstructed values (exact symmetric across edge!)
+          let thU: number;
+          let qU: number;
+          let vxUm: number;
+          let vyUm: number;
+          let vzUm: number;
+
+          if (un >= 0.0) {
+            thU = thC + grad[gBase + 4] * drmX + grad[gBase + 5] * drmY + grad[gBase + 6] * drmZ;
+            qU = qC + grad[gBase + 8] * drmX + grad[gBase + 9] * drmY + grad[gBase + 10] * drmZ;
+            const rVx = vxC + grad[gBase + 12] * drmX + grad[gBase + 13] * drmY + grad[gBase + 14] * drmZ;
+            const rVy = vyC + grad[gBase + 16] * drmX + grad[gBase + 17] * drmY + grad[gBase + 18] * drmZ;
+            const rVz = vzC + grad[gBase + 20] * drmX + grad[gBase + 21] * drmY + grad[gBase + 22] * drmZ;
+            const fR = (rVx * mx + rVy * my + rVz * mz) * invDenCM;
+            vxUm = rVx - fR * (rx + mx);
+            vyUm = rVy - fR * (ry + my);
+            vzUm = rVz - fR * (rz + mz);
+          } else {
+            // Reconstruct from neighbor cell center to shared edge midpoint m
+            const dotNM = Math.max(-1, Math.min(1, nrx * mx + nry * my + nrz * mz));
+            const distNM = this.grid.radiusM * Math.acos(dotNM);
+            let nrmX = mx - dotNM * nrx;
+            let nrmY = my - dotNM * nry;
+            let nrmZ = mz - dotNM * nrz;
+            const nrmLen = Math.sqrt(nrmX * nrmX + nrmY * nrmY + nrmZ * nrmZ);
+            const scaleNM = nrmLen > 1e-12 ? distNM / nrmLen : 0.0;
+            nrmX *= scaleNM; nrmY *= scaleNM; nrmZ *= scaleNM;
+
+            thU =
+              s3In[nbIdx + 3] +
+              grad[nbGBase + 4] * nrmX + grad[nbGBase + 5] * nrmY + grad[nbGBase + 6] * nrmZ;
+            qU =
+              s3In[nbIdx + 4] +
+              grad[nbGBase + 8] * nrmX + grad[nbGBase + 9] * nrmY + grad[nbGBase + 10] * nrmZ;
+            const rVx =
+              vxN + grad[nbGBase + 12] * nrmX + grad[nbGBase + 13] * nrmY + grad[nbGBase + 14] * nrmZ;
+            const rVy =
+              vyN + grad[nbGBase + 16] * nrmX + grad[nbGBase + 17] * nrmY + grad[nbGBase + 18] * nrmZ;
+            const rVz =
+              vzN + grad[nbGBase + 20] * nrmX + grad[nbGBase + 21] * nrmY + grad[nbGBase + 22] * nrmZ;
+            const fR = (rVx * mx + rVy * my + rVz * mz) * invDenNM;
+            vxUm = rVx - fR * (nrx + mx);
+            vyUm = rVy - fR * (nry + my);
+            vzUm = rVz - fR * (nrz + mz);
+          }
+
+          // Parallel-transport midpoint momentum back to cell c's tangent plane
+          const fBack = (vxUm * rx + vyUm * ry + vzUm * rz) * invDenCM;
+          const vxUc = vxUm - fBack * (mx + rx);
+          const vyUc = vyUm - fBack * (my + ry);
+          const vzUc = vzUm - fBack * (mz + rz);
+
+          fM += fluxM;
+          fTh += fluxM * thU;
+          fQ += fluxM * Math.max(0.0, qU);
+          fVx += fluxM * vxUc;
+          fVy += fluxM * vyUc;
+          fVz += fluxM * vzUc;
+        }
+
+        divM[k] = fM * invArea;
+        divTh[k] = fTh * invArea;
+        divQ[k] = fQ * invArea;
+        divVx[k] = fVx * invArea;
+        divVy[k] = fVy * invArea;
+        divVz[k] = fVz * invArea;
+        sumDivM += divM[k];
+      }
+
+      // Surface pressure tendency & exact vertical interface mass fluxes
+      const dPsDt = -sumDivM;
+      vertFluxM[0] = 0.0;
+      vertFluxM[NUM_LEVELS] = 0.0;
+      let cumDiv = 0.0;
+      for (let k = 0; k < NUM_LEVELS - 1; k++) {
+        cumDiv += divM[k];
+        vertFluxM[k + 1] = -HYBRID_B[k + 1] * dPsDt - cumDiv;
+      }
+
+      // SSP-RK3 update for surface pressure ps
+      const psEuler = psIn + dt * dPsDt;
+      let psNew: number;
+      if (stage === 0) {
+        psNew = psEuler;
+      } else if (stage === 1) {
+        psNew = 0.75 * ps0 + 0.25 * psEuler;
+      } else {
+        psNew = (1.0 / 3.0) * ps0 + (2.0 / 3.0) * psEuler;
+      }
+      psNew = Math.max(40000.0, Math.min(115000.0, psNew));
+
+      const s2BaseIdx = c * SURF2D_FLOATS;
+      s2Out[s2BaseIdx + 0] = psNew;
+      s2Out[s2BaseIdx + 1] = s2Base[s2BaseIdx + 1];
+      s2Out[s2BaseIdx + 2] = s2Base[s2BaseIdx + 2];
+      s2Out[s2BaseIdx + 3] = s2Base[s2BaseIdx + 3];
+
+      // Update each vertical layer k with vertical advection, Coriolis, PGF, and sponge
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const idx = (c * NUM_LEVELS + k) * STATE3D_FLOATS;
+        const gBase = (c * NUM_LEVELS + k) * GRAD3D_FLOATS;
+
+        const dp0 = (HYBRID_A[k + 1] - HYBRID_A[k]) * P_REF + (HYBRID_B[k + 1] - HYBRID_B[k]) * ps0;
+        const dpIn = grad[gBase + 11];
+        const dpNew = (HYBRID_A[k + 1] - HYBRID_A[k]) * P_REF + (HYBRID_B[k + 1] - HYBRID_B[k]) * psNew;
+
+        const vxIn = s3In[idx + 0];
+        const vyIn = s3In[idx + 1];
+        const vzIn = s3In[idx + 2];
+        const thIn = s3In[idx + 3];
+        const qIn = s3In[idx + 4];
+
+        // Vertical upwind flux across top (k) and bottom (k+1) interfaces
+        let vFluxTh = 0.0;
+        let vFluxQ = 0.0;
+        let vFluxVx = 0.0;
+        let vFluxVy = 0.0;
+        let vFluxVz = 0.0;
+
+        const mTop = vertFluxM[k];
+        if (k > 0) {
+          const upIdx = mTop >= 0 ? (c * NUM_LEVELS + (k - 1)) * STATE3D_FLOATS : idx;
+          vFluxTh -= mTop * s3In[upIdx + 3];
+          vFluxQ -= mTop * s3In[upIdx + 4];
+          vFluxVx -= mTop * s3In[upIdx + 0];
+          vFluxVy -= mTop * s3In[upIdx + 1];
+          vFluxVz -= mTop * s3In[upIdx + 2];
+        }
+        const mBot = vertFluxM[k + 1];
+        if (k < NUM_LEVELS - 1) {
+          const upIdx = mBot >= 0 ? idx : (c * NUM_LEVELS + (k + 1)) * STATE3D_FLOATS;
+          vFluxTh += mBot * s3In[upIdx + 3];
+          vFluxQ += mBot * s3In[upIdx + 4];
+          vFluxVx += mBot * s3In[upIdx + 0];
+          vFluxVy += mBot * s3In[upIdx + 1];
+          vFluxVz += mBot * s3In[upIdx + 2];
+        }
+
+        // Coriolis acceleration: -2 * (Omega_vec x v), Omega_vec = (0, 0, omegaRot)
+        // Omega x v = (-omegaRot * vy, +omegaRot * vx, 0)
+        // So -2 * (Omega x v) = (+2*omegaRot*vy, -2*omegaRot*vx, 0), projected tangent to sphere
+        let accX = grad[gBase + 0] + 2.0 * omegaRot * vyIn;
+        let accY = grad[gBase + 1] - 2.0 * omegaRot * vxIn;
+        let accZ = grad[gBase + 2];
+
+        // Gentle top-lid wave-absorbing Rayleigh sponge (k = 0 only)
+        if (k === 0) {
+          accX -= spongeRate * vxIn;
+          accY -= spongeRate * vyIn;
+          accZ -= spongeRate * vzIn;
+        }
+
+        // Euler forward tendency on conserved (dp * var)
+        const eulMvx = dpIn * vxIn + dt * (-divVx[k] - vFluxVx + dpIn * accX);
+        const eulMvy = dpIn * vyIn + dt * (-divVy[k] - vFluxVy + dpIn * accY);
+        const eulMvz = dpIn * vzIn + dt * (-divVz[k] - vFluxVz + dpIn * accZ);
+        const eulMth = dpIn * thIn + dt * (-divTh[k] - vFluxTh);
+        const eulMq = dpIn * qIn + dt * (-divQ[k] - vFluxQ);
+
+        let newMvx: number;
+        let newMvy: number;
+        let newMvz: number;
+        let newMth: number;
+        let newMq: number;
+
+        if (stage === 0) {
+          newMvx = eulMvx;
+          newMvy = eulMvy;
+          newMvz = eulMvz;
+          newMth = eulMth;
+          newMq = eulMq;
+        } else if (stage === 1) {
+          newMvx = 0.75 * (dp0 * s3Base[idx + 0]) + 0.25 * eulMvx;
+          newMvy = 0.75 * (dp0 * s3Base[idx + 1]) + 0.25 * eulMvy;
+          newMvz = 0.75 * (dp0 * s3Base[idx + 2]) + 0.25 * eulMvz;
+          newMth = 0.75 * (dp0 * s3Base[idx + 3]) + 0.25 * eulMth;
+          newMq = 0.75 * (dp0 * s3Base[idx + 4]) + 0.25 * eulMq;
+        } else {
+          newMvx = (1.0 / 3.0) * (dp0 * s3Base[idx + 0]) + (2.0 / 3.0) * eulMvx;
+          newMvy = (1.0 / 3.0) * (dp0 * s3Base[idx + 1]) + (2.0 / 3.0) * eulMvy;
+          newMvz = (1.0 / 3.0) * (dp0 * s3Base[idx + 2]) + (2.0 / 3.0) * eulMvz;
+          newMth = (1.0 / 3.0) * (dp0 * s3Base[idx + 3]) + (2.0 / 3.0) * eulMth;
+          newMq = (1.0 / 3.0) * (dp0 * s3Base[idx + 4]) + (2.0 / 3.0) * eulMq;
+        }
+
+        const invDp = 1.0 / Math.max(10.0, dpNew);
+        let vx = newMvx * invDp;
+        let vy = newMvy * invDp;
+        let vz = newMvz * invDp;
+        // Enforce strict tangency to unit sphere
+        const vRad = vx * rx + vy * ry + vz * rz;
+        vx -= vRad * rx;
+        vy -= vRad * ry;
+        vz -= vRad * rz;
+
+        // Safety wind speed cap (140 m/s = 272 kt; prevents runaway CFL in extreme spin-up)
+        const vMag = Math.hypot(vx, vy, vz);
+        if (vMag > 140.0) {
+          const sc = 140.0 / vMag;
+          vx *= sc; vy *= sc; vz *= sc;
+        }
+
+        // Physical vertical pressure velocity omega (Pa/s; negative = ascent)
+        const bMid = 0.5 * (HYBRID_B[k] + HYBRID_B[k + 1]);
+        const omega = 0.5 * (mTop + mBot) + bMid * dPsDt;
+
+        s3Out[idx + 0] = vx;
+        s3Out[idx + 1] = vy;
+        s3Out[idx + 2] = vz;
+        s3Out[idx + 3] = Math.max(160.0, Math.min(750.0, newMth * invDp));
+        s3Out[idx + 4] = Math.max(0.0, Math.min(0.06, newMq * invDp));
+        s3Out[idx + 5] = s3In[idx + 5];
+        s3Out[idx + 6] = omega;
+        s3Out[idx + 7] = s3Base[idx + 7]; // preserve cloud fraction across dynamics stages
+      }
+    }
+  }
+
+  /**
+   * Pass C: Conservative spherical biharmonic hyperdiffusion (-nu4 * nabla^4)
+   * on (vx, vy, vz, theta', q), where theta' = theta - T_REF*(P_REF/p)^kappa
+   * removes background mountain elevation bias while conserving integrals.
+   */
+  public applyHyperdiffusion(dt: number): void {
+    const { numCells, cellGeom, neighborIdx } = this.grid;
+    const s3 = this.state3dSlots[0];
+    const s2 = this.surf2dSlots[0];
+    const lap = this.state3dSlots[3];
+    const coeff = dt * this.nu4;
+    if (coeff <= 0) return;
+
+    // Precompute theta' into lap[idx + 5] scratch (avoid recomputing pow per neighbor)
+    for (let c = 0; c < numCells; c++) {
+      const ps = s2[c * SURF2D_FLOATS + 0];
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const idx = (c * NUM_LEVELS + k) * STATE3D_FLOATS;
+        const pTop = HYBRID_A[k] * P_REF + HYBRID_B[k] * ps;
+        const pBot = HYBRID_A[k + 1] * P_REF + HYBRID_B[k + 1] * ps;
+        const dp = Math.max(10.0, pBot - pTop);
+        const alpha = Math.max(1e-4, Math.min(0.99, 1.0 - (pTop / dp) * Math.log(pBot / Math.max(1.0, pTop))));
+        const pMid = pBot * Math.exp(-alpha);
+        const thRef = T_REF * Math.pow(P_REF / pMid, KAPPA);
+        lap[idx + 5] = s3[idx + 3] - thRef;
+      }
+    }
+
+    // Pass C1: lap = nabla^2(state)
+    for (let c = 0; c < numCells; c++) {
+      const cBase = c * CELL_GEOM_FLOATS;
+      const rx = cellGeom[cBase + 0];
+      const ry = cellGeom[cBase + 1];
+      const rz = cellGeom[cBase + 2];
+      const invArea = cellGeom[cBase + 11];
+
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const idx = (c * NUM_LEVELS + k) * STATE3D_FLOATS;
+        const vxC = s3[idx + 0];
+        const vyC = s3[idx + 1];
+        const vzC = s3[idx + 2];
+        const thPC = lap[idx + 5];
+        const qC = s3[idx + 4];
+
+        let lVx = 0; let lVy = 0; let lVz = 0; let lTh = 0; let lQ = 0;
+        for (let d = 0; d < 4; d++) {
+          const nb = neighborIdx[c * 4 + d];
+          const wLap = cellGeom[cBase + 16 + d * 4 + 3]; // edgeLen / distCenter
+          const nbBase = nb * CELL_GEOM_FLOATS;
+          const nrx = cellGeom[nbBase + 0];
+          const nry = cellGeom[nbBase + 1];
+          const nrz = cellGeom[nbBase + 2];
+          const nbIdx = (nb * NUM_LEVELS + k) * STATE3D_FLOATS;
+          const nvx = s3[nbIdx + 0];
+          const nvy = s3[nbIdx + 1];
+          const nvz = s3[nbIdx + 2];
+          const den = 1.0 + nrx * rx + nry * ry + nrz * rz;
+          const fac = den > 1e-12 ? (nvx * rx + nvy * ry + nvz * rz) / den : 0.0;
+          const ptVx = nvx - fac * (nrx + rx);
+          const ptVy = nvy - fac * (nry + ry);
+          const ptVz = nvz - fac * (nrz + rz);
+
+          lVx += wLap * (ptVx - vxC);
+          lVy += wLap * (ptVy - vyC);
+          lVz += wLap * (ptVz - vzC);
+          lTh += wLap * (lap[nbIdx + 5] - thPC);
+          lQ += wLap * (s3[nbIdx + 4] - qC);
+        }
+        lap[idx + 0] = lVx * invArea;
+        lap[idx + 1] = lVy * invArea;
+        lap[idx + 2] = lVz * invArea;
+        lap[idx + 3] = lTh * invArea;
+        lap[idx + 4] = lQ * invArea;
+      }
+    }
+
+    // Pass C2: state -= dt * nu4 * nabla^2(lap)
+    for (let c = 0; c < numCells; c++) {
+      const cBase = c * CELL_GEOM_FLOATS;
+      const rx = cellGeom[cBase + 0];
+      const ry = cellGeom[cBase + 1];
+      const rz = cellGeom[cBase + 2];
+      const invArea = cellGeom[cBase + 11];
+
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const idx = (c * NUM_LEVELS + k) * STATE3D_FLOATS;
+        const lVxC = lap[idx + 0];
+        const lVyC = lap[idx + 1];
+        const lVzC = lap[idx + 2];
+        const lThC = lap[idx + 3];
+        const lQC = lap[idx + 4];
+
+        let bVx = 0; let bVy = 0; let bVz = 0; let bTh = 0; let bQ = 0;
+        for (let d = 0; d < 4; d++) {
+          const nb = neighborIdx[c * 4 + d];
+          const wLap = cellGeom[cBase + 16 + d * 4 + 3];
+          const nbBase = nb * CELL_GEOM_FLOATS;
+          const nrx = cellGeom[nbBase + 0];
+          const nry = cellGeom[nbBase + 1];
+          const nrz = cellGeom[nbBase + 2];
+          const nbIdx = (nb * NUM_LEVELS + k) * STATE3D_FLOATS;
+          const nvx = lap[nbIdx + 0];
+          const nvy = lap[nbIdx + 1];
+          const nvz = lap[nbIdx + 2];
+          const den = 1.0 + nrx * rx + nry * ry + nrz * rz;
+          const fac = den > 1e-12 ? (nvx * rx + nvy * ry + nvz * rz) / den : 0.0;
+          const ptVx = nvx - fac * (nrx + rx);
+          const ptVy = nvy - fac * (nry + ry);
+          const ptVz = nvz - fac * (nrz + rz);
+
+          bVx += wLap * (ptVx - lVxC);
+          bVy += wLap * (ptVy - lVyC);
+          bVz += wLap * (ptVz - lVzC);
+          bTh += wLap * (lap[nbIdx + 3] - lThC);
+          bQ += wLap * (lap[nbIdx + 4] - lQC);
+        }
+
+        let vx = s3[idx + 0] - coeff * (bVx * invArea);
+        let vy = s3[idx + 1] - coeff * (bVy * invArea);
+        let vz = s3[idx + 2] - coeff * (bVz * invArea);
+        const vRad = vx * rx + vy * ry + vz * rz;
+        vx -= vRad * rx;
+        vy -= vRad * ry;
+        vz -= vRad * rz;
+
+        s3[idx + 0] = vx;
+        s3[idx + 1] = vy;
+        s3[idx + 2] = vz;
+        s3[idx + 3] = Math.max(160.0, Math.min(750.0, s3[idx + 3] - coeff * (bTh * invArea)));
+        s3[idx + 4] = Math.max(0.0, s3[idx + 4] - 0.5 * coeff * (bQ * invArea));
+      }
+    }
+  }
+
+  /**
+   * Column Physics Pass (Radiation, Bulk Fluxes, Implicit PBL, Condensation,
+   * Simplified Betts-Miller Convection + CAPE/CIN, Slab Ocean/Land & Diagnostics).
+   */
+  public stepColumnPhysics(dtPhys: number): void {
+    const { numCells, cellGeom, neighborIdx } = this.grid;
+    const s3 = this.state3dSlots[0];
+    const s2 = this.surf2dSlots[0];
+    const diag = this.diag2d;
+
+    const sun = computeSunDirection(this.simTimeSec, this.params);
+    const sinDecl = Math.sin(sun.declRad);
+    const cosDecl = Math.cos(sun.declRad);
+
+    // Ocean heat capacity scales directly with params.oceanMixedLayerM
+    const cOcean = RHO_WATER * CP_WATER * this.params.oceanMixedLayerM;
+    const cLand = 1.4e6; // ~0.8 m soil equivalent -> crisp 6-12 K diurnal continental swing
+    const wMaxSoil = 150.0; // kg/m^2 (= 150 mm water bucket)
+
+    // Pre-pass: gentle ocean-only horizontal heat diffusion (prevents polar freeze without flattening baroclinicity)
+    const yearScale = 365.25 / Math.max(20.0, this.params.yearDays);
+    const kOceanDiff = 0.45e5 * yearScale;
+    const maxDiffStep = 0.15 * this.grid.minDxM * this.grid.minDxM / Math.max(1.0, dtPhys);
+    const kOcnSafe = Math.min(kOceanDiff, maxDiffStep);
+
+    for (let c = 0; c < numCells; c++) {
+      const cBase = c * CELL_GEOM_FLOATS;
+      const lf = cellGeom[cBase + 13];
+      if (lf > 0.5) {
+        this.oceanTempScratch[c] = 0.0;
+        continue;
+      }
+      const tsC = s2[c * SURF2D_FLOATS + 1];
+      const invArea = cellGeom[cBase + 11];
+      let lapT = 0.0;
+      for (let d = 0; d < 4; d++) {
+        const nb = neighborIdx[c * 4 + d];
+        if (cellGeom[nb * CELL_GEOM_FLOATS + 13] <= 0.5) {
+          const wLap = cellGeom[cBase + 16 + d * 4 + 3];
+          lapT += wLap * (s2[nb * SURF2D_FLOATS + 1] - tsC);
+        }
+      }
+      this.oceanTempScratch[c] = kOcnSafe * lapT * invArea; // K/s
+    }
+
+    // Per-column physics arrays (small K=8 buffers, matching WGSL registers)
+    const pHalf = new Float64Array(NUM_LEVELS + 1);
+    const pMid = new Float64Array(NUM_LEVELS);
+    const dp = new Float64Array(NUM_LEVELS);
+    const T = new Float64Array(NUM_LEVELS);
+    const q = new Float64Array(NUM_LEVELS);
+    const vx = new Float64Array(NUM_LEVELS);
+    const vy = new Float64Array(NUM_LEVELS);
+    const vz = new Float64Array(NUM_LEVELS);
+    const exner = new Float64Array(NUM_LEVELS);
+    const zMid = new Float64Array(NUM_LEVELS);
+    const cloudLvl = new Float64Array(NUM_LEVELS);
+    const tauLwHalf = new Float64Array(NUM_LEVELS + 1);
+    const downLw = new Float64Array(NUM_LEVELS + 1);
+    const upLw = new Float64Array(NUM_LEVELS + 1);
+    const Tparcel = new Float64Array(NUM_LEVELS);
+    const qparcel = new Float64Array(NUM_LEVELS);
+    // Tridiagonal solver scratch (K = 8)
+    const triA = new Float64Array(NUM_LEVELS);
+    const triB = new Float64Array(NUM_LEVELS);
+    const triC = new Float64Array(NUM_LEVELS);
+    const triD = new Float64Array(NUM_LEVELS);
+
+    for (let c = 0; c < numCells; c++) {
+      const cBase = c * CELL_GEOM_FLOATS;
+      const rx = cellGeom[cBase + 0];
+      const ry = cellGeom[cBase + 1];
+      const rz = cellGeom[cBase + 2];
+      const sinLat = cellGeom[cBase + 7];
+      const cosLat = Math.sqrt(Math.max(1e-8, 1.0 - sinLat * sinLat));
+      const elev = cellGeom[cBase + 12];
+      const landFrac = cellGeom[cBase + 13];
+      const baseAlbedo = cellGeom[cBase + 14];
+      const baseZ0 = cellGeom[cBase + 15];
+
+      const s2Idx = c * SURF2D_FLOATS;
+      const ps = s2[s2Idx + 0];
+      let Ts = s2[s2Idx + 1];
+      let ws = s2[s2Idx + 2];
+
+      // Unpack column
+      let pwv = 0.0; // precipitable water vapor (kg/m^2)
+      let colCloud = 0.0;
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const idx = (c * NUM_LEVELS + k) * STATE3D_FLOATS;
+        const geom = levelPressureGeometry(ps, k);
+        pHalf[k] = geom.pTop;
+        pMid[k] = geom.pMid;
+        dp[k] = geom.dp;
+        exner[k] = Math.pow(geom.pMid / P_REF, KAPPA);
+
+        vx[k] = s3[idx + 0];
+        vy[k] = s3[idx + 1];
+        vz[k] = s3[idx + 2];
+        T[k] = s3[idx + 3] * exner[k];
+        q[k] = Math.max(0.0, s3[idx + 4]);
+        pwv += (q[k] * dp[k]) / GRAVITY;
+      }
+      pHalf[NUM_LEVELS] = ps;
+
+      // Hydrostatic heights AGL zMid[k] (bottom-up)
+      let zHalf = 0.0;
+      for (let k = NUM_LEVELS - 1; k >= 0; k--) {
+        const Tv = T[k] * (1.0 + 0.608 * q[k]);
+        const dZ = ((R_DRY * Tv) / GRAVITY) * Math.log(pHalf[k + 1] / Math.max(1.0, pHalf[k]));
+        zMid[k] = zHalf + 0.5 * dZ;
+        zHalf += dZ;
+      }
+
+      // Diagnostic layer clouds from RH + ascent (used for radiation & visualization)
+      let clearProb = 1.0;
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const qs = saturationSpecificHumidity(T[k], pMid[k]);
+        const rh = q[k] / Math.max(1e-6, qs);
+        const omegaK = s3[(c * NUM_LEVELS + k) * STATE3D_FLOATS + 6];
+        const rhCrit = k >= 6 ? 0.80 : 0.72;
+        const rhCloud = Math.max(0.0, Math.min(1.0, (rh - rhCrit) / (1.0 - rhCrit)));
+        const liftBoost = omegaK < -0.02 ? Math.min(0.35, (-omegaK - 0.02) * 2.5) : 0.0;
+        const cf = k === 0 ? 0.0 : Math.min(1.0, rhCloud * rhCloud + liftBoost * rhCloud);
+        cloudLvl[k] = cf;
+        clearProb *= 1.0 - cf;
+      }
+      colCloud = 1.0 - clearProb;
+
+      // --- 1. Insolation (24h rotating sun OR diurnal-mean) ---
+      let cosZ: number;
+      if (this.params.diurnalCycle) {
+        cosZ = Math.max(0.0, rx * sun.sunX + ry * sun.sunY + rz * sun.sunZ);
+      } else {
+        const tanProd = -(sinLat / cosLat) * (sinDecl / Math.max(1e-6, cosDecl));
+        const cosH0 = Math.max(-1.0, Math.min(1.0, tanProd));
+        const H0 = Math.acos(cosH0);
+        cosZ = Math.max(0.0, (H0 * sinLat * sinDecl + cosLat * cosDecl * Math.sin(H0)) / Math.PI);
+      }
+      const sToa = this.params.solarConstant * cosZ;
+
+      // Surface albedo with smooth polar sea-ice transition
+      let albedoSfc = baseAlbedo;
+      if (landFrac < 0.5 && Ts < 271.5) {
+        const iceFrac = Math.max(0.0, Math.min(1.0, (271.5 - Ts) / 4.5));
+        albedoSfc = baseAlbedo + iceFrac * (0.50 - baseAlbedo);
+      } else if (landFrac >= 0.5 && Ts < 271.0) {
+        const snowFrac = Math.max(0.0, Math.min(1.0, (271.0 - Ts) / 6.0));
+        albedoSfc = Math.max(albedoSfc, baseAlbedo + snowFrac * (0.55 - baseAlbedo));
+      }
+
+      // --- 2. Frierson (2006) 2-Stream Gray SW & LW Radiation ---
+      const atmReflect = 0.08 + 0.28 * colCloud;
+      const swTop = sToa * (1.0 - atmReflect);
+      const tauSw0 = 0.22;
+      let swPrev = swTop;
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const sigBot = pHalf[k + 1] / ps;
+        const swBot = swTop * Math.exp(-tauSw0 * sigBot * sigBot);
+        const qSw = (GRAVITY / (CP_DRY * dp[k])) * (swPrev - swBot);
+        T[k] += dtPhys * qSw;
+        swPrev = swBot;
+      }
+      const swSfcAbsorbed = (1.0 - albedoSfc) * swPrev;
+
+      // Longwave optical depth (Frierson 2006 Earth-like equator-to-pole contrast + water vapor + cloud greenhouse)
+      const tau0 =
+        1.15 +
+        4.85 * (cosLat * cosLat) +
+        1.0 * Math.min(1.0, pwv / 45.0) +
+        0.55 * colCloud;
+      const fLin = 0.2;
+      for (let k = 0; k <= NUM_LEVELS; k++) {
+        const sig = pHalf[k] / ps;
+        const sig2 = sig * sig;
+        tauLwHalf[k] = tau0 * (fLin * sig + (1.0 - fLin) * sig2 * sig2);
+      }
+
+      // Downward LW sweep (TOA -> surface)
+      downLw[0] = 0.0;
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const dTau = Math.max(0.0, tauLwHalf[k + 1] - tauLwHalf[k]);
+        const trans = Math.exp(-dTau);
+        const B = STEFAN_BOLTZMANN * Math.pow(T[k], 4);
+        downLw[k + 1] = downLw[k] * trans + B * (1.0 - trans);
+      }
+      // Upward LW sweep (surface -> TOA)
+      upLw[NUM_LEVELS] = STEFAN_BOLTZMANN * Math.pow(Ts, 4);
+      for (let k = NUM_LEVELS - 1; k >= 0; k--) {
+        const dTau = Math.max(0.0, tauLwHalf[k + 1] - tauLwHalf[k]);
+        const trans = Math.exp(-dTau);
+        const B = STEFAN_BOLTZMANN * Math.pow(T[k], 4);
+        upLw[k] = upLw[k + 1] * trans + B * (1.0 - trans);
+      }
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const netRad = (upLw[k + 1] - upLw[k]) + (downLw[k] - downLw[k + 1]);
+        T[k] += dtPhys * (GRAVITY / (CP_DRY * dp[k])) * netRad;
+      }
+
+      // --- 3. Surface Bulk Aerodynamic Fluxes & Implicit Vertical PBL ---
+      const kSfc = NUM_LEVELS - 1;
+      const zSfc = Math.max(40.0, zMid[kSfc]);
+      const vSfcMag = Math.hypot(vx[kSfc], vy[kSfc], vz[kSfc]);
+      const vEff = Math.hypot(vSfcMag, 1.8);
+
+      // Charnock ocean roughness vs. land roughness
+      const z0 =
+        landFrac < 0.5
+          ? Math.max(0.0002, Math.min(0.015, 0.0002 + 0.00008 * vSfcMag * vSfcMag))
+          : baseZ0;
+      const lnZ = Math.log(zSfc / z0);
+      const cdNeutral = (0.4 / lnZ) * (0.4 / lnZ);
+
+      // Bulk Richardson number for atmospheric stability
+      const exnerSfc = Math.pow(ps / P_REF, KAPPA);
+      const thSfcAir = T[kSfc] / exner[kSfc];
+      const thGround = Ts / exnerSfc;
+      const qSatSfc = saturationSpecificHumidity(Ts, ps);
+      const thvAir = thSfcAir * (1.0 + 0.608 * q[kSfc]);
+      const thvGround = thGround * (1.0 + 0.608 * qSatSfc);
+      const riBulk = ((GRAVITY * zSfc) / Math.max(200.0, thvAir)) * ((thvAir - thvGround) / (vEff * vEff));
+
+      let stabFactor: number;
+      if (riBulk < 0.0) {
+        const absRi = -riBulk;
+        stabFactor = Math.min(2.4, 1.0 + (6.0 * absRi) / (1.0 + 3.0 * Math.sqrt(absRi)));
+      } else {
+        stabFactor = Math.max(0.15, 1.0 / Math.pow(1.0 + 5.0 * riBulk, 2));
+      }
+
+      const cDrag = cdNeutral * stabFactor;
+      const cHeat = Math.min(0.025, 0.85 * cDrag);
+      const rhoSfc = ps / (R_DRY * Math.max(200.0, T[kSfc] * (1.0 + 0.608 * q[kSfc])));
+      const evapBeta = landFrac < 0.5 ? 1.0 : Math.max(0.05, Math.min(1.0, ws / (0.45 * wMaxSoil)));
+
+      // Implicitly damped surface flux transfer rates (prevents thin-layer oscillations)
+      const massSfc = dp[kSfc] / GRAVITY; // kg/m^2
+      const dragRate = (rhoSfc * cDrag * vEff) / massSfc; // 1/s
+      const heatRate = (rhoSfc * cHeat * vEff) / massSfc; // 1/s
+      const evapRate = (rhoSfc * cHeat * evapBeta * vEff) / massSfc; // 1/s
+
+      // Compute vertical eddy diffusivity Kz at interior interfaces k+1/2 (k = 0..6)
+      const kDiffRate = new Float64Array(NUM_LEVELS - 1);
+      for (let k = 0; k < NUM_LEVELS - 1; k++) {
+        const dz = Math.max(100.0, zMid[k] - zMid[k + 1]);
+        const zInt = 0.5 * (zMid[k] + zMid[k + 1]);
+        const dVx = vx[k] - vx[k + 1];
+        const dVy = vy[k] - vy[k + 1];
+        const dVz = vz[k] - vz[k + 1];
+        const shearSq = (dVx * dVx + dVy * dVy + dVz * dVz) / (dz * dz);
+
+        const thvUp = (T[k] / exner[k]) * (1.0 + 0.608 * q[k]);
+        const thvDn = (T[k + 1] / exner[k + 1]) * (1.0 + 0.608 * q[k + 1]);
+        const nSq = ((GRAVITY / Math.max(200.0, 0.5 * (thvUp + thvDn))) * (thvUp - thvDn)) / dz;
+        const ri = nSq / Math.max(1e-6, shearSq);
+
+        // Mixing length decays rapidly above PBL (~2.5 km)
+        const lMax = 160.0 * Math.exp(-zInt / 2200.0);
+        const lMix = (0.4 * zInt) / (1.0 + (0.4 * zInt) / Math.max(5.0, lMax));
+        let fRi: number;
+        if (ri < 0.0) {
+          fRi = Math.min(4.0, 1.0 - 12.0 * ri);
+        } else {
+          fRi = ri < 0.25 ? Math.pow(1.0 - 4.0 * ri, 2) : 0.0;
+        }
+        const Kz = Math.min(120.0, lMix * lMix * Math.sqrt(shearSq + 1e-6) * fRi + 0.3);
+        const rhoInt = pHalf[k + 1] / (R_DRY * Math.max(200.0, 0.5 * (T[k] + T[k + 1])));
+        // Convert Kz (m^2/s) to pressure-mass diffusive conductance: rho^2 * g * Kz / dp_int
+        kDiffRate[k] = (rhoInt * Kz) / dz; // kg / (m^2 s)
+      }
+
+      // Helper to solve 8-level implicit backward-Euler tridiagonal diffusion in-place
+      const solveTridiag = (
+        arr: Float64Array,
+        sfcRate: number,
+        sfcTarget: number,
+      ): void => {
+        for (let k = 0; k < NUM_LEVELS; k++) {
+          const mK = dp[k] / GRAVITY;
+          const upC = k > 0 ? (dtPhys * kDiffRate[k - 1]) / mK : 0.0;
+          const dnC = k < NUM_LEVELS - 1 ? (dtPhys * kDiffRate[k]) / mK : 0.0;
+          const sfcC = k === kSfc ? dtPhys * sfcRate : 0.0;
+          triA[k] = -upC;
+          triB[k] = 1.0 + upC + dnC + sfcC;
+          triC[k] = -dnC;
+          triD[k] = arr[k] + sfcC * sfcTarget;
+        }
+        // Thomas forward sweep
+        for (let k = 1; k < NUM_LEVELS; k++) {
+          const w = triA[k] / triB[k - 1];
+          triB[k] -= w * triC[k - 1];
+          triD[k] -= w * triD[k - 1];
+        }
+        // Back substitution
+        arr[NUM_LEVELS - 1] = triD[NUM_LEVELS - 1] / triB[NUM_LEVELS - 1];
+        for (let k = NUM_LEVELS - 2; k >= 0; k--) {
+          arr[k] = (triD[k] - triC[k] * arr[k + 1]) / triB[k];
+        }
+      };
+
+      // Implicit PBL diffusion on velocity (with surface drag -> 0)
+      solveTridiag(vx, dragRate, 0.0);
+      solveTridiag(vy, dragRate, 0.0);
+      solveTridiag(vz, dragRate, 0.0);
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const vr = vx[k] * rx + vy[k] * ry + vz[k] * rz;
+        vx[k] -= vr * rx; vy[k] -= vr * ry; vz[k] -= vr * rz;
+      }
+
+      // Implicit PBL diffusion on potential temperature & moisture (saving exact surface fluxes!)
+      const thArr = new Float64Array(NUM_LEVELS);
+      for (let k = 0; k < NUM_LEVELS; k++) thArr[k] = T[k] / exner[k];
+      solveTridiag(thArr, heatRate, thGround);
+      for (let k = 0; k < NUM_LEVELS; k++) T[k] = thArr[k] * exner[k];
+
+      const shFlux = CP_DRY * massSfc * heatRate * (thGround - thArr[kSfc]) * exnerSfc;
+
+      solveTridiag(q, evapRate, qSatSfc);
+      for (let k = 0; k < NUM_LEVELS; k++) q[k] = Math.max(0.0, q[k]);
+      const evapMassFlux = massSfc * evapRate * (qSatSfc - q[kSfc]); // kg / (m^2 s)
+      const lhFlux = L_VAPOR * evapMassFlux;
+
+      // --- 4. Large-Scale Grid Condensation (2-step Newton saturation adjustment) ---
+      let precipLs = 0.0; // kg / (m^2 s)
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        let qs = saturationSpecificHumidity(T[k], pMid[k]);
+        if (q[k] > qs) {
+          for (let it = 0; it < 2; it++) {
+            qs = saturationSpecificHumidity(T[k], pMid[k]);
+            if (q[k] <= qs) break;
+            const dqsDT = (L_VAPOR * qs) / (R_VAPOR * T[k] * T[k]);
+            const dq = (q[k] - qs) / (1.0 + (L_VAPOR / CP_DRY) * dqsDT);
+            q[k] -= dq;
+            T[k] += (L_VAPOR / CP_DRY) * dq;
+            precipLs += (dq * dp[k]) / (GRAVITY * dtPhys);
+          }
+        }
+      }
+
+      // --- 5. Parcel Lifting (CAPE / CIN) & Simplified Betts-Miller Convection ---
+      // Start parcel from surface PBL layer (k = 7)
+      Tparcel[kSfc] = T[kSfc];
+      qparcel[kSfc] = q[kSfc];
+
+      let cape = 0.0;
+      let cin = 0.0;
+      let hasPositiveBuoy = false;
+      let lnb = kSfc;
+
+      for (let k = kSfc - 1; k >= 1; k--) {
+        const tPrev = Tparcel[k + 1];
+        const qPrev = qparcel[k + 1];
+        const pPrev = pMid[k + 1];
+        const pCur = pMid[k];
+
+        // Dry adiabatic lift first
+        const tDry = tPrev * Math.pow(pCur / pPrev, KAPPA);
+        const qsDry = saturationSpecificHumidity(tDry, pCur);
+
+        if (qPrev <= qsDry) {
+          Tparcel[k] = tDry;
+          qparcel[k] = qPrev;
+        } else {
+          // Saturated moist-adiabatic ascent (2 midpoint substeps in ln p)
+          let tp = tPrev;
+          const dLnP = Math.log(pCur / pPrev) * 0.5;
+          let pp = pPrev;
+          for (let sub = 0; sub < 2; sub++) {
+            const pMidSub = pp * Math.exp(0.5 * dLnP);
+            const qs1 = saturationSpecificHumidity(tp, pp);
+            const slope1 =
+              (R_DRY * tp + L_VAPOR * qs1) /
+              (CP_DRY + (L_VAPOR * L_VAPOR * qs1) / (R_VAPOR * tp * tp));
+            const tHalf = tp + 0.5 * dLnP * slope1;
+            const qs2 = saturationSpecificHumidity(tHalf, pMidSub);
+            const slope2 =
+              (R_DRY * tHalf + L_VAPOR * qs2) /
+              (CP_DRY + (L_VAPOR * L_VAPOR * qs2) / (R_VAPOR * tHalf * tHalf));
+            tp = Math.max(170.0, tp + dLnP * slope2);
+            pp *= Math.exp(dLnP);
+          }
+          Tparcel[k] = tp;
+          qparcel[k] = saturationSpecificHumidity(tp, pCur);
+        }
+
+        const tvP = Tparcel[k] * (1.0 + 0.608 * qparcel[k]);
+        const tvE = T[k] * (1.0 + 0.608 * q[k]);
+        const dLnLayer = Math.log(pHalf[k + 1] / Math.max(1.0, pHalf[k]));
+        const buoy = R_DRY * (tvP - tvE) * dLnLayer;
+
+        if (buoy > 0.0) {
+          cape += buoy;
+          hasPositiveBuoy = true;
+          lnb = k;
+        } else if (!hasPositiveBuoy) {
+          cin += -buoy;
+        }
+      }
+
+      // Simplified Betts-Miller (Frierson 2007) energy-conserving moist convective relaxation
+      let precipConv = 0.0;
+      if (cape > 15.0 && lnb < kSfc) {
+        const rhRef = 0.72;
+        const alphaConv = 1.0 - Math.exp(-dtPhys / 7200.0); // 2-hr convective adjustment timescale
+
+        let deltaH = 0.0;
+        let deltaQ = 0.0;
+        let sumCpM = 0.0;
+        for (let k = lnb; k <= kSfc; k++) {
+          const mK = dp[k] / GRAVITY;
+          const qRef = rhRef * saturationSpecificHumidity(Tparcel[k], pMid[k]);
+          deltaH += CP_DRY * (Tparcel[k] - T[k]) * mK;
+          deltaQ += L_VAPOR * (q[k] - qRef) * mK;
+          sumCpM += CP_DRY * mK;
+        }
+
+        if (deltaQ > 0.0 && deltaH > 0.0 && sumCpM > 0.0) {
+          // Deep precipitating convection: shift T_ref uniformly to conserve moist static energy exactly!
+          const shiftT = (deltaQ - deltaH) / sumCpM;
+          for (let k = lnb; k <= kSfc; k++) {
+            const qRef = rhRef * saturationSpecificHumidity(Tparcel[k], pMid[k]);
+            T[k] += alphaConv * (Tparcel[k] + shiftT - T[k]);
+            q[k] = Math.max(0.0, q[k] + alphaConv * (qRef - q[k]));
+          }
+          precipConv = (alphaConv * deltaQ) / (L_VAPOR * dtPhys);
+        } else if (deltaH > 0.0 && sumCpM > 0.0) {
+          // Shallow non-precipitating trade-wind convection: redistributes moisture upward, conserves heat & moisture
+          let sumM = 0.0;
+          let sumQdiff = 0.0;
+          for (let k = lnb; k <= kSfc; k++) {
+            const mK = dp[k] / GRAVITY;
+            const qRef = rhRef * saturationSpecificHumidity(Tparcel[k], pMid[k]);
+            sumQdiff += (qRef - q[k]) * mK;
+            sumM += mK;
+          }
+          const shiftQ = sumQdiff / Math.max(1.0, sumM);
+          const shiftT = -deltaH / sumCpM;
+          for (let k = lnb; k <= kSfc; k++) {
+            const qRef = rhRef * saturationSpecificHumidity(Tparcel[k], pMid[k]) - shiftQ;
+            T[k] += 0.5 * alphaConv * (Tparcel[k] + shiftT - T[k]);
+            q[k] = Math.max(0.0, q[k] + 0.5 * alphaConv * (qRef - q[k]));
+          }
+        }
+      }
+
+      // --- 6. Surface Thermal Integration (Slab Ocean / Land) & Soil Moisture Bucket ---
+      const netSfcFlux = swSfcAbsorbed + downLw[NUM_LEVELS] - upLw[NUM_LEVELS] - shFlux - lhFlux;
+      const cSfc = landFrac < 0.5 ? cOcean : cLand;
+      const dTsDt = netSfcFlux / cSfc + (landFrac < 0.5 ? this.oceanTempScratch[c] : 0.0);
+      Ts = Math.max(225.0, Math.min(335.0, Ts + dtPhys * dTsDt));
+
+      const totalPrecip = Math.max(0.0, precipLs + precipConv); // kg/(m^2 s) = mm/s
+      if (landFrac >= 0.5) {
+        ws = Math.max(0.0, Math.min(wMaxSoil, ws + dtPhys * (totalPrecip - evapMassFlux)));
+      } else {
+        ws = wMaxSoil;
+      }
+
+      // Boost cloud fraction where deep convection is active (vivid ITCZ & thunderstorm tops!)
+      const convCloud = Math.min(0.95, precipConv * 86400.0 / 18.0);
+      colCloud = Math.min(1.0, Math.max(colCloud, convCloud));
+
+      // Write back updated column state
+      s2[s2Idx + 1] = Ts;
+      s2[s2Idx + 2] = ws;
+      s2[s2Idx + 3] = totalPrecip;
+
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const idx = (c * NUM_LEVELS + k) * STATE3D_FLOATS;
+        s3[idx + 0] = vx[k];
+        s3[idx + 1] = vy[k];
+        s3[idx + 2] = vz[k];
+        s3[idx + 3] = Math.max(160.0, Math.min(750.0, T[k] / exner[k]));
+        s3[idx + 4] = Math.max(0.0, Math.min(0.06, q[k]));
+        s3[idx + 7] = Math.max(cloudLvl[k], k >= 2 && k <= 6 ? convCloud : 0.0);
+      }
+
+      // --- 7. Sailing & Subgrid Thunderstorm Diagnostics ---
+      // 10 m wind via log-law scaling from lowest PBL level (~215 m AGL)
+      const r10 = Math.max(0.38, Math.min(0.88, Math.log(10.0 / z0) / Math.log(zSfc / z0)));
+      const u10x = vx[kSfc] * r10;
+      const u10y = vy[kSfc] * r10;
+      const u10z = vz[kSfc] * r10;
+
+      // Mean Sea-Level Pressure (standard WMO reduction using surface air temp + lapse rate)
+      const t2m = 0.65 * T[kSfc] + 0.35 * Ts;
+      const tMeanRef = Math.max(255.0, t2m + 0.00325 * elev);
+      const mslp = ps * Math.exp((GRAVITY * elev) / (R_DRY * tMeanRef));
+
+      // Deep-layer wind shear (level 2 ~ 325 hPa minus level 7 surface) & 500 hPa wind (level 3)
+      const shX = vx[2] - vx[kSfc];
+      const shY = vy[2] - vy[kSfc];
+      const shZ = vz[2] - vz[kSfc];
+      const deepShear = Math.hypot(shX, shY, shZ);
+      const v500Mag = Math.hypot(vx[3], vy[3], vz[3]);
+      const omega700 = s3[(c * NUM_LEVELS + 4) * STATE3D_FLOATS + 6]; // ~665 hPa ascent
+
+      // Subgrid thunderstorm / convective squall intensity index [0..1]
+      const precipMmDay = totalPrecip * 86400.0;
+      const fCape = Math.min(1.5, Math.max(0.0, (cape - 80.0) / 1100.0));
+      const fCin = Math.exp(-cin / 120.0);
+      const fLift = Math.min(
+        1.5,
+        0.30 + Math.max(0.0, -omega700) / 0.08 + (precipConv * 86400.0) / 14.0,
+      );
+      const fShear = 0.78 + 0.018 * Math.min(35.0, deepShear);
+      const stormIdx = Math.max(0.0, Math.min(1.0, fCape * fCin * fLift * fShear));
+      const gustBoostMs = stormIdx * Math.min(20.0, 0.34 * Math.sqrt(2.0 * Math.max(0.0, cape)));
+
+      const dBase = c * DIAG2D_FLOATS;
+      diag[dBase + 0] = u10x;
+      diag[dBase + 1] = u10y;
+      diag[dBase + 2] = u10z;
+      diag[dBase + 3] = mslp;
+
+      diag[dBase + 4] = cape;
+      diag[dBase + 5] = cin;
+      diag[dBase + 6] = stormIdx;
+      diag[dBase + 7] = precipMmDay;
+
+      diag[dBase + 8] = colCloud;
+      diag[dBase + 9] = deepShear;
+      diag[dBase + 10] = v500Mag;
+      diag[dBase + 11] = omega700;
+
+      diag[dBase + 12] = t2m;
+      diag[dBase + 13] = sToa;
+      diag[dBase + 14] = gustBoostMs;
+      // diag[dBase + 15] = pTendPaHr updated hourly
+    }
+  }
+
+  /** Lightweight diagnostics update (for initial state & dry dynamical benchmarks) */
+  public updateDiagnostics(): void {
+    const { numCells, cellGeom } = this.grid;
+    const s3 = this.state3dSlots[0];
+    const s2 = this.surf2dSlots[0];
+    const diag = this.diag2d;
+    const sun = computeSunDirection(this.simTimeSec, this.params);
+    const kSfc = NUM_LEVELS - 1;
+
+    for (let c = 0; c < numCells; c++) {
+      const cBase = c * CELL_GEOM_FLOATS;
+      const rx = cellGeom[cBase + 0];
+      const ry = cellGeom[cBase + 1];
+      const rz = cellGeom[cBase + 2];
+      const elev = cellGeom[cBase + 12];
+      const landFrac = cellGeom[cBase + 13];
+      const ps = s2[c * SURF2D_FLOATS + 0];
+      const Ts = s2[c * SURF2D_FLOATS + 1];
+
+      const idxSfc = (c * NUM_LEVELS + kSfc) * STATE3D_FLOATS;
+      const idxMid = (c * NUM_LEVELS + 3) * STATE3D_FLOATS;
+      const idxUp = (c * NUM_LEVELS + 2) * STATE3D_FLOATS;
+      const idx700 = (c * NUM_LEVELS + 4) * STATE3D_FLOATS;
+
+      const r10 = landFrac < 0.5 ? 0.78 : 0.60;
+      const vxS = s3[idxSfc + 0];
+      const vyS = s3[idxSfc + 1];
+      const vzS = s3[idxSfc + 2];
+      const { pMid } = levelPressureGeometry(ps, kSfc);
+      const tSfcAir = s3[idxSfc + 3] * Math.pow(pMid / P_REF, KAPPA);
+      const t2m = 0.65 * tSfcAir + 0.35 * Ts;
+      const mslp = ps * Math.exp((GRAVITY * elev) / (R_DRY * Math.max(220.0, t2m + 0.00325 * elev)));
+      const cosZ = Math.max(0.0, rx * sun.sunX + ry * sun.sunY + rz * sun.sunZ);
+
+      const dBase = c * DIAG2D_FLOATS;
+      diag[dBase + 0] = vxS * r10;
+      diag[dBase + 1] = vyS * r10;
+      diag[dBase + 2] = vzS * r10;
+      diag[dBase + 3] = mslp;
+      diag[dBase + 9] = Math.hypot(s3[idxUp + 0] - vxS, s3[idxUp + 1] - vyS, s3[idxUp + 2] - vzS);
+      diag[dBase + 10] = Math.hypot(s3[idxMid + 0], s3[idxMid + 1], s3[idxMid + 2]);
+      diag[dBase + 11] = s3[idx700 + 6];
+      diag[dBase + 12] = t2m;
+      diag[dBase + 13] = this.params.solarConstant * cosZ;
+    }
+  }
+
+  /** Compute global climate & dynamical telemetry summary */
+  public computeSummary(): GlobalDiagnosticsSummary {
+    return summarizeGlobalState(this.grid, this.surf2dSlots[0], this.diag2d, this.simTimeSec, this.params);
+  }
+}
+
+/**
+ * Shared summary analyzer usable by BOTH CPU and GPU solvers (from readback arrays).
+ */
+export function summarizeGlobalState(
+  grid: CubedSphereGrid,
+  surf2d: Float32Array,
+  diag2d: Float32Array,
+  simTimeSec: number,
+  params: PlanetParams,
+): GlobalDiagnosticsSummary {
+  const { numCells, cellGeom, latRad, areaM2 } = grid;
+  const sun = computeSunDirection(simTimeSec, params);
+
+  let totalMass = 0;
+  let totalArea = 0;
+  let minMslp = Infinity;
+  let maxMslp = -Infinity;
+  let maxWindMs = 0;
+  let sumT2mArea = 0;
+  let maxCape = 0;
+  let hasNonFinite = false;
+
+  // Tropical precipitation-weighted centroid for ITCZ latitude (|lat| <= 28 deg)
+  let itczNum = 0;
+  let itczDen = 0;
+  let tradeU = 0;
+  let tradeArea = 0;
+  let midU = 0;
+  let midArea = 0;
+
+  for (let c = 0; c < numCells; c++) {
+    const area = areaM2[c];
+    const ps = surf2d[c * SURF2D_FLOATS + 0];
+    const dBase = c * DIAG2D_FLOATS;
+    const u10x = diag2d[dBase + 0];
+    const u10y = diag2d[dBase + 1];
+    const u10z = diag2d[dBase + 2];
+    const mslp = diag2d[dBase + 3];
+    const cape = diag2d[dBase + 4];
+    const precip = diag2d[dBase + 7];
+    const t2m = diag2d[dBase + 12];
+
+    if (!Number.isFinite(ps) || !Number.isFinite(u10x) || !Number.isFinite(mslp)) {
+      hasNonFinite = true;
+      continue;
+    }
+
+    totalMass += (ps * area) / GRAVITY;
+    totalArea += area;
+    if (mslp < minMslp) minMslp = mslp;
+    if (mslp > maxMslp) maxMslp = mslp;
+
+    const wMag = Math.hypot(u10x, u10y, u10z);
+    if (wMag > maxWindMs) maxWindMs = wMag;
+    if (cape > maxCape) maxCape = cape;
+    sumT2mArea += t2m * area;
+
+    // Zonal (eastward) component of 10 m wind
+    const cBase = c * CELL_GEOM_FLOATS;
+    const uEast = u10x * cellGeom[cBase + 4] + u10y * cellGeom[cBase + 5] + u10z * cellGeom[cBase + 6];
+    const latDeg = (latRad[c] * 180.0) / Math.PI;
+    const absLat = Math.abs(latDeg);
+
+    if (absLat <= 28.0) {
+      // Weight ITCZ by squared precipitation (sharpens rainband centroid)
+      const wP = precip * precip * area;
+      itczNum += latDeg * wP;
+      itczDen += wP;
+    }
+    if (absLat >= 6.0 && absLat <= 26.0) {
+      tradeU += uEast * area;
+      tradeArea += area;
+    } else if (absLat >= 36.0 && absLat <= 58.0) {
+      midU += uEast * area;
+      midArea += area;
+    }
+  }
+
+  return {
+    simTimeSec,
+    dayOfYear: sun.dayOfYear,
+    hourOfDay: sun.hourOfDay,
+    declDeg: (sun.declRad * 180.0) / Math.PI,
+    totalMassKg: totalMass,
+    minMslpHpa: minMslp / 100.0,
+    maxMslpHpa: maxMslp / 100.0,
+    maxWind10Kt: maxWindMs * 1.943844,
+    meanTemp2mC: sumT2mArea / Math.max(1.0, totalArea) - 273.15,
+    maxCape,
+    itczLatDeg: itczDen > 1e-6 ? itczNum / itczDen : 0.0,
+    meanTradeU10Ms: tradeArea > 0 ? tradeU / tradeArea : 0.0,
+    meanMidLatU10Ms: midArea > 0 ? midU / midArea : 0.0,
+    hasNonFinite,
+  };
+}

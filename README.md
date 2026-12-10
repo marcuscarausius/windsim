@@ -1,0 +1,72 @@
+# WindSim — GPU-Accelerated Naval Physics & Sailing Simulation Prototype
+
+**WindSim** is a physically grounded, GPU-accelerated 3D sailing simulation prototype built with **TypeScript, Vite, Vitest, and raw WebGPU (`WGSL`)** with **zero external runtime dependencies** (no Three.js or physics libraries).
+
+The prototype prioritizes numerical fidelity and broad naval-architecture flexibility across historical-to-modern **displacement** sailing vessels — from 18th-century square-rigged warships with structural timber bar keels to traditional full-keel cutters and modern fin-keel sloops — including arbitrary 3D mass/inertia distributions (cargo, cannons, ballast) for future gameplay systems.
+
+---
+
+## Quick Start
+
+Requires Node.js and a WebGPU-capable browser (Chrome/Edge 113+ on Windows/macOS/Linux).
+
+```bash
+npm install
+npm run dev       # Start Vite dev server:
+                  #   Sailboat sim: http://localhost:5173/index.html
+                  #   Global NWP:   http://localhost:5173/weather.html
+npm test          # Run all 28 Vitest physics & numerical unit tests
+npm run build     # Type-check (tsc --noEmit) and multi-page production build
+```
+
+> **Windows PowerShell 5.1 note:** Do not use `&&` command chaining; use `; if ($LASTEXITCODE -eq 0) { ... }`.
+
+---
+
+## Completed Milestones (M1–M4)
+
+| Milestone | Scope | Key Physics & GPU Capabilities |
+| :--- | :--- | :--- |
+| **M1** | **Hydrostatics, 6-DOF & Mass/Inertia** | Symplectic 6-DOF rigid body, arbitrary 3D box mass/inertia composition (parallel-axis theorem), watertight parametric hulls, exact clipped-triangle 3D hydrostatics (CPU + WGSL GPU), static righting arm $GZ(\phi)$ curve, minimal raw WebGPU renderer & HUD. |
+| **M2** | **2D Spectral Deep-Water Kelvin Wake** | `128×128` radix-2 2D FFT on CPU and WGSL GPU, energy-conserving 3-depth-band two-way hull–wave coupling ($\omega = \sqrt{g|k|}$), ship-centered toroidal sponge layer, ITTC-57 skin friction, Wigley parabolic hull Michell analytical benchmark. |
+| **M3** | **3D Hull Panel Hydrodynamics (BEM)** | Unified 3D Morino Source–Doublet Boundary Element Method with free-surface mirror image, automatic Kutta trailing-edge wake shedding, sharp-edge cross-flow separation (timber bar keel / chines), GPU-side Preconditioned BiCGSTAB, articulated 3D NACA rudders, `Hydro Cp` heatmap & 3D Kutta wake ribbons. |
+| **M4** | **3D Sailplan, Articulated Spars & VLM** | Parametric 3D sailplans & articulated spars (Frigate square rig, Gaff Cutter, Bermudan Sloop), 3D Vortex-Ring Lattice (VLM) with waterplane mirror, altitude wind shear, Kutta–Joukowski 3D induced drag, Kirchhoff post-stall/downwind bluff-body blend, multi-mast wind shadow, zero-copy coupled `Aero+Hydro Cp` rendering & sailing HUD. |
+| **M5 (Standalone)** | **Global NWP Weather Simulation (`weather.html`)** | 8-level Hybrid $\sigma$–$p$ Hydrostatic Primitive Equations on an equiangular cubed sphere (`C48`/`C64`/`C96`) in WebGPU (`WGSL`) + CPU reference, 3D tangent-plane velocities with geodesic parallel transport, Rhie–Chow + TVD fluxes, Frierson 2-stream gray radiation, implicit Thomas PBL, Simplified Betts–Miller moist convection with native CAPE/CIN & thunderstorm parametrization, 24-hour diurnal cycle, year-scaled slab ocean + land bucket (`0%–100%` ocean including aquaplanets), seamless 3D planet globe & 36,000 GPU wind streamlines. |
+
+---
+
+## Vessel Presets
+
+1. **Age-of-Sail Frigate (36 m):** Bluff bow, tumblehome topsides, structural timber bar keel (cross-flow separation dominated), articulated transom-hung rudder, 9 articulated sails (7 square sails on bracing yards across 3 masts + gaff spanker + bowsprit jib), movable port/starboard gun decks & stone ballast.
+2. **Traditional Full-Keel Cutter (11.5 m):** Wineglass long keel bridging hydrofoil lift and structural stability, gaff mainsail (boom + gaff spar), staysail, and bowsprit jib.
+3. **Modern Fin-Keel Sloop (12.2 m):** Wide canoe body with detached NACA 0012 fin keel + lead bulb and spade rudder, Bermudan mainsail and 110% overlapping genoa.
+4. **Wigley Parabolic Hull (16 m):** Canonical naval-architecture towing-tank benchmark hull ($\eta = \frac{B}{2}(1 - (2x/L)^2)(1 - (z/T)^2)$) validated against Michell's 1898 analytical wave-resistance integral.
+
+---
+
+## Interactive Controls & HUD
+
+- **Camera:** Left-drag to orbit, scroll wheel to zoom.
+- **Helm (3D Articulated Rudder):** `A` / `D` or `←` / `→` to steer rudder (`±32°`), `Space` to center rudder, or drag the HUD slider.
+- **Propulsion Modes:**
+  - `Sail (Wind)`: Coupled 3D VLM sail aerodynamics + 3D BEM hull hydrodynamics + Kelvin wake. Includes TWS (`0–35 kn`), TWD (`0–360°`), quick Point-of-Sail presets (`Close 48°`, `Beam 90°`, `Broad 140°`, `Run 180°`), `Auto-Trim` vs. manual Yard Brace / Main Sheet / Jib Sheet / Reefing sliders.
+  - `Thrust` / `Tow (Fr)`: Controlled towing-tank experiments with target Froude number and optional beam side-wind load.
+- **Visualization Modes:** `Natural` (wood/canvas), `Hydro P` (hydrostatic + wake pressure), `Aero+Hydro Cp` (zero-copy coupled sail $\Delta C_p$ and submerged hull/keel/rudder $C_p$), and `Wet+Wire` (submergence + wireframe).
+- **Mass, Ballast & Cargo Panel:** Toggle items on/off, adjust mass or lateral `Y` offset live, or click `+ Deck Guns / Cargo` to watch $GM_0$, $GZ(\phi)$, list, and heel stiffness respond immediately.
+- **Solver Parity:** Switch between `GPU Compute (WGSL)` and `CPU Reference`, or click **`Run 3-Solver CPU vs GPU Parity`** to benchmark Hydrostatics, 3D Hull BEM, and 3D Sail VLM side by side.
+
+---
+
+## Suggested Next Directions (Milestone 5+)
+
+1. **Dynamic Cloth Sails & Running Rigging (GPU XPBD + VLM FSI):** Deformable membrane sails driven by live VLM $\Delta C_p$ for physical luffing, backwinding, twist/draft control via sheet tension, tacking/gybing cloth inversion, and shroud/rigging loads.
+2. **Parametric Vessel Designer & Automated GPU VPP Polar Plotter:** Live UI for sculpting custom hulls/keels/multi-mast rigs (Square, Gaff, Bermudan, Lateen, Junk) with JSON save/load and automated wind-angle sweeps generating live polar speed/VMG diagrams.
+3. **Spectral Ocean Seakeeping & Gameplay Mechanics:** Multi-directional GPU JONSWAP FFT ocean, wind gusts/shifts, helm compass & autopilot, compartment flooding, cannon broadside 6-DOF recoil, and shiftable cargo loads.
+
+---
+
+## Documentation Index
+
+- **[AGENTS.md](./AGENTS.md)** — Agent onboarding & workspace guidelines: build/test commands, shared WebGPU/WGSL constraints, non-negotiable numerical invariants, and verification checklist.
+- **[WEATHER_NWP.md](./WEATHER_NWP.md)** — Complete numerical-methods, atmospheric-physics, GPU buffer layout, and codebase guide for the Global NWP Weather Simulation (`weather.html`, `src/weather/`).
+- **[ARCHITECTURE.md](./ARCHITECTURE.md)** — Complete engineering reference for the Sailboat Physics & Sailing Prototype (`index.html`, `src/physics/`, `src/geometry/`).

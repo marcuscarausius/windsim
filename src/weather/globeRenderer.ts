@@ -1,0 +1,648 @@
+/**
+ * Raw WebGPU 3D Planet & Weather Visualizer for WindSim's Global NWP Demo.
+ *
+ * Renders the procedural planet mesh zero-copy directly from NwpGpuSolver's
+ * storage buffers (cellGeom, surfPool, diag2d, statePool) + 10,000 live
+ * GPU-advected spherical wind streamline ribbons, anti-aliased 4 hPa isobars,
+ * clouds, CAPE/thunderstorm glow, day/night solar terminator, latitude grid,
+ * subsolar marker, and interactive click-to-probe weather station pin.
+ */
+
+import { Mat4, mat4LookAt, mat4Mul, mat4PerspectiveZeroToOne } from '../math/mat';
+import { Vec3, vec3 } from '../math/vec3';
+import { faceAlphaBetaToUnitVec } from './cubedSphere';
+import { NwpGpuSolver } from './nwpGpu';
+import globeShadersWgsl from './globeShaders.wgsl?raw';
+import globeParticlesWgsl from './globeParticles.wgsl?raw';
+
+export type WeatherVizMode = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+// 0 = Composite Weather, 1 = 10m Wind, 2 = MSLP & Isobars,
+// 3 = CAPE & Thunderstorms, 4 = Precipitation (ITCZ), 5 = Surface Temp, 6 = 500 hPa Jet
+
+export interface GlobeRenderOptions {
+  vizMode: WeatherVizMode;
+  showClouds: boolean;
+  showIsobars: boolean;
+  showDayNight: boolean;
+  showGraticule: boolean;
+  showStreamlines: boolean;
+  showStormGlow: boolean;
+}
+
+const NUM_PARTICLES = 36_000;
+const MESH_DIVS = 56; // 6 x 56 x 56 x 2 = 37,632 tris -> crisp sphere silhouette
+
+async function createCheckedShader(
+  device: GPUDevice,
+  code: string,
+  label: string,
+): Promise<GPUShaderModule> {
+  const mod = device.createShaderModule({ code, label });
+  const info = await mod.getCompilationInfo();
+  const errs = info.messages.filter((m) => m.type === 'error');
+  if (errs.length > 0) {
+    throw new Error(
+      `WGSL error in ${label}:\n` +
+        errs.map((e) => `${label}:${e.lineNum}:${e.linePos} ${e.message}`).join('\n'),
+    );
+  }
+  return mod;
+}
+
+/** Build a smooth unit cubed-sphere triangle mesh (positions = unit sphere directions) */
+function buildSphereMesh(divs: number): { vertices: Float32Array; indices: Uint32Array } {
+  const vertsPerFace = (divs + 1) * (divs + 1);
+  const vertices = new Float32Array(6 * vertsPerFace * 3);
+  const indices = new Uint32Array(6 * divs * divs * 6);
+
+  let vOff = 0;
+  let iOff = 0;
+  for (let f = 0; f < 6; f++) {
+    const faceBase = f * vertsPerFace;
+    for (let j = 0; j <= divs; j++) {
+      const beta = ((j / divs) * 2.0 - 1.0) * (Math.PI * 0.25);
+      for (let i = 0; i <= divs; i++) {
+        const alpha = ((i / divs) * 2.0 - 1.0) * (Math.PI * 0.25);
+        const [x, y, z] = faceAlphaBetaToUnitVec(f, alpha, beta);
+        vertices[vOff++] = x;
+        vertices[vOff++] = y;
+        vertices[vOff++] = z;
+      }
+    }
+    for (let j = 0; j < divs; j++) {
+      for (let i = 0; i < divs; i++) {
+        const v00 = faceBase + j * (divs + 1) + i;
+        const v10 = v00 + 1;
+        const v01 = v00 + (divs + 1);
+        const v11 = v01 + 1;
+        indices[iOff++] = v00;
+        indices[iOff++] = v10;
+        indices[iOff++] = v11;
+        indices[iOff++] = v00;
+        indices[iOff++] = v11;
+        indices[iOff++] = v01;
+      }
+    }
+  }
+  return { vertices, indices };
+}
+
+/** Z-up Spherical Planet Orbit Camera with drag-vs-click probe support */
+export class PlanetOrbitCamera {
+  public yaw = 0.55;
+  public pitch = 0.34;
+  public distance = 3.05;
+
+  private dragging = false;
+  private movedPx = 0;
+  private lastX = 0;
+  private lastY = 0;
+  private onPickCallback: ((clientX: number, clientY: number) => void) | null = null;
+
+  constructor(private canvas: HTMLCanvasElement) {
+    canvas.addEventListener('pointerdown', this.onDown);
+    window.addEventListener('pointermove', this.onMove);
+    window.addEventListener('pointerup', this.onUp);
+    canvas.addEventListener('wheel', this.onWheel, { passive: false });
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+
+  public setOnPick(cb: (clientX: number, clientY: number) => void): void {
+    this.onPickCallback = cb;
+  }
+
+  public getEye(): Vec3 {
+    const cp = Math.cos(this.pitch);
+    return vec3(
+      this.distance * cp * Math.cos(this.yaw),
+      this.distance * cp * Math.sin(this.yaw),
+      this.distance * Math.sin(this.pitch),
+    );
+  }
+
+  public getViewProj(aspect: number): { viewProj: Mat4; eye: Vec3; view: Mat4; proj: Mat4 } {
+    const eye = this.getEye();
+    const view = mat4LookAt(eye, vec3(0, 0, 0), vec3(0, 0, 1));
+    const proj = mat4PerspectiveZeroToOne((42 * Math.PI) / 180, aspect, 0.05, 50.0);
+    return { viewProj: mat4Mul(proj, view), eye, view, proj };
+  }
+
+  /** Ray-sphere intersection for clicking any location on the unit planet sphere */
+  public pickUnitSphere(clientX: number, clientY: number): Vec3 | null {
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const ndcX = ((clientX - rect.left) / rect.width) * 2.0 - 1.0;
+    const ndcY = 1.0 - ((clientY - rect.top) / rect.height) * 2.0;
+    const aspect = rect.width / rect.height;
+
+    const eye = this.getEye();
+    // Construct camera basis matching mat4LookAt(eye, origin, +Z)
+    const invD = 1.0 / Math.hypot(eye.x, eye.y, eye.z);
+    const fwd = vec3(-eye.x * invD, -eye.y * invD, -eye.z * invD);
+    // right = normalize(fwd x up)
+    let rx = fwd.y;
+    let ry = -fwd.x;
+    let rz = 0;
+    const rLen = Math.hypot(rx, ry, rz) || 1;
+    rx /= rLen; ry /= rLen; rz /= rLen;
+    // camUp = right x fwd
+    const ux = ry * fwd.z - rz * fwd.y;
+    const uy = rz * fwd.x - rx * fwd.z;
+    const uz = rx * fwd.y - ry * fwd.x;
+
+    const tanHalfFov = Math.tan((42 * Math.PI) / 360);
+    let dx = fwd.x + ndcX * aspect * tanHalfFov * rx + ndcY * tanHalfFov * ux;
+    let dy = fwd.y + ndcX * aspect * tanHalfFov * ry + ndcY * tanHalfFov * uy;
+    let dz = fwd.z + ndcX * aspect * tanHalfFov * rz + ndcY * tanHalfFov * uz;
+    const dLen = Math.hypot(dx, dy, dz);
+    dx /= dLen; dy /= dLen; dz /= dLen;
+
+    // Solve |eye + t*dir|^2 = 1
+    const b = eye.x * dx + eye.y * dy + eye.z * dz;
+    const c = eye.x * eye.x + eye.y * eye.y + eye.z * eye.z - 1.0;
+    const disc = b * b - c;
+    if (disc < 0) return null;
+    const t = -b - Math.sqrt(disc);
+    if (t <= 0) return null;
+
+    const hx = eye.x + t * dx;
+    const hy = eye.y + t * dy;
+    const hz = eye.z + t * dz;
+    const hLen = Math.hypot(hx, hy, hz) || 1;
+    return vec3(hx / hLen, hy / hLen, hz / hLen);
+  }
+
+  private onDown = (e: PointerEvent): void => {
+    this.dragging = true;
+    this.movedPx = 0;
+    this.lastX = e.clientX;
+    this.lastY = e.clientY;
+    this.canvas.setPointerCapture(e.pointerId);
+  };
+
+  private onMove = (e: PointerEvent): void => {
+    if (!this.dragging) return;
+    const dx = e.clientX - this.lastX;
+    const dy = e.clientY - this.lastY;
+    this.movedPx += Math.hypot(dx, dy);
+    this.lastX = e.clientX;
+    this.lastY = e.clientY;
+    const speed = 0.0055 * Math.max(0.35, (this.distance - 0.9) / 2.2);
+    this.yaw -= dx * speed;
+    this.pitch = Math.max(-1.52, Math.min(1.52, this.pitch + dy * speed));
+  };
+
+  private onUp = (e: PointerEvent): void => {
+    if (!this.dragging) return;
+    this.dragging = false;
+    if (this.movedPx < 5.0 && this.onPickCallback) {
+      this.onPickCallback(e.clientX, e.clientY);
+    }
+  };
+
+  private onWheel = (e: WheelEvent): void => {
+    e.preventDefault();
+    const factor = Math.exp(e.deltaY * 0.0011);
+    this.distance = Math.max(1.32, Math.min(6.2, this.distance * factor));
+  };
+}
+
+export class GlobeRenderer {
+  public readonly device: GPUDevice;
+  public readonly context: GPUCanvasContext;
+  public readonly format: GPUTextureFormat;
+  public readonly camera: PlanetOrbitCamera;
+
+  private readonly globeUniformBuf: GPUBuffer;
+  private readonly particleUniformBuf: GPUBuffer;
+  private readonly sphereVertBuf: GPUBuffer;
+  private readonly sphereIdxBuf: GPUBuffer;
+  private readonly sphereIdxCount: number;
+
+  private readonly particleCurrBuf: GPUBuffer;
+  private readonly particlePrevBuf: GPUBuffer;
+  private visualElevBuf: GPUBuffer | null = null;
+
+  private readonly planetPipeline: GPURenderPipeline;
+  private readonly streamPipeline: GPURenderPipeline;
+  private readonly particleComputePipeline: GPUComputePipeline;
+
+  private readonly renderBgl0: GPUBindGroupLayout;
+  private readonly renderBgl1: GPUBindGroupLayout;
+  private readonly particleCompBgl: GPUBindGroupLayout;
+
+  private renderBg0: GPUBindGroup | null = null;
+  private renderBg1: GPUBindGroup | null = null;
+  private particleCompBg: GPUBindGroup | null = null;
+
+  private boundGridN = 64;
+  private msaaTexture: GPUTexture | null = null;
+  private depthTexture: GPUTexture | null = null;
+  private texW = 0;
+  private texH = 0;
+  private animTimeSec = 0;
+
+  private constructor(
+    canvas: HTMLCanvasElement,
+    device: GPUDevice,
+    context: GPUCanvasContext,
+    format: GPUTextureFormat,
+    renderMod: GPUShaderModule,
+    particleMod: GPUShaderModule,
+  ) {
+    this.device = device;
+    this.context = context;
+    this.format = format;
+    this.camera = new PlanetOrbitCamera(canvas);
+
+    // Uniform buffers
+    // GlobeUniforms: mat4 (64B) + 5 x vec4 (80B) = 144 bytes -> round to 160B
+    this.globeUniformBuf = device.createBuffer({
+      label: 'globe-uniforms',
+      size: 160,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.particleUniformBuf = device.createBuffer({
+      label: 'particle-uniforms',
+      size: 32,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    // Sphere mesh
+    const mesh = buildSphereMesh(MESH_DIVS);
+    this.sphereIdxCount = mesh.indices.length;
+    this.sphereVertBuf = device.createBuffer({
+      label: 'sphere-verts',
+      size: mesh.vertices.byteLength,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(this.sphereVertBuf, 0, mesh.vertices.buffer);
+
+    this.sphereIdxBuf = device.createBuffer({
+      label: 'sphere-indices',
+      size: mesh.indices.byteLength,
+      usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(this.sphereIdxBuf, 0, mesh.indices.buffer);
+
+    // Seed 10,000 streamline particles uniformly on the sphere
+    const initCurr = new Float32Array(NUM_PARTICLES * 4);
+    const initPrev = new Float32Array(NUM_PARTICLES * 4);
+    for (let i = 0; i < NUM_PARTICLES; i++) {
+      const z = Math.random() * 2.0 - 1.0;
+      const phi = Math.random() * Math.PI * 2.0;
+      const r = Math.sqrt(Math.max(0, 1.0 - z * z));
+      const x = r * Math.cos(phi);
+      const y = r * Math.sin(phi);
+      initCurr[i * 4 + 0] = x;
+      initCurr[i * 4 + 1] = y;
+      initCurr[i * 4 + 2] = z;
+      initCurr[i * 4 + 3] = Math.random(); // staggered age [0..1]
+      initPrev[i * 4 + 0] = x;
+      initPrev[i * 4 + 1] = y;
+      initPrev[i * 4 + 2] = z;
+      initPrev[i * 4 + 3] = 0.0;
+    }
+
+    this.particleCurrBuf = device.createBuffer({
+      label: 'wind-particles-curr',
+      size: initCurr.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(this.particleCurrBuf, 0, initCurr.buffer);
+
+    this.particlePrevBuf = device.createBuffer({
+      label: 'wind-particles-prev',
+      size: initPrev.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(this.particlePrevBuf, 0, initPrev.buffer);
+
+    // Bind group layouts
+    this.renderBgl0 = device.createBindGroupLayout({
+      label: 'globe-render-bgl0',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: 'uniform' },
+        },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: 'read-only-storage' },
+        },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: 'read-only-storage' },
+        },
+        {
+          binding: 3,
+          visibility: GPUShaderStage.FRAGMENT,
+          buffer: { type: 'read-only-storage' },
+        },
+        {
+          binding: 4,
+          visibility: GPUShaderStage.FRAGMENT,
+          buffer: { type: 'read-only-storage' },
+        },
+      ],
+    });
+
+    this.renderBgl1 = device.createBindGroupLayout({
+      label: 'globe-stream-bgl1',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+
+    this.particleCompBgl = device.createBindGroupLayout({
+      label: 'globe-particle-comp-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
+
+    this.planetPipeline = device.createRenderPipeline({
+      label: 'globe-planet-pipeline',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.renderBgl0] }),
+      vertex: {
+        module: renderMod,
+        entryPoint: 'vsPlanet',
+        buffers: [
+          {
+            arrayStride: 12,
+            attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+          },
+        ],
+      },
+      fragment: {
+        module: renderMod,
+        entryPoint: 'fsPlanet',
+        targets: [{ format }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'back' },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+      multisample: { count: 4 },
+    });
+
+    this.streamPipeline = device.createRenderPipeline({
+      label: 'globe-stream-pipeline',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.renderBgl0, this.renderBgl1] }),
+      vertex: {
+        module: renderMod,
+        entryPoint: 'vsWindStream',
+      },
+      fragment: {
+        module: renderMod,
+        entryPoint: 'fsWindStream',
+        targets: [
+          {
+            format,
+            blend: {
+              color: {
+                srcFactor: 'src-alpha',
+                dstFactor: 'one-minus-src-alpha',
+                operation: 'add',
+              },
+              alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            },
+          },
+        ],
+      },
+      primitive: { topology: 'line-list' },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
+      multisample: { count: 4 },
+    });
+
+    this.particleComputePipeline = device.createComputePipeline({
+      label: 'globe-particle-compute',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.particleCompBgl] }),
+      compute: { module: particleMod, entryPoint: 'stepWindParticles' },
+    });
+  }
+
+  public static async create(canvas: HTMLCanvasElement): Promise<GlobeRenderer> {
+    if (!navigator.gpu) {
+      throw new Error('WebGPU is not available in this browser.');
+    }
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) {
+      throw new Error('Failed to acquire a WebGPU adapter.');
+    }
+    const device = await adapter.requestDevice();
+    device.addEventListener('uncapturederror', (e) => {
+      console.error('WebGPU uncaptured error:', e.error?.message ?? e);
+    });
+
+    const context = canvas.getContext('webgpu');
+    if (!context) {
+      throw new Error('Failed to acquire WebGPU canvas context.');
+    }
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    context.configure({ device, format, alphaMode: 'opaque' });
+
+    const [renderMod, particleMod] = await Promise.all([
+      createCheckedShader(device, globeShadersWgsl, 'globeShaders.wgsl'),
+      createCheckedShader(device, globeParticlesWgsl, 'globeParticles.wgsl'),
+    ]);
+    return new GlobeRenderer(canvas, device, context, format, renderMod, particleMod);
+  }
+
+  /** Bind renderer zero-copy to the active NwpGpuSolver buffers and visual elevation */
+  public bindSolver(gpuSolver: NwpGpuSolver, visualElev: Float32Array): void {
+    this.boundGridN = gpuSolver.grid.N;
+    if (this.visualElevBuf) {
+      this.visualElevBuf.destroy();
+    }
+    this.visualElevBuf = this.device.createBuffer({
+      label: 'globe-visualElev',
+      size: visualElev.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(
+      this.visualElevBuf,
+      0,
+      visualElev.buffer,
+      visualElev.byteOffset,
+      visualElev.byteLength,
+    );
+
+    this.renderBg0 = this.device.createBindGroup({
+      label: 'globe-render-bg0',
+      layout: this.renderBgl0,
+      entries: [
+        { binding: 0, resource: { buffer: this.globeUniformBuf } },
+        { binding: 1, resource: { buffer: gpuSolver.cellGeomBuffer } },
+        { binding: 2, resource: { buffer: this.visualElevBuf } },
+        { binding: 3, resource: { buffer: gpuSolver.surfPoolBuffer } },
+        { binding: 4, resource: { buffer: gpuSolver.diag2dBuffer } },
+      ],
+    });
+
+    this.renderBg1 = this.device.createBindGroup({
+      label: 'globe-render-bg1',
+      layout: this.renderBgl1,
+      entries: [
+        { binding: 0, resource: { buffer: this.particleCurrBuf } },
+        { binding: 1, resource: { buffer: this.particlePrevBuf } },
+      ],
+    });
+
+    this.particleCompBg = this.device.createBindGroup({
+      label: 'globe-particle-comp-bg',
+      layout: this.particleCompBgl,
+      entries: [
+        { binding: 0, resource: { buffer: this.particleUniformBuf } },
+        { binding: 1, resource: { buffer: gpuSolver.diag2dBuffer } },
+        { binding: 2, resource: { buffer: gpuSolver.statePoolBuffer } },
+        { binding: 3, resource: { buffer: this.particleCurrBuf } },
+        { binding: 4, resource: { buffer: this.particlePrevBuf } },
+      ],
+    });
+  }
+
+  private ensureTargets(w: number, h: number): void {
+    if (w === this.texW && h === this.texH && this.msaaTexture && this.depthTexture) return;
+    this.msaaTexture?.destroy();
+    this.depthTexture?.destroy();
+    this.texW = w;
+    this.texH = h;
+    this.msaaTexture = this.device.createTexture({
+      label: 'globe-msaa',
+      size: [w, h],
+      sampleCount: 4,
+      format: this.format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    this.depthTexture = this.device.createTexture({
+      label: 'globe-depth',
+      size: [w, h],
+      sampleCount: 4,
+      format: 'depth24plus',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+  }
+
+  public render(
+    canvas: HTMLCanvasElement,
+    dtFrame: number,
+    options: GlobeRenderOptions,
+    sun: { sunX: number; sunY: number; sunZ: number; declRad: number },
+    axialTiltRad: number,
+    probeDir: Vec3 | null,
+  ): void {
+    if (!this.renderBg0 || !this.renderBg1 || !this.particleCompBg) return;
+
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    this.ensureTargets(w, h);
+    this.animTimeSec += Math.min(0.05, dtFrame);
+
+    const aspect = w / h;
+    const { viewProj, eye } = this.camera.getViewProj(aspect);
+    const useJet500 = options.vizMode === 6;
+
+    let bitmask = 0;
+    if (options.showClouds) bitmask |= 1;
+    if (options.showIsobars) bitmask |= 2;
+    if (options.showDayNight) bitmask |= 4;
+    if (options.showGraticule) bitmask |= 8;
+    if (options.showStormGlow) bitmask |= 16;
+    if (useJet500) bitmask |= 32;
+
+    // Upload GlobeUniforms (160B)
+    const uBuf = new ArrayBuffer(160);
+    const f32 = new Float32Array(uBuf);
+    const u32 = new Uint32Array(uBuf);
+    f32.set(viewProj, 0); // 0..15
+    f32[16] = eye.x; f32[17] = eye.y; f32[18] = eye.z; f32[19] = 1.0;
+    f32[20] = sun.sunX; f32[21] = sun.sunY; f32[22] = sun.sunZ; f32[23] = sun.declRad;
+    f32[24] = probeDir ? probeDir.x : 0;
+    f32[25] = probeDir ? probeDir.y : 0;
+    f32[26] = probeDir ? probeDir.z : 1;
+    f32[27] = probeDir ? 1.0 : 0.0;
+    u32[28] = this.boundGridN;
+    u32[29] = options.vizMode;
+    u32[30] = bitmask;
+    u32[31] = NUM_PARTICLES;
+    f32[32] = dtFrame;
+    f32[33] = this.animTimeSec;
+    f32[34] = axialTiltRad;
+    f32[35] = useJet500 ? 0.0022 : 0.0042;
+    this.device.queue.writeBuffer(this.globeUniformBuf, 0, uBuf);
+
+    // Upload ParticleUniforms (32B)
+    const pBuf = new ArrayBuffer(32);
+    const pu32 = new Uint32Array(pBuf);
+    const pf32 = new Float32Array(pBuf);
+    pu32[0] = this.boundGridN;
+    pu32[1] = NUM_PARTICLES;
+    pu32[2] = useJet500 ? 1 : 0;
+    pu32[3] = 0;
+    pf32[4] = dtFrame;
+    pf32[5] = this.animTimeSec;
+    pf32[6] = useJet500 ? 0.0022 : 0.0045;
+    pf32[7] = useJet500 ? 0.0011 : 0.0023;
+    this.device.queue.writeBuffer(this.particleUniformBuf, 0, pBuf);
+
+    const encoder = this.device.createCommandEncoder({ label: 'globe-frame' });
+
+    // 1. Advect GPU streamline particles along live NWP wind field
+    if (options.showStreamlines) {
+      const cPass = encoder.beginComputePass({ label: 'streamline-advect' });
+      cPass.setPipeline(this.particleComputePipeline);
+      cPass.setBindGroup(0, this.particleCompBg);
+      cPass.dispatchWorkgroups(Math.ceil(NUM_PARTICLES / 64));
+      cPass.end();
+    }
+
+    // 2. Render 3D planet + streamlines
+    const colorView = this.context.getCurrentTexture().createView();
+    const rPass = encoder.beginRenderPass({
+      label: 'globe-render-pass',
+      colorAttachments: [
+        {
+          view: this.msaaTexture!.createView(),
+          resolveTarget: colorView,
+          clearValue: { r: 0.015, g: 0.025, b: 0.055, a: 1.0 },
+          loadOp: 'clear',
+          storeOp: 'discard',
+        },
+      ],
+      depthStencilAttachment: {
+        view: this.depthTexture!.createView(),
+        depthClearValue: 1.0,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'discard',
+      },
+    });
+
+    rPass.setPipeline(this.planetPipeline);
+    rPass.setBindGroup(0, this.renderBg0);
+    rPass.setVertexBuffer(0, this.sphereVertBuf);
+    rPass.setIndexBuffer(this.sphereIdxBuf, 'uint32');
+    rPass.drawIndexed(this.sphereIdxCount);
+
+    if (options.showStreamlines) {
+      rPass.setPipeline(this.streamPipeline);
+      rPass.setBindGroup(0, this.renderBg0);
+      rPass.setBindGroup(1, this.renderBg1);
+      rPass.draw(NUM_PARTICLES * 2);
+    }
+
+    rPass.end();
+    this.device.queue.submit([encoder.finish()]);
+  }
+}

@@ -1,0 +1,51 @@
+# WindSim — Agent Handoff & Workspace Guidelines
+
+This repository (`c:\Users\mjmrp\windsim`) contains **WindSim**, a GPU-accelerated sailing and global weather simulation prototype built with **TypeScript + Vite + Vitest + raw WebGPU (`WGSL`)** and **zero external runtime dependencies**.
+
+It currently houses two standalone interactive WebGPU demos sharing math utilities and build/test tooling:
+1. **Sailboat Naval Physics & Sailing Prototype (`index.html`, `src/main.ts`)** — 6-DOF rigid body, clipped-triangle 3D hydrostatics, 2D spectral Kelvin wake, 3D Morino BEM hull hydrodynamics, and 3D VLM sail aerodynamics. Full reference: **[ARCHITECTURE.md](./ARCHITECTURE.md)**.
+2. **Global NWP Weather Simulation Demo (`weather.html`, `src/weather/weatherMain.ts`)** — 8-level Hybrid $\sigma$–$p$ Hydrostatic Primitive Equations on an equiangular cubed sphere (`C48`/`C64`/`C96`) with 2-stream gray radiation, implicit PBL, Simplified Betts–Miller moist convection (native CAPE/CIN), 24-hour diurnal cycle, interactive slab ocean/land bucket, 36,000 GPU wind streamlines, and seamless 3D globe rendering. Full reference: **[WEATHER_NWP.md](./WEATHER_NWP.md)**.
+
+---
+
+## Quick Commands (Windows PowerShell 5.1)
+
+> **Shell rule:** This workspace runs Windows PowerShell 5.1 — do **not** chain commands with `&&` or `||`; use `;` and check `$LASTEXITCODE`.
+
+```powershell
+npm run dev     # Start Vite dev server:
+                #   Sailboat sim: http://localhost:5173/index.html
+                #   Global NWP:   http://localhost:5173/weather.html
+npm test        # Run all 8 Vitest suites (28 tests: 23 sailing + 5 NWP)
+npm run build   # Strict tsc --noEmit + multi-page Vite production build
+```
+
+---
+
+## Core Constraints & Non-Negotiable Engineering Invariants
+
+Read **[ARCHITECTURE.md](./ARCHITECTURE.md)** (Sailboat) and **[WEATHER_NWP.md](./WEATHER_NWP.md)** (Global NWP) before editing solvers or shaders. Never violate these invariants:
+
+### Shared WebGPU / WGSL Invariants
+1. **Zero Runtime Dependencies:** Keep `dependencies` empty in `package.json` (only dev tooling like `vite`, `typescript`, `vitest`, `@webgpu/types`).
+2. **8-Storage-Buffer Per-Stage Limit:** Default `adapter.requestDevice()` limits `maxStorageBuffersPerShaderStage = 8`. Pack multi-slot arrays into pooled storage buffers (`workVecs` in BEM/VLM; `statePool`/`surfPool` in NWP) so every shader stays $\le 8$.
+3. **WGSL Reserved Keywords & Eager `select`:** Never use `half`, `filter`, or other WGSL §15.2 reserved words as identifiers. Never divide inside `select(0.0, a / b, cond)` (both operands evaluate eagerly); use explicit `if` guards. Always check `shaderModule.getCompilationInfo()` and wire `device.onuncapturederror`.
+4. **Vertex/Fragment Storage Access:** Vertex and fragment shaders may only bind `var<storage, read>` (`read-only-storage`); keep `read_write` compute passes in separate shader modules (e.g., `globeParticles.wgsl` vs. `globeShaders.wgsl`).
+5. **Serialized & Destroy-Safe `mapAsync` Readbacks:** Chain GPU readbacks through a promise queue so UI/parity checks cannot race on `MAP_READ` buffers, and guard `mapAsync` with `try/catch` + `this.destroyed` checks so world/vessel rebuilds never emit uncaught `AbortError`s.
+6. **CPU + GPU Parity Culture:** Every physics solver maintains a paired CPU reference (`*Cpu.ts`) and WGSL GPU solver (`*Gpu.ts` + `*.wgsl`) sharing exact buffer layouts, validated by Vitest analytical/conservation benchmarks and live in-app parity checks.
+
+### Global NWP-Specific Invariants (`src/weather/`)
+1. **Exact Simmons–Burridge `alpha` & Isothermal Reference Splitting:** Clamp `alpha` only to `[1e-4, 0.99]` (never `0.05` — surface level `k=7` has $\alpha_7 \approx 0.0255$) and keep `pMid = pBot * exp(-alpha)` paired with `T_REF = 288 K` reference splitting so lake-at-rest over steep mountains stays `< 0.01 kt`.
+2. **Sign-Safe Venkatakrishnan Slope Limiter:** Always compute $a = \max(0, \pm \Delta_{\max/\min}) \ge 0$ and $b = |\Delta_f| > 0$ so the limiter strictly stays in $(0, 1]$.
+3. **Terrain-Referenced $\theta'$ Hyperdiffusion:** Always apply $\nabla^4$ to $\theta' = \theta - T_{\text{ref}}(p_{\text{ref}}/p_{\text{mid}})^\kappa$ (never raw $\theta$ across mountain slopes) and respect the 2D biharmonic eigenvalue limit $64/\Delta x_{\min}^4$.
+4. **Float32-Unbiased RK3 Stage Combine:** Use `u0 + w * (uEul - u0)` (never `(1 - w) * u0 + w * uEul`) to eliminate the IEEE-754 `f32(1/3) + f32(2/3)` systematic mass-drift bias.
+5. **Cross-Face Bilinear Sampling:** In `globeShaders.wgsl` and `globeParticles.wgsl`, always resolve out-of-bounds bilinear taps across cube faces via `resolveFaceTap()` so cube edges remain $C^0$-seamless with zero `fwidth()` contour seams.
+6. **Full `0%–100%` Ocean Coverage Support:** Preserve exact edge-case handling in `planetGenerator.ts` for `100%` aquaplanets (deep bathymetry, zero land/coastlines) and `0%` dry worlds.
+
+---
+
+## Verification Standard Before Finishing Changes
+
+1. Run `npm run build` (`tsc --noEmit && vite build`) — must pass with 0 errors.
+2. Run `npm test` — all 28+ unit tests across both Sailboat and NWP suites must pass.
+3. For GPU/visual/shader changes, verify live in a WebGPU browser (`http://localhost:5173/weather.html` and/or `index.html`) with **0 console/WebGPU/WGSL errors** and confirm **CPU vs. GPU parity** remains tight (`< 1e-3%` on `ps`/`v` in NWP).

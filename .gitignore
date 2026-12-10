@@ -1,0 +1,17 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+.vite/
+.vite-temp/
+
+# Logs & local environment
+*.log
+npm-debug.log*
+.env
+.env.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
