@@ -18,7 +18,12 @@ npm run dev     # Start Vite dev server:
                 #   Global NWP:   http://localhost:5173/weather.html
 npm test        # Run all 8 Vitest suites (28 tests: 23 sailing + 5 NWP)
 npm run build   # Strict tsc --noEmit + multi-page Vite production build
+npm run deploy  # Build dist/ and publish to GitHub Pages (gh-pages branch)
 ```
+
+Live GitHub Pages site (served from `gh-pages` branch):
+- Sailboat sim: `https://marcuscarausius.github.io/windsim/`
+- Global NWP:   `https://marcuscarausius.github.io/windsim/weather.html`
 
 ---
 

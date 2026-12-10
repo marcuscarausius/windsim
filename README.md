@@ -10,6 +10,10 @@ The prototype prioritizes numerical fidelity and broad naval-architecture flexib
 
 Requires Node.js and a WebGPU-capable browser (Chrome/Edge 113+ on Windows/macOS/Linux).
 
+**Live GitHub Pages Demos:**
+- Sailboat Physics Prototype: https://marcuscarausius.github.io/windsim/
+- Global NWP Weather Simulation: https://marcuscarausius.github.io/windsim/weather.html
+
 ```bash
 npm install
 npm run dev       # Start Vite dev server:
@@ -17,6 +21,7 @@ npm run dev       # Start Vite dev server:
                   #   Global NWP:   http://localhost:5173/weather.html
 npm test          # Run all 28 Vitest physics & numerical unit tests
 npm run build     # Type-check (tsc --noEmit) and multi-page production build
+npm run deploy    # Build dist/ and publish directly to the gh-pages branch
 ```
 
 > **Windows PowerShell 5.1 note:** Do not use `&&` command chaining; use `; if ($LASTEXITCODE -eq 0) { ... }`.
