@@ -14,9 +14,9 @@
  *
  * Column physics (operator-split every physicsInterval dynamics steps):
  *   - Exact orbital + 24-hour rotating-sun (or diurnal-mean) insolation
- *   - Frierson (2006) 2-stream gray SW/LW radiation with cloud & water-vapor greenhouse
- *   - Stability-dependent bulk aerodynamic surface fluxes + implicit Thomas-algorithm vertical PBL
- *   - Large-scale saturation condensation + Simplified Betts-Miller (SBM) moist convection
+ *   - Interactive 2-stream gray SW/LW radiation (layer-by-layer water vapor + 3-deck max-random clouds)
+ *   - Realistic Charnock/WISHE marine fluxes, land thermal roughness (z0h = 0.1 z0m) & 12-level implicit Thomas PBL
+ *   - Large-scale saturation condensation + exact-LCL entraining-plume deep & trade-inversion-capped shallow convection
  *   - Native parcel CAPE, CIN, deep shear, and parameterized thunderstorm / squall intensity
  *   - Interactive slab ocean (with ocean-only horizontal heat diffusion) + land soil moisture bucket
  */
@@ -1303,8 +1303,8 @@ export class NwpCpuSolver {
   }
 
   /**
-   * Column Physics Pass (Radiation, Bulk Fluxes, Implicit PBL, Condensation,
-   * Simplified Betts-Miller Convection + CAPE/CIN, Slab Ocean/Land & Diagnostics).
+   * Column Physics Pass (Interactive Radiation, Charnock/WISHE Bulk Fluxes, 12-Level Implicit PBL,
+   * Condensation, Exact-LCL Entraining Deep & Capped Shallow Convection + CAPE/CIN, Slab Ocean/Land & Diagnostics).
    */
   public stepColumnPhysics(dtPhys: number): void {
     const { numCells, cellGeom, neighborIdx } = this.grid;

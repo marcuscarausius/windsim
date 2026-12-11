@@ -2,8 +2,8 @@
  * Raw WebGPU 3D Planet & Weather Visualizer for WindSim's Global NWP Demo.
  *
  * Renders the procedural planet mesh zero-copy directly from NwpGpuSolver's
- * storage buffers (cellGeom, surfPool, diag2d, statePool) + 10,000 live
- * GPU-advected spherical wind streamline ribbons, anti-aliased 4 hPa isobars,
+ * storage buffers (cellGeom, surfPool, diag2d, statePool) + 20k–160k (default 90k)
+ * GPU-advected curved multi-segment spherical wind streamlines, anti-aliased 4 hPa isobars,
  * clouds, CAPE/thunderstorm glow, day/night solar terminator, latitude grid,
  * subsolar marker, and interactive click-to-probe weather station pin.
  */

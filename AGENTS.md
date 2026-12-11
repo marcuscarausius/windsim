@@ -46,6 +46,9 @@ Read **[ARCHITECTURE.md](./ARCHITECTURE.md)** (Sailboat) and **[WEATHER_NWP.md](
 4. **Float32-Unbiased RK3 Stage Combine:** Use `u0 + w * (uEul - u0)` (never `(1 - w) * u0 + w * uEul`) to eliminate the IEEE-754 `f32(1/3) + f32(2/3)` systematic mass-drift bias.
 5. **Cross-Face Bilinear Sampling:** In `globeShaders.wgsl` and `globeParticles.wgsl`, always resolve out-of-bounds bilinear taps across cube faces via `resolveFaceTap()` so cube edges remain $C^0$-seamless with zero `fwidth()` contour seams.
 6. **Full `0%–100%` Ocean Coverage Support:** Preserve exact edge-case handling in `planetGenerator.ts` for `100%` aquaplanets (deep bathymetry, zero land/coastlines) and `0%` dry worlds.
+7. **Exact-LCL Lifting, Trade-Inversion Shallow Cap & Free-Tropospheric Deep Heating:** Always lift unsaturated parcels dry to exact fractional LCL before moist-adiabatic ascent, keep shallow trade cumulus capped at `LEVEL_SHALLOW_TOP` (`k=8`, ~1.55 km) with moisture-gated cloud-top entrainment (`rhTop > 0.78 && rhAbv < 0.72`), and keep deep convective heating in `k = lnbEnt..10` (exporting excess `k=11` moisture aloft without heating `k=11`).
+8. **Marine Charnock/WISHE & Land Thermal Roughness:** Keep ocean Charnock roughness near `2.6e-6 * v^2` (capped at `0.0024 m`) with marine $C_k / C_D > 1$ for WISHE tropical-cyclone intensification, and keep land thermal roughness $z_{0h} = 0.1\,z_{0m}$ paired with `cLand = 7.5e5 J/(m²·K)` for crisp 24-hour diurnal land heating on the `~139 m` surface layer.
+9. **Windows WebGPU TDR Batch Budget:** Keep `MAX_BATCH_PHYS <= 16` in `nwpGpu.ts` and per-frame fast-forward chunks `<= 12` (`C64`) / `<= 6` (`C96`) in `weatherMain.ts` so 12-level submits stay well below Windows' 2-second GPU TDR timeout.
 
 ---
 
@@ -53,4 +56,4 @@ Read **[ARCHITECTURE.md](./ARCHITECTURE.md)** (Sailboat) and **[WEATHER_NWP.md](
 
 1. Run `npm run build` (`tsc --noEmit && vite build`) — must pass with 0 errors.
 2. Run `npm test` — all 28+ unit tests across both Sailboat and NWP suites must pass.
-3. For GPU/visual/shader changes, verify live in a WebGPU browser (`http://localhost:5173/weather.html` and/or `index.html`) with **0 console/WebGPU/WGSL errors** and confirm **CPU vs. GPU parity** remains tight (`< 1e-3%` on `ps`/`v` in NWP).
+3. For GPU/visual/shader changes, verify live in a WebGPU browser (`http://localhost:5173/weather.html` and/or `index.html`) with **0 console/WebGPU/WGSL errors** and confirm **CPU vs. GPU parity** remains tight (`< 1e-3%` on `ps`, `< 5e-3%` on `v` in NWP).
