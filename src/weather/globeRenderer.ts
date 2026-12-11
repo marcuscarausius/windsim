@@ -10,14 +10,25 @@
 
 import { Mat4, mat4LookAt, mat4Mul, mat4PerspectiveZeroToOne } from '../math/mat';
 import { Vec3, vec3 } from '../math/vec3';
-import { faceAlphaBetaToUnitVec } from './cubedSphere';
+import { CubedSphereGrid, faceAlphaBetaToUnitVec } from './cubedSphere';
+import { DIAG2D_FLOATS, SURF2D_FLOATS } from './nwpCpu';
 import { NwpGpuSolver } from './nwpGpu';
+import { P_SEA_LEVEL } from './planetConfig';
+import { GeneratedPlanetSurface } from './planetGenerator';
 import globeShadersWgsl from './globeShaders.wgsl?raw';
 import globeParticlesWgsl from './globeParticles.wgsl?raw';
 
 export type WeatherVizMode = 0 | 1 | 2 | 3 | 4 | 5 | 6;
 // 0 = Composite Weather, 1 = 10m Wind, 2 = MSLP & Isobars,
 // 3 = CAPE & Thunderstorms, 4 = Precipitation (ITCZ), 5 = Surface Temp, 6 = 500 hPa Jet
+
+export const MIN_STREAMLINES = 20_000;
+export const MAX_STREAMLINES = 160_000;
+export const DEFAULT_STREAMLINES = 90_000;
+export const DEFAULT_STREAMLINE_LENGTH = 1.8;
+
+const TRAIL_SEGMENTS = 4;
+const TRAIL_POINTS = TRAIL_SEGMENTS + 1;
 
 export interface GlobeRenderOptions {
   vizMode: WeatherVizMode;
@@ -27,9 +38,10 @@ export interface GlobeRenderOptions {
   showGraticule: boolean;
   showStreamlines: boolean;
   showStormGlow: boolean;
+  streamlineCount: number;
+  streamlineLength: number;
 }
 
-const NUM_PARTICLES = 36_000;
 const MESH_DIVS = 56; // 6 x 56 x 56 x 2 = 37,632 tris -> crisp sphere silhouette
 
 async function createCheckedShader(
@@ -220,8 +232,16 @@ export class GlobeRenderer {
   private readonly sphereIdxCount: number;
 
   private readonly particleCurrBuf: GPUBuffer;
-  private readonly particlePrevBuf: GPUBuffer;
+  private readonly particleTrailBuf: GPUBuffer;
   private visualElevBuf: GPUBuffer | null = null;
+  private visualElevCells = 0;
+
+  // Lightweight preview buffers used before the user builds the atmosphere
+  private previewCellGeomBuf: GPUBuffer | null = null;
+  private previewSurfBuf: GPUBuffer | null = null;
+  private previewDiagBuf: GPUBuffer | null = null;
+  private previewCells = 0;
+  private isPreviewMode = true;
 
   private readonly planetPipeline: GPURenderPipeline;
   private readonly streamPipeline: GPURenderPipeline;
@@ -241,6 +261,7 @@ export class GlobeRenderer {
   private texW = 0;
   private texH = 0;
   private animTimeSec = 0;
+  private frameCounter = 0;
 
   private constructor(
     canvas: HTMLCanvasElement,
@@ -285,38 +306,18 @@ export class GlobeRenderer {
     });
     device.queue.writeBuffer(this.sphereIdxBuf, 0, mesh.indices.buffer);
 
-    // Seed 10,000 streamline particles uniformly on the sphere
-    const initCurr = new Float32Array(NUM_PARTICLES * 4);
-    const initPrev = new Float32Array(NUM_PARTICLES * 4);
-    for (let i = 0; i < NUM_PARTICLES; i++) {
-      const z = Math.random() * 2.0 - 1.0;
-      const phi = Math.random() * Math.PI * 2.0;
-      const r = Math.sqrt(Math.max(0, 1.0 - z * z));
-      const x = r * Math.cos(phi);
-      const y = r * Math.sin(phi);
-      initCurr[i * 4 + 0] = x;
-      initCurr[i * 4 + 1] = y;
-      initCurr[i * 4 + 2] = z;
-      initCurr[i * 4 + 3] = Math.random(); // staggered age [0..1]
-      initPrev[i * 4 + 0] = x;
-      initPrev[i * 4 + 1] = y;
-      initPrev[i * 4 + 2] = z;
-      initPrev[i * 4 + 3] = 0.0;
-    }
-
+    // Pre-allocate up to MAX_STREAMLINES curved wind particles uniformly on the sphere
     this.particleCurrBuf = device.createBuffer({
       label: 'wind-particles-curr',
-      size: initCurr.byteLength,
+      size: MAX_STREAMLINES * 4 * 4,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
-    device.queue.writeBuffer(this.particleCurrBuf, 0, initCurr.buffer);
-
-    this.particlePrevBuf = device.createBuffer({
-      label: 'wind-particles-prev',
-      size: initPrev.byteLength,
+    this.particleTrailBuf = device.createBuffer({
+      label: 'wind-particles-trail',
+      size: MAX_STREAMLINES * TRAIL_POINTS * 4 * 4,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
-    device.queue.writeBuffer(this.particlePrevBuf, 0, initPrev.buffer);
+    this.resetParticles();
 
     // Bind group layouts
     this.renderBgl0 = device.createBindGroupLayout({
@@ -455,17 +456,43 @@ export class GlobeRenderer {
     return new GlobeRenderer(canvas, device, context, format, renderMod, particleMod);
   }
 
-  /** Bind renderer zero-copy to the active NwpGpuSolver buffers and visual elevation */
-  public bindSolver(gpuSolver: NwpGpuSolver, visualElev: Float32Array): void {
-    this.boundGridN = gpuSolver.grid.N;
-    if (this.visualElevBuf) {
-      this.visualElevBuf.destroy();
+  private resetParticles(): void {
+    const initCurr = new Float32Array(MAX_STREAMLINES * 4);
+    const initTrail = new Float32Array(MAX_STREAMLINES * TRAIL_POINTS * 4);
+    for (let i = 0; i < MAX_STREAMLINES; i++) {
+      const z = Math.random() * 2.0 - 1.0;
+      const phi = Math.random() * Math.PI * 2.0;
+      const r = Math.sqrt(Math.max(0, 1.0 - z * z));
+      const x = r * Math.cos(phi);
+      const y = r * Math.sin(phi);
+      initCurr[i * 4 + 0] = x;
+      initCurr[i * 4 + 1] = y;
+      initCurr[i * 4 + 2] = z;
+      initCurr[i * 4 + 3] = Math.random(); // staggered age [0..1]
+      const tBase = i * TRAIL_POINTS * 4;
+      for (let s = 0; s < TRAIL_POINTS; s++) {
+        initTrail[tBase + s * 4 + 0] = x;
+        initTrail[tBase + s * 4 + 1] = y;
+        initTrail[tBase + s * 4 + 2] = z;
+        initTrail[tBase + s * 4 + 3] = 0.0;
+      }
     }
-    this.visualElevBuf = this.device.createBuffer({
-      label: 'globe-visualElev',
-      size: visualElev.byteLength,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
+    this.device.queue.writeBuffer(this.particleCurrBuf, 0, initCurr.buffer);
+    this.device.queue.writeBuffer(this.particleTrailBuf, 0, initTrail.buffer);
+  }
+
+  private uploadVisualElev(visualElev: Float32Array): boolean {
+    let recreated = false;
+    if (!this.visualElevBuf || this.visualElevCells !== visualElev.length) {
+      this.visualElevBuf?.destroy();
+      this.visualElevCells = visualElev.length;
+      this.visualElevBuf = this.device.createBuffer({
+        label: 'globe-visualElev',
+        size: visualElev.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      recreated = true;
+    }
     this.device.queue.writeBuffer(
       this.visualElevBuf,
       0,
@@ -473,6 +500,100 @@ export class GlobeRenderer {
       visualElev.byteOffset,
       visualElev.byteLength,
     );
+    return recreated;
+  }
+
+  /**
+   * Bind lightweight landmass/bathymetry preview buffers so the user can inspect
+   * continents, islands, grid resolution, and axial tilt BEFORE building the atmosphere.
+   */
+  public bindPreview(grid: CubedSphereGrid, surface: GeneratedPlanetSurface): void {
+    const numCells = grid.numCells;
+    const prevWasPreview = this.isPreviewMode;
+    this.isPreviewMode = true;
+    this.boundGridN = grid.N;
+    this.particleCompBg = null;
+    this.renderBg1 = null;
+
+    const elevRecreated = this.uploadVisualElev(surface.visualElevM);
+
+    let previewRecreated = false;
+    if (!this.previewCellGeomBuf || this.previewCells !== numCells) {
+      this.previewCellGeomBuf?.destroy();
+      this.previewSurfBuf?.destroy();
+      this.previewDiagBuf?.destroy();
+      this.previewCells = numCells;
+      this.previewCellGeomBuf = this.device.createBuffer({
+        label: 'globe-preview-cellGeom',
+        size: grid.cellGeom.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      this.previewSurfBuf = this.device.createBuffer({
+        label: 'globe-preview-surf',
+        size: numCells * SURF2D_FLOATS * 4,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      this.previewDiagBuf = this.device.createBuffer({
+        label: 'globe-preview-diag',
+        size: numCells * DIAG2D_FLOATS * 4,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      // Zeroed diagnostics so no weather signals leak in preview mode
+      this.device.queue.writeBuffer(
+        this.previewDiagBuf,
+        0,
+        new Float32Array(numCells * DIAG2D_FLOATS).buffer,
+      );
+      previewRecreated = true;
+    }
+
+    this.device.queue.writeBuffer(
+      this.previewCellGeomBuf!,
+      0,
+      grid.cellGeom.buffer,
+      grid.cellGeom.byteOffset,
+      grid.cellGeom.byteLength,
+    );
+
+    // Populate climatological preview surface temps & biome wetness so relief & polar ice read cleanly
+    const surfPreview = new Float32Array(numCells * SURF2D_FLOATS);
+    for (let c = 0; c < numCells; c++) {
+      const lat = grid.latRad[c];
+      const absLat = Math.abs(lat);
+      const cosL = Math.cos(lat);
+      const elev = Math.max(0, surface.visualElevM[c]);
+      const tSea = 254.0 + 48.5 * Math.pow(Math.max(0, cosL), 1.45);
+      const tSfc = Math.max(232.0, tSea - 0.0062 * elev);
+      const subtropDry = 1.0 - 0.62 * Math.exp(-Math.pow((absLat - 0.44) / 0.22, 2));
+      const base = c * SURF2D_FLOATS;
+      surfPreview[base + 0] = P_SEA_LEVEL;
+      surfPreview[base + 1] = tSfc;
+      surfPreview[base + 2] = surface.landFrac[c] >= 0.5 ? 92.0 * subtropDry : 150.0;
+      surfPreview[base + 3] = 0.0;
+    }
+    this.device.queue.writeBuffer(this.previewSurfBuf!, 0, surfPreview.buffer);
+
+    if (!this.renderBg0 || !prevWasPreview || previewRecreated || elevRecreated) {
+      this.renderBg0 = this.device.createBindGroup({
+        label: 'globe-preview-bg0',
+        layout: this.renderBgl0,
+        entries: [
+          { binding: 0, resource: { buffer: this.globeUniformBuf } },
+          { binding: 1, resource: { buffer: this.previewCellGeomBuf! } },
+          { binding: 2, resource: { buffer: this.visualElevBuf! } },
+          { binding: 3, resource: { buffer: this.previewSurfBuf! } },
+          { binding: 4, resource: { buffer: this.previewDiagBuf! } },
+        ],
+      });
+    }
+  }
+
+  /** Bind renderer zero-copy to the active NwpGpuSolver buffers and visual elevation */
+  public bindSolver(gpuSolver: NwpGpuSolver, visualElev: Float32Array): void {
+    this.isPreviewMode = false;
+    this.boundGridN = gpuSolver.grid.N;
+    this.uploadVisualElev(visualElev);
+    this.resetParticles();
 
     this.renderBg0 = this.device.createBindGroup({
       label: 'globe-render-bg0',
@@ -480,7 +601,7 @@ export class GlobeRenderer {
       entries: [
         { binding: 0, resource: { buffer: this.globeUniformBuf } },
         { binding: 1, resource: { buffer: gpuSolver.cellGeomBuffer } },
-        { binding: 2, resource: { buffer: this.visualElevBuf } },
+        { binding: 2, resource: { buffer: this.visualElevBuf! } },
         { binding: 3, resource: { buffer: gpuSolver.surfPoolBuffer } },
         { binding: 4, resource: { buffer: gpuSolver.diag2dBuffer } },
       ],
@@ -491,7 +612,7 @@ export class GlobeRenderer {
       layout: this.renderBgl1,
       entries: [
         { binding: 0, resource: { buffer: this.particleCurrBuf } },
-        { binding: 1, resource: { buffer: this.particlePrevBuf } },
+        { binding: 1, resource: { buffer: this.particleTrailBuf } },
       ],
     });
 
@@ -503,7 +624,7 @@ export class GlobeRenderer {
         { binding: 1, resource: { buffer: gpuSolver.diag2dBuffer } },
         { binding: 2, resource: { buffer: gpuSolver.statePoolBuffer } },
         { binding: 3, resource: { buffer: this.particleCurrBuf } },
-        { binding: 4, resource: { buffer: this.particlePrevBuf } },
+        { binding: 4, resource: { buffer: this.particleTrailBuf } },
       ],
     });
   }
@@ -538,7 +659,7 @@ export class GlobeRenderer {
     axialTiltRad: number,
     probeDir: Vec3 | null,
   ): void {
-    if (!this.renderBg0 || !this.renderBg1 || !this.particleCompBg) return;
+    if (!this.renderBg0) return;
 
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
@@ -549,18 +670,33 @@ export class GlobeRenderer {
     }
     this.ensureTargets(w, h);
     this.animTimeSec += Math.min(0.05, dtFrame);
+    this.frameCounter = (this.frameCounter + 1) >>> 0;
 
     const aspect = w / h;
     const { viewProj, eye } = this.camera.getViewProj(aspect);
-    const useJet500 = options.vizMode === 6;
+    const preview = this.isPreviewMode;
+    const activeVizMode = preview ? 0 : options.vizMode;
+    const useJet500 = !preview && activeVizMode === 6;
+    const activeParticles = Math.max(
+      MIN_STREAMLINES,
+      Math.min(MAX_STREAMLINES, Math.round(options.streamlineCount)),
+    );
+    const lenScale = Math.max(0.4, Math.min(4.5, options.streamlineLength));
+    const canDrawStreams =
+      !preview && options.showStreamlines && this.renderBg1 !== null && this.particleCompBg !== null;
 
     let bitmask = 0;
-    if (options.showClouds) bitmask |= 1;
-    if (options.showIsobars) bitmask |= 2;
-    if (options.showDayNight) bitmask |= 4;
-    if (options.showGraticule) bitmask |= 8;
-    if (options.showStormGlow) bitmask |= 16;
-    if (useJet500) bitmask |= 32;
+    if (preview) {
+      if (options.showGraticule) bitmask |= 8;
+      bitmask |= 64;
+    } else {
+      if (options.showClouds) bitmask |= 1;
+      if (options.showIsobars) bitmask |= 2;
+      if (options.showDayNight) bitmask |= 4;
+      if (options.showGraticule) bitmask |= 8;
+      if (options.showStormGlow) bitmask |= 16;
+      if (useJet500) bitmask |= 32;
+    }
 
     // Upload GlobeUniforms (160B)
     const uBuf = new ArrayBuffer(160);
@@ -574,9 +710,9 @@ export class GlobeRenderer {
     f32[26] = probeDir ? probeDir.z : 1;
     f32[27] = probeDir ? 1.0 : 0.0;
     u32[28] = this.boundGridN;
-    u32[29] = options.vizMode;
+    u32[29] = activeVizMode;
     u32[30] = bitmask;
-    u32[31] = NUM_PARTICLES;
+    u32[31] = activeParticles;
     f32[32] = dtFrame;
     f32[33] = this.animTimeSec;
     f32[34] = axialTiltRad;
@@ -584,27 +720,29 @@ export class GlobeRenderer {
     this.device.queue.writeBuffer(this.globeUniformBuf, 0, uBuf);
 
     // Upload ParticleUniforms (32B)
-    const pBuf = new ArrayBuffer(32);
-    const pu32 = new Uint32Array(pBuf);
-    const pf32 = new Float32Array(pBuf);
-    pu32[0] = this.boundGridN;
-    pu32[1] = NUM_PARTICLES;
-    pu32[2] = useJet500 ? 1 : 0;
-    pu32[3] = 0;
-    pf32[4] = dtFrame;
-    pf32[5] = this.animTimeSec;
-    pf32[6] = useJet500 ? 0.0022 : 0.0045;
-    pf32[7] = useJet500 ? 0.0011 : 0.0023;
-    this.device.queue.writeBuffer(this.particleUniformBuf, 0, pBuf);
+    if (canDrawStreams) {
+      const pBuf = new ArrayBuffer(32);
+      const pu32 = new Uint32Array(pBuf);
+      const pf32 = new Float32Array(pBuf);
+      pu32[0] = this.boundGridN;
+      pu32[1] = activeParticles;
+      pu32[2] = useJet500 ? 1 : 0;
+      pu32[3] = this.frameCounter;
+      pf32[4] = dtFrame;
+      pf32[5] = this.animTimeSec;
+      pf32[6] = useJet500 ? 0.0022 : 0.0045;
+      pf32[7] = (useJet500 ? 0.0011 : 0.0023) * lenScale;
+      this.device.queue.writeBuffer(this.particleUniformBuf, 0, pBuf);
+    }
 
     const encoder = this.device.createCommandEncoder({ label: 'globe-frame' });
 
     // 1. Advect GPU streamline particles along live NWP wind field
-    if (options.showStreamlines) {
+    if (canDrawStreams) {
       const cPass = encoder.beginComputePass({ label: 'streamline-advect' });
       cPass.setPipeline(this.particleComputePipeline);
-      cPass.setBindGroup(0, this.particleCompBg);
-      cPass.dispatchWorkgroups(Math.ceil(NUM_PARTICLES / 64));
+      cPass.setBindGroup(0, this.particleCompBg!);
+      cPass.dispatchWorkgroups(Math.ceil(activeParticles / 64));
       cPass.end();
     }
 
@@ -635,11 +773,11 @@ export class GlobeRenderer {
     rPass.setIndexBuffer(this.sphereIdxBuf, 'uint32');
     rPass.drawIndexed(this.sphereIdxCount);
 
-    if (options.showStreamlines) {
+    if (canDrawStreams) {
       rPass.setPipeline(this.streamPipeline);
       rPass.setBindGroup(0, this.renderBg0);
-      rPass.setBindGroup(1, this.renderBg1);
-      rPass.draw(NUM_PARTICLES * 2);
+      rPass.setBindGroup(1, this.renderBg1!);
+      rPass.draw(activeParticles * TRAIL_SEGMENTS * 2);
     }
 
     rPass.end();

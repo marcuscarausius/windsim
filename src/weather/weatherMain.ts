@@ -1,9 +1,13 @@
 /**
  * Standalone entry point for WindSim's Global NWP Weather Simulation Demo (weather.html).
  *
- * Orchestrates procedural cubed-sphere planet generation, 8-level WebGPU compute
- * NWP integration, zero-copy 3D planet & wind-streamline rendering, live zonal
- * climate profiling, click-to-probe weather telemetry, and CPU-vs-GPU parity checks.
+ * Orchestrates a two-stage interactive workflow:
+ *   1. Planet Setup & Landmass Preview — instant 3D cubed-sphere terrain/bathymetry
+ *      preview (default 95% water) while adjusting Seed, Axial Tilt, Grid (C48/C64/C96),
+ *      and Ocean Coverage, with zero atmospheric simulation running yet.
+ *   2. Atmosphere Simulation — builds the 8-level WebGPU compute NWP solver on demand,
+ *      spins up global weather, renders zero-copy overlays + dense curved wind streamlines,
+ *      and drives live zonal climate profiling, click-to-probe telemetry & CPU-GPU parity.
  */
 
 import { Vec3 } from '../math/vec3';
@@ -13,7 +17,12 @@ import {
   buildCubedSphereGrid,
   unitVecToCellIndex,
 } from './cubedSphere';
-import { GlobeRenderOptions, GlobeRenderer } from './globeRenderer';
+import {
+  DEFAULT_STREAMLINES,
+  DEFAULT_STREAMLINE_LENGTH,
+  GlobeRenderOptions,
+  GlobeRenderer,
+} from './globeRenderer';
 import {
   DIAG2D_FLOATS,
   NwpCpuSolver,
@@ -28,7 +37,6 @@ import {
   PlanetParams,
   computeSunDirection,
   createDefaultPlanetParams,
-  randomizePlanetParams,
 } from './planetConfig';
 import { GeneratedPlanetSurface, generatePlanetSurface } from './planetGenerator';
 import {
@@ -95,6 +103,40 @@ function computeZonalProfile(
   return { latDegs, u10Ms, precipMmDay, cape, declDeg, itczLatDeg };
 }
 
+function buildPreviewProbeData(
+  probeDir: Vec3,
+  grid: CubedSphereGrid,
+  surface: GeneratedPlanetSurface,
+): WeatherProbeData {
+  const c = unitVecToCellIndex(probeDir.x, probeDir.y, probeDir.z, grid.N);
+  const latDeg = (grid.latRad[c] * 180.0) / Math.PI;
+  const lonDeg = (grid.lonRad[c] * 180.0) / Math.PI;
+  const isLand = surface.landFrac[c] >= 0.5;
+  const elevM = surface.visualElevM[c];
+  return {
+    latDeg,
+    lonDeg,
+    isLand,
+    elevM,
+    hasAtmosphere: false,
+    wind10Kt: 0,
+    windFromDeg: 0,
+    windCompass: 'N',
+    gustBoostKt: 0,
+    mslpHpa: 1013.25,
+    baroHpaHr: 0,
+    t2mC: 15,
+    tSfcC: 15,
+    cape: 0,
+    cin: 0,
+    stormProbPct: 0,
+    precipMmDay: 0,
+    cloudPct: 0,
+    localSolarHr: 12,
+    soilWetPct: 0,
+  };
+}
+
 function buildProbeData(
   probeDir: Vec3,
   grid: CubedSphereGrid,
@@ -136,6 +178,7 @@ function buildProbeData(
     lonDeg,
     isLand,
     elevM,
+    hasAtmosphere: true,
     wind10Kt: wind10Ms * 1.943844,
     windFromDeg,
     windCompass: degToCompass(windFromDeg),
@@ -180,12 +223,25 @@ async function bootstrap(): Promise<void> {
     showGraticule: true,
     showStreamlines: true,
     showStormGlow: true,
+    streamlineCount: DEFAULT_STREAMLINES,
+    streamlineLength: DEFAULT_STREAMLINE_LENGTH,
   };
 
   let speedHrsPerSec = 24; // 1 sim day per real second by default
   let paused = false;
   let pendingJumpSteps = 0;
   let totalJumpSteps = 0;
+  let buildToken = 0;
+
+  // Cache cubed-sphere grids per resolution so seed & ocean-coverage preview drags stay snappy
+  const gridCache = new Map<GridResolution, CubedSphereGrid>();
+  function getOrBuildGrid(res: GridResolution, radiusM: number): CubedSphereGrid {
+    const cached = gridCache.get(res);
+    if (cached && cached.radiusM === radiusM) return cached;
+    const g = buildCubedSphereGrid(res, radiusM);
+    gridCache.set(res, g);
+    return g;
+  }
 
   let grid!: CubedSphereGrid;
   let surface!: GeneratedPlanetSurface;
@@ -198,19 +254,94 @@ async function bootstrap(): Promise<void> {
   let readbackInFlight = false;
   let lastReadbackMs = 0;
 
-  async function buildWorld(newParams: PlanetParams, newRes: GridResolution): Promise<void> {
-    params = { ...newParams };
-    resolution = newRes;
+  // Coalesce rapid slider drags (e.g., Ocean Coverage) to at most one preview regen per animation frame
+  let pendingPreview: { params: PlanetParams; res: GridResolution } | null = null;
+  let previewRafId = 0;
+
+  function teardownAtmosphere(): void {
+    buildToken++;
     pendingJumpSteps = 0;
     totalJumpSteps = 0;
+    paused = false;
+    if (gpuSolver) {
+      gpuSolver.destroy();
+      gpuSolver = null;
+    }
+    cachedSurf2d = null;
+    cachedDiag2d = null;
+  }
+
+  function applyLandmassPreview(newParams: PlanetParams, newRes: GridResolution): void {
+    teardownAtmosphere();
+    params = { ...newParams };
+    resolution = newRes;
+
+    grid = getOrBuildGrid(resolution, params.radiusM);
+    surface = generatePlanetSurface(grid, params);
+    renderer.bindPreview(grid, surface);
+
+    let maxVisualElevM = 0;
+    for (let c = 0; c < surface.visualElevM.length; c++) {
+      if (surface.visualElevM[c] > maxVisualElevM) maxVisualElevM = surface.visualElevM[c];
+    }
+
+    hud.setAtmosphereActive(false);
+    hud.updatePreviewSummary({
+      actualOceanFraction: surface.actualOceanFraction,
+      maxVisualElevM,
+      gridN: resolution,
+      numCells: grid.numCells,
+    });
+    if (probeDir) {
+      hud.updateProbe(buildPreviewProbeData(probeDir, grid, surface));
+    }
+  }
+
+  function scheduleLandmassPreview(newParams: PlanetParams, newRes: GridResolution): void {
+    pendingPreview = { params: { ...newParams }, res: newRes };
+    if (previewRafId === 0) {
+      previewRafId = requestAnimationFrame(() => {
+        previewRafId = 0;
+        const job = pendingPreview;
+        pendingPreview = null;
+        if (job) {
+          applyLandmassPreview(job.params, job.res);
+        }
+      });
+    }
+  }
+
+  async function buildAtmosphere(newParams: PlanetParams, newRes: GridResolution): Promise<void> {
+    if (previewRafId !== 0) {
+      cancelAnimationFrame(previewRafId);
+      previewRafId = 0;
+      pendingPreview = null;
+    }
+    const myToken = ++buildToken;
+    pendingJumpSteps = 0;
+    totalJumpSteps = 0;
+    paused = false;
 
     if (gpuSolver) {
       gpuSolver.destroy();
       gpuSolver = null;
     }
 
-    grid = buildCubedSphereGrid(resolution, params.radiusM);
+    params = { ...newParams };
+    resolution = newRes;
+    grid = getOrBuildGrid(resolution, params.radiusM);
     surface = generatePlanetSurface(grid, params);
+
+    let maxVisualElevM = 0;
+    for (let c = 0; c < surface.visualElevM.length; c++) {
+      if (surface.visualElevM[c] > maxVisualElevM) maxVisualElevM = surface.visualElevM[c];
+    }
+    hud.updatePreviewSummary({
+      actualOceanFraction: surface.actualOceanFraction,
+      maxVisualElevM,
+      gridN: resolution,
+      numCells: grid.numCells,
+    });
 
     // Initialize realistic balanced climate on CPU, then upload once to GPU
     const cpuInit = new NwpCpuSolver(grid, params, {
@@ -219,17 +350,30 @@ async function bootstrap(): Promise<void> {
     });
     initialMassKg = cpuInit.computeSummary().totalMassKg;
 
-    gpuSolver = await NwpGpuSolver.create(renderer.device, grid, params, {
+    const solver = await NwpGpuSolver.create(renderer.device, grid, params, {
       dtDyn: cpuInit.dtDyn,
       physicsInterval: cpuInit.physicsInterval,
       enablePhysics: true,
       enableHyperdiff: true,
     });
+    if (myToken !== buildToken) {
+      solver.destroy();
+      return;
+    }
+
+    gpuSolver = solver;
     gpuSolver.uploadFromCpu(cpuInit);
     renderer.bindSolver(gpuSolver, surface.visualElevM);
 
     cachedSurf2d = Float32Array.from(cpuInit.surf2d);
     cachedDiag2d = Float32Array.from(cpuInit.diag2d);
+
+    hud.setAtmosphereActive(true, paused);
+    if (probeDir) {
+      hud.updateProbe(
+        buildProbeData(probeDir, grid, surface, cachedSurf2d, cachedDiag2d, gpuSolver.simTimeSec, params),
+      );
+    }
 
     // Queue an automatic 6-day spin-up so baroclinic lows, ITCZ & trades emerge right away!
     const stepsPerDay = Math.round(86400 / gpuSolver.dtDyn);
@@ -241,6 +385,7 @@ async function bootstrap(): Promise<void> {
   async function runCpuVsGpuParity(): Promise<string> {
     const testN = 16;
     const pTest = createDefaultPlanetParams(params.seed);
+    pTest.oceanFraction = 0.68; // ensure ample land & ocean columns in C16 parity check
     const gTest = buildCubedSphereGrid(testN, pTest.radiusM);
     generatePlanetSurface(gTest, pTest);
 
@@ -314,21 +459,18 @@ async function bootstrap(): Promise<void> {
     renderOpts,
     speedHrsPerSec,
     {
-      onResolutionChange: (res) => {
-        void buildWorld(params, res);
+      onPreviewConfigChange: (newParams, newRes) => {
+        scheduleLandmassPreview(newParams, newRes);
       },
       onParamsLiveUpdate: (p) => {
         params = { ...p };
         gpuSolver?.updateParams(params);
       },
-      onRebuildPlanet: (p) => {
-        void buildWorld(p, resolution);
+      onBuildAtmosphere: (p, res) => {
+        void buildAtmosphere(p, res);
       },
-      onRandomizePlanet: () => {
-        const randP = randomizePlanetParams(undefined, params.yearDays);
-        randP.diurnalCycle = params.diurnalCycle;
-        hud.syncPlanetParams(randP);
-        void buildWorld(randP, resolution);
+      onReturnToPreview: () => {
+        applyLandmassPreview(params, resolution);
       },
       onRenderOptionsChange: (opts) => {
         renderOpts = opts;
@@ -354,16 +496,21 @@ async function bootstrap(): Promise<void> {
   renderer.camera.setOnPick((cx, cy) => {
     const hit = renderer.camera.pickUnitSphere(cx, cy);
     probeDir = hit;
-    if (hit && cachedSurf2d && cachedDiag2d && gpuSolver) {
+    if (!hit) {
+      hud.updateProbe(null);
+      return;
+    }
+    if (gpuSolver && cachedSurf2d && cachedDiag2d) {
       hud.updateProbe(
         buildProbeData(hit, grid, surface, cachedSurf2d, cachedDiag2d, gpuSolver.simTimeSec, params),
       );
-    } else if (!hit) {
-      hud.updateProbe(null);
+    } else if (grid && surface) {
+      hud.updateProbe(buildPreviewProbeData(hit, grid, surface));
     }
   });
 
-  await buildWorld(params, resolution);
+  // Start in unobstructed Landmass Preview mode (default 95% water) — do NOT start atmosphere yet!
+  applyLandmassPreview(params, resolution);
 
   // Main animation loop
   let prevFrameMs = performance.now();
@@ -433,7 +580,7 @@ async function bootstrap(): Promise<void> {
         solverRef
           .readbackSurfaceAndDiag()
           .then(({ surf2d, diag2d }) => {
-            if (solverRef !== gpuSolver) return; // stale world rebuilt
+            if (solverRef !== gpuSolver) return; // stale world rebuilt or returned to preview
             cachedSurf2d = surf2d;
             cachedDiag2d = diag2d;
             const summary = summarizeGlobalState(gridRef, surf2d, diag2d, tSnap, params);
@@ -453,6 +600,17 @@ async function bootstrap(): Promise<void> {
             readbackInFlight = false;
           });
       }
+    } else {
+      // Landmass Preview Mode — render 3D planet topology & graticule with zero NWP compute
+      const sun = computeSunDirection(0, params);
+      renderer.render(
+        canvas,
+        dtFrame,
+        renderOpts,
+        sun,
+        (params.axialTiltDeg * Math.PI) / 180.0,
+        probeDir,
+      );
     }
 
     requestAnimationFrame(frame);

@@ -185,8 +185,16 @@ describe('Full Moist NWP Physics: Trade Winds, Seasonal ITCZ, Diurnal Cycle & CA
   it('conserves mass, keeps moisture non-negative, and produces trades, CAPE storms, diurnal land swing, and seasonal ITCZ shift', () => {
     const grid = buildCubedSphereGrid(16, 6_371_000);
 
-    // Run 1: Northern Summer (doy ~ 22.5 -> decl = +23.4 deg)
+    // Verify default planet params target 95% ocean coverage
+    const defaultParams = createDefaultPlanetParams(1337);
+    expect(defaultParams.oceanFraction).toBeCloseTo(0.95, 5);
+    const defaultSurface = generatePlanetSurface(grid, defaultParams);
+    expect(Math.abs(defaultSurface.actualOceanFraction - 0.95)).toBeLessThan(0.03);
+
+    // Run 1: Northern Summer (doy ~ 22.5 -> decl = +23.4 deg) on a continental world
+    // (68% ocean ensures broad land coverage across both sunlit and night hemispheres)
     const paramsNH = createDefaultPlanetParams(1337);
+    paramsNH.oceanFraction = 0.68;
     paramsNH.initialDayOfYear = 20;
     paramsNH.diurnalCycle = true;
     const surface = generatePlanetSurface(grid, paramsNH);
@@ -245,6 +253,7 @@ describe('Full Moist NWP Physics: Trade Winds, Seasonal ITCZ, Diurnal Cycle & CA
 
     // Run 2: Southern Summer (doy ~ 67.5 -> decl = -23.4 deg) on same planet
     const paramsSH = createDefaultPlanetParams(1337);
+    paramsSH.oceanFraction = 0.68;
     paramsSH.initialDayOfYear = 65;
     paramsSH.diurnalCycle = true;
     const solverSH = new NwpCpuSolver(grid, paramsSH, {

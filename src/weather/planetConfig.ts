@@ -58,7 +58,7 @@ export interface PlanetParams {
   oceanMixedLayerM: number;
   /** Keep oceanMixedLayerM scaled proportionally to yearDays */
   autoScaleOceanDepth: boolean;
-  /** Target ocean area fraction [0.45..0.85]. Default = 0.68 */
+  /** Target ocean area fraction [0.0..1.0]. Default = 0.95 */
   oceanFraction: number;
   /** Maximum continental mountain elevation (m). Default = 3600 */
   maxMountainM: number;
@@ -89,7 +89,7 @@ export function createDefaultPlanetParams(seed = 1337): PlanetParams {
     solarConstant: 1361.0,
     oceanMixedLayerM: computeScaledOceanDepth(yearDays),
     autoScaleOceanDepth: true,
-    oceanFraction: 0.68,
+    oceanFraction: 0.95,
     maxMountainM: 3600,
     numPlates: 9,
     diurnalCycle: true,

@@ -18,6 +18,7 @@ struct GlobeUniforms {
 //   bit 3 (8u):  showGraticule
 //   bit 4 (16u): showStormGlow
 //   bit 5 (32u): streamlineJet500 (1 = 500 hPa wind, 0 = 10 m surface wind)
+//   bit 6 (64u): isPreviewMode (landmass preview before atmosphere is built)
 
 @group(0) @binding(0) var<uniform> gu: GlobeUniforms;
 @group(0) @binding(1) var<storage, read> cellGeom: array<vec4<f32>>;
@@ -249,6 +250,7 @@ fn fsPlanet(in: PlanetVSOut) -> @location(0) vec4<f32> {
   let showDayNight = (mask & 4u) != 0u;
   let showGraticule = (mask & 8u) != 0u;
   let showStormGlow = (mask & 16u) != 0u;
+  let isPreview = (mask & 64u) != 0u;
 
   let bc = lookupBilinear(rHat, nU);
   let elev = bilerpF32(
@@ -432,10 +434,12 @@ fn fsPlanet(in: PlanetVSOut) -> @location(0) vec4<f32> {
     baseCol = mix(baseCol, vec3<f32>(0.75, 0.86, 0.96), gridAlpha);
   }
 
-  // Subsolar point golden ring marker (tracks season & 24h rotation!)
-  let sunAng = acos(clamp(sunDot, -1.0, 1.0));
-  let sunRing = exp(-pow((sunAng - 0.028) / 0.006, 2.0)) + 0.6 * exp(-pow(sunAng / 0.011, 2.0));
-  baseCol = mix(baseCol, vec3<f32>(1.0, 0.90, 0.35), clamp(sunRing * 0.85, 0.0, 0.9));
+  // Subsolar point golden ring marker (tracks season & 24h rotation; hidden in landmass preview)
+  if (!isPreview) {
+    let sunAng = acos(clamp(sunDot, -1.0, 1.0));
+    let sunRing = exp(-pow((sunAng - 0.028) / 0.006, 2.0)) + 0.6 * exp(-pow(sunAng / 0.011, 2.0));
+    baseCol = mix(baseCol, vec3<f32>(1.0, 0.90, 0.35), clamp(sunRing * 0.85, 0.0, 0.9));
+  }
 
   // Clicked Weather Probe cyan target ring
   if (gu.probeDir.w > 0.5) {
@@ -457,9 +461,13 @@ fn fsPlanet(in: PlanetVSOut) -> @location(0) vec4<f32> {
 
 // =========================================================================
 // Wind Streamline Line-List Render Shaders (read-only storage in vertex stage!)
+// Renders 4 curved tangent segments (5 trail points) per wind particle.
 // =========================================================================
+const STREAM_SEGS: u32 = 4u;
+const STREAM_PTS: u32 = 5u;
+
 @group(1) @binding(0) var<storage, read> particleCurr: array<vec4<f32>>;
-@group(1) @binding(1) var<storage, read> particlePrev: array<vec4<f32>>;
+@group(1) @binding(1) var<storage, read> particleTrail: array<vec4<f32>>;
 
 struct StreamVSOut {
   @builtin(position) clipPos: vec4<f32>,
@@ -468,20 +476,25 @@ struct StreamVSOut {
 
 @vertex
 fn vsWindStream(@builtin(vertex_index) vIdx: u32) -> StreamVSOut {
-  let pIdx = vIdx / 2u;
-  let isHead = (vIdx & 1u) == 1u;
+  let vertsPerParticle = STREAM_SEGS * 2u;
+  let pIdx = vIdx / vertsPerParticle;
+  let rem = vIdx - pIdx * vertsPerParticle;
+  let seg = rem / 2u;
+  let isFront = (rem & 1u) == 1u;
+  let ptIdx = seg + select(1u, 0u, isFront);
 
   let curr = particleCurr[pIdx];
-  let prev = particlePrev[pIdx];
-  let dir = select(prev.xyz, curr.xyz, isHead);
+  let pt = particleTrail[pIdx * STREAM_PTS + ptIdx];
+  let dir = pt.xyz;
   let age = curr.w;
-  let speedKt = prev.w;
+  let speedKt = pt.w;
 
   // Lift streamlines slightly above planet relief
   let worldPos = normalize(dir) * 1.012;
   let lifeFade = sin(clamp(age, 0.0, 1.0) * 3.14159265);
-  let speedFade = smoothstep(0.8, 6.0, speedKt);
-  let headFade = select(0.28, 1.0, isHead);
+  let speedFade = smoothstep(0.5, 4.5, speedKt);
+  let fracHead = 1.0 - f32(ptIdx) / f32(STREAM_SEGS);
+  let tailFade = 0.08 + 0.92 * fracHead * fracHead;
 
   // Crisp luminous streamline colors (white-cyan trades -> bright gold/magenta gales)
   var col = mix(vec3<f32>(0.76, 0.94, 1.0), vec3<f32>(1.0, 0.96, 0.52), smoothstep(12.0, 26.0, speedKt));
@@ -489,7 +502,7 @@ fn vsWindStream(@builtin(vertex_index) vIdx: u32) -> StreamVSOut {
 
   var out: StreamVSOut;
   out.clipPos = gu.viewProj * vec4<f32>(worldPos, 1.0);
-  out.color = vec4<f32>(col, lifeFade * speedFade * headFade * 0.96);
+  out.color = vec4<f32>(col, lifeFade * speedFade * tailFade * 0.95);
   return out;
 }
 
