@@ -1,5 +1,5 @@
 /**
- * WebGPU Compute Solver for WindSim's 8-Level Global NWP Model.
+ * WebGPU Compute Solver for WindSim's 12-Level Global NWP Model.
  *
  * Mirrors NwpCpuSolver 1-to-1 on GPU using nwpDynamics.wgsl (6 storage buffers)
  * and nwpPhysics.wgsl (5 storage buffers), staying well below WebGPU's 8-buffer
@@ -32,7 +32,7 @@ import physicsWgsl from './nwpPhysics.wgsl?raw';
 
 const DYN_UNIFORM_BYTES = 64; // 16 x 4B
 const PHYS_UNIFORM_STRIDE = 256; // WebGPU minUniformBufferOffsetAlignment
-const MAX_BATCH_PHYS = 64; // up to 64 physics updates per GPU submit (~8 sim hours at C64)
+const MAX_BATCH_PHYS = 16; // up to 16 physics updates (48 dyn steps) per GPU submit (TDR-safe at 12 levels)
 
 async function createCheckedShaderModule(
   device: GPUDevice,
@@ -454,7 +454,7 @@ export class NwpGpuSolver {
   ): void {
     const sun = computeSunDirection(simTimeSec, this.params);
     const cOcean = RHO_WATER * CP_WATER * this.params.oceanMixedLayerM;
-    const cLand = 1.4e6;
+    const cLand = 7.5e5;
     const yearScale = 365.25 / Math.max(20.0, this.params.yearDays);
     const kOceanDiff = Math.min(
       0.45e5 * yearScale,

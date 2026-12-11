@@ -1,8 +1,12 @@
 // WindSim Global NWP Dynamical Core (WGSL Compute)
-// 8-Level Hybrid Sigma-P Hydrostatic Primitive Equations on Equiangular Cubed Sphere
+// 12-Level Hybrid Sigma-P Hydrostatic Primitive Equations on Equiangular Cubed Sphere
 // Strictly 6 storage buffers (<= 8 WebGPU limit), zero WGSL reserved keywords.
 
-const NUM_LEVELS: u32 = 8u;
+const NUM_LEVELS: u32 = 12u;
+const K_SFC: u32 = 11u;
+const K_SHEAR_TOP: u32 = 3u;
+const K_500: u32 = 5u;
+const K_700: u32 = 6u;
 const R_DRY: f32 = 287.05;
 const CP_DRY: f32 = 1004.5;
 const KAPPA: f32 = 0.28576406;
@@ -34,40 +38,48 @@ struct DynUniforms {
 @group(0) @binding(1) var<storage, read> cellGeom: array<vec4<f32>>;
 // edgeGeom: 16 vec4 per cell (4 edges x 4 vec4)
 @group(0) @binding(2) var<storage, read> edgeGeom: array<vec4<f32>>;
-// statePool: 4 slots x (numCells * 8 * 2) vec4
+// statePool: 4 slots x (numCells * 12 * 2) vec4
 @group(0) @binding(3) var<storage, read_write> statePool: array<vec4<f32>>;
 // surfPool: 4 slots x numCells vec4
 @group(0) @binding(4) var<storage, read_write> surfPool: array<vec4<f32>>;
-// gradBuf: numCells * 8 * 6 vec4
+// gradBuf: numCells * 12 * 6 vec4
 @group(0) @binding(5) var<storage, read_write> gradBuf: array<vec4<f32>>;
 // diag2d: numCells * 4 vec4
 @group(0) @binding(6) var<storage, read_write> diag2d: array<vec4<f32>>;
 
 fn hybridA(k: u32) -> f32 {
   switch (k) {
-    case 0u: { return 0.02; }
-    case 1u: { return 0.10; }
-    case 2u: { return 0.22; }
-    case 3u: { return 0.28; }
-    case 4u: { return 0.24; }
-    case 5u: { return 0.15; }
-    case 6u: { return 0.06; }
-    case 7u: { return 0.01; }
-    default: { return 0.00; }
+    case 0u: { return 0.020; }
+    case 1u: { return 0.075; }
+    case 2u: { return 0.145; }
+    case 3u: { return 0.215; }
+    case 4u: { return 0.260; }
+    case 5u: { return 0.265; }
+    case 6u: { return 0.235; }
+    case 7u: { return 0.180; }
+    case 8u: { return 0.125; }
+    case 9u: { return 0.075; }
+    case 10u: { return 0.035; }
+    case 11u: { return 0.010; }
+    default: { return 0.000; }
   }
 }
 
 fn hybridB(k: u32) -> f32 {
   switch (k) {
-    case 0u: { return 0.00; }
-    case 1u: { return 0.00; }
-    case 2u: { return 0.03; }
-    case 3u: { return 0.12; }
-    case 4u: { return 0.34; }
-    case 5u: { return 0.60; }
-    case 6u: { return 0.82; }
-    case 7u: { return 0.94; }
-    default: { return 1.00; }
+    case 0u: { return 0.000; }
+    case 1u: { return 0.000; }
+    case 2u: { return 0.005; }
+    case 3u: { return 0.030; }
+    case 4u: { return 0.095; }
+    case 5u: { return 0.205; }
+    case 6u: { return 0.355; }
+    case 7u: { return 0.515; }
+    case 8u: { return 0.660; }
+    case 9u: { return 0.785; }
+    case 10u: { return 0.885; }
+    case 11u: { return 0.955; }
+    default: { return 1.000; }
   }
 }
 
@@ -145,7 +157,7 @@ fn computeHydrostatic(@builtin(global_invocation_id) gid: vec3<u32>) {
   let elev = cellGeom[c * 8u + 3u].x;
   var phiBot = GRAVITY * elev + R_DRY * T_REF * log(ps / P_REF);
 
-  for (var ki: i32 = 7; ki >= 0; ki = ki - 1) {
+  for (var ki: i32 = 11; ki >= 0; ki = ki - 1) {
     let k = u32(ki);
     let sIdx = state3dOffset(u.inSlot, c, k);
     let vTh = statePool[sIdx];
@@ -310,11 +322,11 @@ fn computeFluxAndStage(@builtin(global_invocation_id) gid: vec3<u32>) {
   let tauRC = 0.28 * dt;
   let spongeRate = 1.0 / (2.5 * 86400.0);
 
-  var divM: array<f32, 8>;
-  var divTh: array<f32, 8>;
-  var divQ: array<f32, 8>;
-  var divV: array<vec3<f32>, 8>;
-  var vertFluxM: array<f32, 9>;
+  var divM: array<f32, 12>;
+  var divTh: array<f32, 12>;
+  var divQ: array<f32, 12>;
+  var divV: array<vec3<f32>, 12>;
+  var vertFluxM: array<f32, 13>;
 
   var sumDivM: f32 = 0.0;
 
@@ -451,9 +463,9 @@ fn computeFluxAndStage(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let dPsDt = -sumDivM;
   vertFluxM[0u] = 0.0;
-  vertFluxM[8u] = 0.0;
+  vertFluxM[12u] = 0.0;
   var cumDiv: f32 = 0.0;
-  for (var k: u32 = 0u; k < 7u; k = k + 1u) {
+  for (var k: u32 = 0u; k < 11u; k = k + 1u) {
     cumDiv = cumDiv + divM[k];
     vertFluxM[k + 1u] = -hybridB(k + 1u) * dPsDt - cumDiv;
   }
@@ -472,10 +484,10 @@ fn computeFluxAndStage(@builtin(global_invocation_id) gid: vec3<u32>) {
   surfPool[surfOffset(u.outSlot, c)] = vec4<f32>(psNew, s2Base.y, s2Base.z, s2Base.w);
 
   // Read column in-state into register arrays before writing outSlot (safe when baseSlot == outSlot)
-  var vInArr: array<vec3<f32>, 8>;
-  var thInArr: array<f32, 8>;
-  var qInArr: array<f32, 8>;
-  var phiInArr: array<f32, 8>;
+  var vInArr: array<vec3<f32>, 12>;
+  var thInArr: array<f32, 12>;
+  var qInArr: array<f32, 12>;
+  var phiInArr: array<f32, 12>;
   for (var k: u32 = 0u; k < NUM_LEVELS; k = k + 1u) {
     let sIdx = state3dOffset(u.inSlot, c, k);
     let vt = statePool[sIdx];
@@ -514,7 +526,7 @@ fn computeFluxAndStage(@builtin(global_invocation_id) gid: vec3<u32>) {
       vFluxV = vFluxV - mTop * vInArr[upK];
     }
     let mBot = vertFluxM[k + 1u];
-    if (k < 7u) {
+    if (k < K_SFC) {
       let upK = select(k + 1u, k, mBot >= 0.0);
       vFluxTh = vFluxTh + mBot * thInArr[upK];
       vFluxQ = vFluxQ + mBot * qInArr[upK];
@@ -704,14 +716,14 @@ fn updateDiagnostics(@builtin(global_invocation_id) gid: vec3<u32>) {
   let ps = s2.x;
   let tSfc = s2.y;
 
-  let vSfc = statePool[state3dOffset(0u, c, 7u)].xyz;
-  let thSfc = statePool[state3dOffset(0u, c, 7u)].w;
-  let vMid = statePool[state3dOffset(0u, c, 3u)].xyz;
-  let vUp = statePool[state3dOffset(0u, c, 2u)].xyz;
-  let omega700 = statePool[state3dOffset(0u, c, 4u) + 1u].z;
+  let vSfc = statePool[state3dOffset(0u, c, K_SFC)].xyz;
+  let thSfc = statePool[state3dOffset(0u, c, K_SFC)].w;
+  let vMid = statePool[state3dOffset(0u, c, K_500)].xyz;
+  let vUp = statePool[state3dOffset(0u, c, K_SHEAR_TOP)].xyz;
+  let omega700 = statePool[state3dOffset(0u, c, K_700) + 1u].z;
 
-  let r10 = select(0.78, 0.60, landFrac >= 0.5);
-  let pMidSfc = levelPressures(ps, 7u).w;
+  let r10 = select(0.80, 0.62, landFrac >= 0.5);
+  let pMidSfc = levelPressures(ps, K_SFC).w;
   let tAirSfc = thSfc * pow(max(1e-6, pMidSfc / P_REF), KAPPA);
   let t2m = 0.65 * tAirSfc + 0.35 * tSfc;
   let mslp = ps * exp((GRAVITY * elev) / (R_DRY * max(255.0, t2m + 0.00325 * elev)));

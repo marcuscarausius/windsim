@@ -4,7 +4,7 @@ This repository (`c:\Users\mjmrp\windsim`) contains **WindSim**, a GPU-accelerat
 
 It currently houses two standalone interactive WebGPU demos sharing math utilities and build/test tooling:
 1. **Sailboat Naval Physics & Sailing Prototype (`index.html`, `src/main.ts`)** — 6-DOF rigid body, clipped-triangle 3D hydrostatics, 2D spectral Kelvin wake, 3D Morino BEM hull hydrodynamics, and 3D VLM sail aerodynamics. Full reference: **[ARCHITECTURE.md](./ARCHITECTURE.md)**.
-2. **Global NWP Weather Simulation Demo (`weather.html`, `src/weather/weatherMain.ts`)** — 8-level Hybrid $\sigma$–$p$ Hydrostatic Primitive Equations on an equiangular cubed sphere (`C48`/`C64`/`C96`) with 2-stream gray radiation, implicit PBL, Simplified Betts–Miller moist convection (native CAPE/CIN), 24-hour diurnal cycle, interactive slab ocean/land bucket, 36,000 GPU wind streamlines, and seamless 3D globe rendering. Full reference: **[WEATHER_NWP.md](./WEATHER_NWP.md)**.
+2. **Global NWP Weather Simulation Demo (`weather.html`, `src/weather/weatherMain.ts`)** — 12-level Hybrid $\sigma$–$p$ Hydrostatic Primitive Equations on an equiangular cubed sphere (`C48`/`C64`/`C96`) with interactive layer-by-layer water-vapor & cloud 2-stream radiation, Charnock/WISHE implicit PBL, exact-LCL entraining-plume deep & trade-inversion-capped shallow convection (native CAPE/CIN), 24-hour diurnal cycle, interactive slab ocean/land bucket, GPU wind streamlines, emergent tropical cyclones/ITCZ breakdown vortices, and seamless 3D globe rendering. Full reference: **[WEATHER_NWP.md](./WEATHER_NWP.md)**.
 
 ---
 
@@ -40,7 +40,7 @@ Read **[ARCHITECTURE.md](./ARCHITECTURE.md)** (Sailboat) and **[WEATHER_NWP.md](
 6. **CPU + GPU Parity Culture:** Every physics solver maintains a paired CPU reference (`*Cpu.ts`) and WGSL GPU solver (`*Gpu.ts` + `*.wgsl`) sharing exact buffer layouts, validated by Vitest analytical/conservation benchmarks and live in-app parity checks.
 
 ### Global NWP-Specific Invariants (`src/weather/`)
-1. **Exact Simmons–Burridge `alpha` & Isothermal Reference Splitting:** Clamp `alpha` only to `[1e-4, 0.99]` (never `0.05` — surface level `k=7` has $\alpha_7 \approx 0.0255$) and keep `pMid = pBot * exp(-alpha)` paired with `T_REF = 288 K` reference splitting so lake-at-rest over steep mountains stays `< 0.01 kt`.
+1. **Exact Simmons–Burridge `alpha` & Isothermal Reference Splitting:** Clamp `alpha` only to `[1e-4, 0.99]` (never `0.05` — surface level `k=11` has $\alpha_{11} \approx 0.0178$) and keep `pMid = pBot * exp(-alpha)` paired with `T_REF = 288 K` reference splitting so lake-at-rest over steep mountains stays `< 0.01 kt`.
 2. **Sign-Safe Venkatakrishnan Slope Limiter:** Always compute $a = \max(0, \pm \Delta_{\max/\min}) \ge 0$ and $b = |\Delta_f| > 0$ so the limiter strictly stays in $(0, 1]$.
 3. **Terrain-Referenced $\theta'$ Hyperdiffusion:** Always apply $\nabla^4$ to $\theta' = \theta - T_{\text{ref}}(p_{\text{ref}}/p_{\text{mid}})^\kappa$ (never raw $\theta$ across mountain slopes) and respect the 2D biharmonic eigenvalue limit $64/\Delta x_{\min}^4$.
 4. **Float32-Unbiased RK3 Stage Combine:** Use `u0 + w * (uEul - u0)` (never `(1 - w) * u0 + w * uEul`) to eliminate the IEEE-754 `f32(1/3) + f32(2/3)` systematic mass-drift bias.

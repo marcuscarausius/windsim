@@ -1,5 +1,5 @@
 // GPU Compute Advection for Curved Multi-Segment Spherical Wind Streamlines (WGSL)
-// Reads live 10 m wind (diag2d) or 500 hPa jet wind (statePool slot 0, k=3) zero-copy.
+// Reads live 10 m wind (diag2d) or 500 hPa jet wind (statePool slot 0, k=5) zero-copy.
 // Computes 4 smoothly curved tangent segments (5 trail points) per particle.
 // Strictly 4 storage buffers (<= 8 WebGPU limit).
 
@@ -131,10 +131,10 @@ fn sampleWindTangent(pos: vec3<f32>) -> vec3<f32> {
   let bc = lookupBilinear(pos, pu.gridN);
   var w: vec3<f32>;
   if (pu.useJet500 != 0u) {
-    let v00 = statePool[(bc.c00 * 8u + 3u) * 2u].xyz;
-    let v10 = statePool[(bc.c10 * 8u + 3u) * 2u].xyz;
-    let v01 = statePool[(bc.c01 * 8u + 3u) * 2u].xyz;
-    let v11 = statePool[(bc.c11 * 8u + 3u) * 2u].xyz;
+    let v00 = statePool[(bc.c00 * 12u + 5u) * 2u].xyz;
+    let v10 = statePool[(bc.c10 * 12u + 5u) * 2u].xyz;
+    let v01 = statePool[(bc.c01 * 12u + 5u) * 2u].xyz;
+    let v11 = statePool[(bc.c11 * 12u + 5u) * 2u].xyz;
     w = mix(mix(v00, v10, bc.wx), mix(v01, v11, bc.wx), bc.wy);
   } else {
     let v00 = diag2d[bc.c00 * 4u].xyz;

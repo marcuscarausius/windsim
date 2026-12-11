@@ -166,7 +166,7 @@ describe('Hydrostatic Primitive Equations Dynamical Core', () => {
     for (let c = 0; c < grid.numCells; c++) {
       const b = c * CELL_GEOM_FLOATS;
       if (Math.abs(grid.cellGeom[b + 7]) < 0.2) {
-        const i = (c * NUM_LEVELS + 4) * STATE3D_FLOATS;
+        const i = (c * NUM_LEVELS + 5) * STATE3D_FLOATS;
         eqU +=
           solver.state3d[i] * grid.cellGeom[b + 4] +
           solver.state3d[i + 1] * grid.cellGeom[b + 5] +

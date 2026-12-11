@@ -14,15 +14,15 @@ WindSim requires a global planetary atmosphere simulator for procedurally genera
 3. Supports **flexible planetary parameters** (arbitrary orbital year length — defaulting to a 90-day gameplay year with scaled ocean thermal inertia — arbitrary axial tilt, 0%–100% ocean coverage including pure aquaplanets, and selectable grid resolutions `C48` / `C64` / `C96`).
 4. Runs interactively in **raw WebGPU (`WGSL`, `float32`, zero external runtime dependencies)** on moderate-to-high-end desktop GPUs (e.g., RTX 3080) with a paired CPU reference solver and strict unit/parity verification.
 
-### Why 8-Level Hydrostatic Primitive Equations (HPE)?
+### Why 12-Level Hydrostatic Primitive Equations (HPE)?
 - **Why not 1-layer or 2-layer Shallow Water / QG?**
   - 1-layer barotropic shallow water has no vertical overturning (no Hadley cell or ITCZ), no baroclinic instability (no mid-latitude cyclones), and no vertical lapse rate for CAPE.
   - Quasi-geostrophic (QG) models break down at the equator ($f = 2\Omega \sin\phi \to 0$) and cannot model the ITCZ or trade winds.
   - 2-layer models lack a dedicated planetary boundary layer (Ekman cross-isobaric inflow) and cannot represent vertical $T(p), q(p)$ profiles needed for CAPE/CIN.
 - **Why not 3D Non-Hydrostatic Compressible Euler (WRF / MPAS)?**
   - At synoptic grid spacings ($\Delta x \approx 96\text{–}190\text{ km}$), the atmospheric aspect ratio $H/L \lesssim 0.08$ makes the hydrostatic approximation accurate to $< 0.1\%$. Eliminating vertically propagating acoustic waves relaxes the explicit CFL timestep by ~15–20× and removes the need for split-explicit acoustic or implicit vertical elliptic solvers.
-- **Chosen Lineage — Idealized Moist GCM (SPEEDY / Frierson et al. 2006–2007):**
-  - 8 vertical levels with 3D hydrostatic dynamics + 1 prognostic specific humidity tracer ($q$) + simplified 2-stream gray radiation + implicit vertical PBL + Simplified Betts–Miller moist convection + slab ocean/land thermal surface is the canonical minimal 3D system proven in atmospheric science to reproduce Earth-like general circulation, seasonal ITCZ migration, baroclinic storm tracks, and moist convection.
+- **Chosen Lineage — Idealized Moist GCM (SPEEDY / Frierson et al. 2006–2007) with Tropical Convection & Radiation Refinements:**
+  - 12 vertical levels with 3D hydrostatic dynamics + prognostic specific humidity ($q$) + interactive layer-by-layer water-vapor & high/mid/low cloud 2-stream radiation + implicit vertical PBL with WISHE-ready Charnock marine fluxes + exact-LCL entraining-plume deep & trade-inversion-capped shallow convection + slab ocean/land thermal surface reproduces Earth-like general circulation, sharp seasonally migrating ITCZ, dry subtropical subsidence, brisk trade winds, baroclinic mid-latitude storm tracks, and emergent tropical cyclones / ITCZ-breakdown vortices.
 
 ---
 
@@ -56,16 +56,16 @@ Implemented in `src/weather/cubedSphere.ts`.
   $$\mathbf{v}_{A \to B} = \mathbf{v}_A - \frac{\mathbf{v}_A \cdot \hat{\mathbf{r}}_B}{1 + \hat{\mathbf{r}}_A \cdot \hat{\mathbf{r}}_B}(\hat{\mathbf{r}}_A + \hat{\mathbf{r}}_B)$$
 
 ### 2.3 Vertical Grid & `float32`-Safe Hydrostatic Balance
-- **8 Hybrid $\sigma$–$p$ ($\eta$) Levels (Simmons & Burridge 1981):**
+- **12 Hybrid $\sigma$–$p$ ($\eta$) Levels (Simmons & Burridge 1981):**
   $$p_{k+1/2} = A_{k+1/2} \, p_{\text{ref}} + B_{k+1/2} \, p_s, \qquad p_{\text{ref}} = 1000\text{ hPa}$$
-  - `HYBRID_A = [0.02, 0.10, 0.22, 0.28, 0.24, 0.15, 0.06, 0.01, 0.00]`
-  - `HYBRID_B = [0.00, 0.00, 0.03, 0.12, 0.34, 0.60, 0.82, 0.94, 1.00]`
-  - Transitions from pure terrain-following at the surface (`k = 7`, ~975 hPa / ~215 m AGL Ekman PBL layer) to flat isobaric surfaces near the tropopause and stratosphere lid (`k = 0`, 20–100 hPa with a gentle 2.5-day Rayleigh wave-absorbing sponge).
-  - Strictly positive $\Delta p_k > 0$ even over 5,000 m mountain peaks ($p_s \approx 540\text{ hPa}$).
+  - `HYBRID_A = [0.020, 0.075, 0.145, 0.215, 0.260, 0.265, 0.235, 0.180, 0.125, 0.075, 0.035, 0.010, 0.000]`
+  - `HYBRID_B = [0.000, 0.000, 0.005, 0.030, 0.095, 0.205, 0.355, 0.515, 0.660, 0.785, 0.885, 0.955, 1.000]`
+  - Transitions from pure terrain-following at the surface (`k = 11`, ~995 hPa / ~139 m AGL Ekman PBL) across dedicated shallow trade-cumulus (`k = 9–10`, ~901–955 hPa) and trade-wind inversion (`k = 8`, ~832 hPa / ~1.55 km) layers, 500 hPa jet/steering (`k = 5`, ~533 hPa), and tropical-cyclone outflow (`k = 2`, ~196 hPa) up to a flat isobaric stratosphere lid (`k = 0`, 20–75 hPa with a gentle 2.5-day Rayleigh wave-absorbing sponge).
+  - Strictly positive $\Delta p_k > 11\text{ hPa}$ even over 5,000 m mountain peaks ($p_s \approx 520\text{ hPa}$).
 - **Isothermal Reference-State Splitting (Critical for `float32` & Mountains):**
   - Subtracting the exact analytical isothermal reference state $T_{\text{ref}} = 288\text{ K}$, $\Phi_{\text{ref}}(p) = -R_d T_{\text{ref}} \ln(p / p_{\text{ref}})$ cancels the huge hydrostatic mountain balance ($\nabla \Phi_{\text{ref}} + R_d T_{\text{ref}} \nabla \ln p \equiv 0$) analytically:
     $$\Phi'_{s} = g z_s + R_d T_{\text{ref}} \ln(p_s / p_{\text{ref}}), \qquad \mathbf{F}_{\text{PGF},k} = -\nabla_\eta \Phi'_k - R_d T'_{v,k} \nabla_\eta \ln p_k$$
-  - Full-level pressures MUST use the exact Simmons–Burridge log-pressure midpoint $\alpha_k = 1 - \frac{p_{k-1/2}}{\Delta p_k}\ln(p_{k+1/2}/p_{k-1/2})$ (clamped only to `[1e-4, 0.99]`, **never** `0.05` since surface layer `k = 7` has $\alpha_7 \approx 0.0255$!) and $p_k = p_{k+1/2} e^{-\alpha_k}$ so $\ln(p_{k+1/2}/p_k) \equiv \alpha_k$ algebraically. This preserves exact lake-at-rest over 3,500 m mountains to $< 0.01\text{ kt}$ in `float32`.
+  - Full-level pressures MUST use the exact Simmons–Burridge log-pressure midpoint $\alpha_k = 1 - \frac{p_{k-1/2}}{\Delta p_k}\ln(p_{k+1/2}/p_{k-1/2})$ (clamped only to `[1e-4, 0.99]`, **never** `0.05` since surface layer `k = 11` has $\alpha_{11} \approx 0.0178$!) and $p_k = p_{k+1/2} e^{-\alpha_k}$ so $\ln(p_{k+1/2}/p_k) \equiv \alpha_k$ algebraically. This preserves exact lake-at-rest over 3,500 m mountains to $< 0.01\text{ kt}$ in `float32`.
 
 ### 2.4 Flux-Form Dynamics, Rhie–Chow, TVD Limiters, SSP-RK3 & $\nabla^4$ Hyperdiffusion
 - **Collocated Finite Volume + Rhie–Chow Stabilization:** Storing all variables at cell centers avoids staggered cube-corner metric singularities. Face normal velocity blends the centered parallel-transported velocity with a Rhie–Chow pressure-gradient correction ($\tau_{\text{RC}} = 0.28\Delta t$):
@@ -83,29 +83,31 @@ Implemented in `src/weather/cubedSphere.ts`.
   - Diffuses **reference-subtracted potential temperature** $\theta' = \theta - T_{\text{ref}}(p_{\text{ref}}/p_{\text{mid}})^\kappa$ rather than raw $\theta$ so sloping terrain-following $\eta$-surfaces over mountains suffer zero artificial thermal diffusion.
 
 ### 2.5 Column Physics Suite (Operator-Split Every 3 Dynamics Steps)
-Strictly column-local (1 GPU thread per column, `K = 8` in registers), mirrored identically between `nwpCpu.ts` and `nwpPhysics.wgsl`:
+Strictly column-local (1 GPU thread per column, `K = 12` in registers), mirrored identically between `nwpCpu.ts` and `nwpPhysics.wgsl`:
 
 1. **Orbital & 24-Hour Rotating-Sun Astronomy (`planetConfig.ts`):**
    - Exact solar declination $\delta(t) = \arcsin(\sin\varepsilon \sin(2\pi t / Y_{\text{year}}))$ and planet-fixed subsolar unit vector $\hat{\mathbf{s}}(t)$ rotating westward at $2\pi / \text{dayLengthSec}$.
    - Supports full **24-hour diurnal cycle** (`cosZ = max(0, dot(rHat, sunDir))`, default ON) and **diurnal-mean** analytical insolation toggle.
-2. **Frierson (2006) 2-Stream Gray SW & LW Radiation:**
-   - Shortwave attenuation $\tau_{\text{sw}}(\sigma) = 0.22 \sigma^2$ below cloud + Rayleigh reflection (`0.08 + 0.28 * colCloud`).
-   - Longwave optical depth $\tau_{\text{lw}}(\sigma) = \tau_0 (0.2\sigma + 0.8\sigma^4)$ with $\tau_0 = 1.15 + 4.85\cos^2\phi + 1.0\min(1, \text{PWV}/45) + 0.55 f_{\text{cloud}}$, integrated via exact 2-stream upward/downward sweeps.
-3. **Bulk Aerodynamic Fluxes & Implicit Vertical PBL:**
-   - Charnock wind-dependent ocean roughness vs. terrain-dependent land roughness, Louis-style bulk Richardson stability factor, sensible heat ($\text{SH}$), and latent heat ($\text{LH}$) scaled by land soil-moisture efficiency $\beta(w_s)$.
-   - Vertical eddy diffusivity $K_z$ (mixing-length + gradient Richardson number) coupled with surface drag/fluxes and solved via an **8-level implicit backward-Euler tridiagonal (Thomas) solver** in registers — unconditionally stable for any $\Delta t$, generating realistic Ekman veering and 10 m log-law sailing winds.
-4. **Large-Scale Condensation & Simplified Betts–Miller (SBM) Moist Convection:**
+2. **Interactive Water-Vapor & High/Mid/Low Cloud 2-Stream SW/LW Radiation:**
+   - 3-deck maximum-random cloud overlap (`High: k=2–4`, `Mid: k=5–8`, `Low: k=9–11`) with `rhCrit = 0.82–0.88`, scattered fair-weather shallow trade cumulus, and decaying convective anvil memory into radiation.
+   - Shortwave reflection weights low/mid water clouds strongly (`0.90`/`0.78`) vs. moderate high ice anvils (`0.52`), plus $\tau_{\text{sw}}(\sigma) = 0.22\sigma^2$ atmospheric absorption.
+   - Layer-by-layer longwave optical depth combines latitude-independent well-mixed GHG absorption, pressure-broadened prognostic layer water vapor (`0.072 * wLayer * (0.55 + 1.45 * sigMid)`), and layer cloud LW emissivity (`1.25 * cloudLvl[k]` for `k=2..10`). Dry subsiding subtropics radiate efficiently to space (building strong subtropical highs), while humid ITCZ towers and tropical cyclones trap outgoing LW aloft (cloud-radiative feedback).
+3. **Realistic Charnock Marine Fluxes (WISHE-Ready) & 12-Level Implicit Vertical PBL:**
+   - True Charnock ocean roughness (`z0 = clamp(0.00012 + 2.6e-6 * v^2, 0.00012, 0.0024)`) with Powell/Donelan high-wind saturation vs. terrain-dependent land roughness, separate momentum vs. heat/moisture bulk Richardson stability factors (`C_D ≈ 1.1–1.5e-3` in trades, saturating near `~1.6–2.0e-3` in gales; marine enthalpy-to-drag ratio $C_k / C_D \approx 1.12\text{–}1.25$ enabling WISHE tropical-cyclone intensification), sensible heat ($\text{SH}$), and latent heat ($\text{LH}$) scaled by land soil-moisture efficiency $\beta(w_s)$.
+   - Vertical eddy diffusivity $K_z$ (mixing-length + gradient Richardson number with low free-tropospheric background floor `0.06 m²/s` preserving sharp trade inversions) solved via a **12-level implicit backward-Euler tridiagonal (Thomas) solver** in registers.
+4. **Large-Scale Condensation & Exact-LCL Entraining-Plume Deep/Shallow Convection:**
    - 2-step Newton saturation adjustment (Bolton 1980 saturation vapor pressure) for grid-scale supersaturation.
-   - Surface parcel dry-to-moist adiabatic lifting (2-substep midpoint integration of $(dT/d\ln p)_{\text{moist}} = \frac{R_d T + L_v q_s}{c_p + L_v^2 q_s/(R_v T^2)}$) yields exact column **CAPE** and **CIN** directly inside the convection pass.
-   - Frierson (2007) SBM relaxation ($\tau_{\text{conv}} = 2\text{ hr}$, $RH_{\text{ref}} = 0.72$) with uniform temperature/moisture shifts that **strictly conserve column moist static energy** for deep precipitating convection and conserve both heat & water for shallow trade-wind cumulus.
+   - Exact-LCL dry-to-moist adiabatic parcel lifting computes standard diagnostic **CAPE** and **CIN** (undiluted) alongside an **entraining plume** ($\varepsilon = 0.18\text{ km}^{-1}$) sensitive to free-tropospheric humidity and trade-wind inversions.
+   - **Deep precipitating convection** triggers when entraining CAPE $> 35\text{ J/kg}$, CIN $< 110\text{ J/kg}$, and LNB reaches $\le k = 5$ ($\sim 530\text{ hPa}$), relaxing free-tropospheric levels (`k = lnb..10`, $\tau = 3\text{ hr}$, $RH_{\text{ref}} = 0.80$) while exporting excess subcloud moisture above $84\%$ RH upward into free-tropospheric latent heating — strictly conserving column moist static energy while keeping the surface layer `k = 11` fueled for WISHE.
+   - **Shallow non-precipitating trade-wind cumulus** is strictly capped at the trade inversion (`k = max(lnb, 8)..11`, $\sim 1.55\text{ km}$) with conservative cloud-top entrainment across `kTopSh - 1 <-> kTopSh`, allowing the dry subsiding subtropics to stay dry aloft (`10–40%` RH) while trades transport moisture equatorward into a tight `~6°–10°` ITCZ that undergoes barotropic breakdown into tropical lows and cyclones.
 5. **Subgrid Thunderstorm & Squall Parametrization:**
-   - Combines CAPE buoyancy, CIN cap suppression ($\exp(-\text{CIN}/120)$), dynamic ascent/convective lift ($-\omega_{700}$ & $P_{\text{conv}}$), and deep-layer shear ($|\mathbf{v}_{325} - \mathbf{v}_{\text{sfc}}|$) into `stormIdx ∈ [0, 1]` and convective gust boost $\Delta v_{\text{gust}} \propto \text{stormIdx}\sqrt{2\cdot\text{CAPE}}$.
+   - Combines CAPE buoyancy, CIN cap suppression ($\exp(-\text{CIN}/120)$), dynamic ascent/convective lift ($-\omega_{700}$ & $P_{\text{conv}}$), and deep-layer shear ($|\mathbf{v}_{300} - \mathbf{v}_{\text{sfc}}|$) into `stormIdx ∈ [0, 1]` and convective gust boost $\Delta v_{\text{gust}} \propto \text{stormIdx}\sqrt{2\cdot\text{CAPE}}$.
 6. **Interactive Slab Ocean & Land Bucket:**
    - Ocean mixed-layer depth automatically scales with orbital year length:
      $$h_{\text{mix}} = \text{clamp}\!\left(28.0 \cdot \frac{Y_{\text{days}}}{365.25},\; 3.5,\; 60.0\right)\text{ m}$$
      For the 90-day default year, $h_{\text{mix}} \approx 6.9\text{ m}$ preserves the dimensionless seasonal thermal inertia $\omega_{\text{yr}} C_{\text{ocn}} / \lambda$ (Earth-like ~1.3-month equivalent lag and ITCZ swing) while keeping diurnal ocean temperature drift $< 0.3\text{ K}$.
    - Gentle **ocean-only horizontal heat diffusion** ($K_{\text{ocn}} = 0.45\times 10^5 \cdot (365.25/Y_{\text{days}})$) prevents polar snowball freeze-out without washing out mid-latitude baroclinicity; smooth sea-ice/snow albedo ramp below `271.5 K`.
-   - Land cells use low thermal capacity ($C_{\text{land}} = 1.4\times 10^6\text{ J m}^{-2}\text{ K}^{-1}$, producing crisp 5–10 K 24-hour diurnal land heating cycles) and a 150 mm soil moisture bucket ($w_s$) that naturally drives desert vs. lush biomes.
+   - Land cells use realistic diurnal soil thermal capacity ($C_{\text{land}} = 7.5\times 10^5\text{ J m}^{-2}\text{ K}^{-1}$, producing crisp 7–11 K 24-hour diurnal land heating cycles peaking mid-afternoon) and a 150 mm soil moisture bucket ($w_s$) that naturally drives desert vs. lush biomes.
 
 ---
 
@@ -124,7 +126,7 @@ Strictly column-local (1 GPU thread per column, `K = 8` in registers), mirrored 
 | `nwpCpu.ts` | Full CPU reference NWP solver (`NwpCpuSolver`) mirroring GPU buffer layouts 1-to-1, plus benchmark initializers (`initIsothermalRest`, `initBaroclinicWaveTest`, `initRealisticClimate`), and shared `summarizeGlobalState()`. |
 | `nwpDynamics.wgsl` | WebGPU compute kernels: `computeHydrostatic`, `computeGradients`, `computeFluxAndStage`, `hyperdiffPrep`, `hyperdiffLap`, `hyperdiffApply`, `updateDiagnostics` (**6 storage buffers**). |
 | `nwpPhysics.wgsl` | WebGPU compute kernels: `computeOceanHeatDiff`, `stepColumnPhysics`, `snapshotBarometer` (**5 storage buffers**). |
-| `nwpGpu.ts` | `NwpGpuSolver` managing all GPU buffers, 3 pre-bound RK3 stage uniforms, 256-byte dynamic-offset physics uniform ring (batching up to `64 × physicsInterval` steps per submit), serialized `mapAsync` readbacks with `AbortError` destroy safety. |
+| `nwpGpu.ts` | `NwpGpuSolver` managing all GPU buffers, 3 pre-bound RK3 stage uniforms, 256-byte dynamic-offset physics uniform ring (batching up to `16 × physicsInterval` steps per submit for Windows TDR safety), serialized `mapAsync` readbacks with `AbortError` destroy safety. |
 | `globeShaders.wgsl` | Zero-copy 3D planet vertex/fragment shaders with exact **cross-face $C^0$ bilinear sampling** (`resolveFaceTap`), 7 weather overlays, high-contrast cobalt ocean/shelf + relief-shaded continents + coastline rims, screen-space anti-aliased 4 hPa isobars, 24h day/night terminator, clouds, CAPE storm glow, lat/tropics graticule, subsolar & probe markers, and streamline line-list rendering (**4 storage buffers**). |
 | `globeParticles.wgsl` | GPU compute kernel (`stepWindParticles`) advecting `36,000` spherical wind streamline particles along live 10 m or 500 hPa wind (**4 storage buffers**). |
 | `globeRenderer.ts` | Raw WebGPU 4× MSAA + `depth24plus` renderer, `PlanetOrbitCamera` with ray-sphere click picking, zero-copy `bindSolver(gpuSolver, visualElev)`. |
@@ -136,15 +138,15 @@ Strictly column-local (1 GPU thread per column, `K = 8` in registers), mirrored 
 
 ## 4. GPU Buffer Layouts & Zero-Copy Dataflow
 
-All compute and render passes stay strictly $\le 6$ storage buffers per stage (under WebGPU's default limit of 8) and $< 128\text{ MB}$ per buffer even at `C96 × 8`:
+All compute and render passes stay strictly $\le 6$ storage buffers per stage (under WebGPU's default limit of 8) and $< 128\text{ MiB}$ per buffer even at `C96 × 12` (`statePool = 81.0 MiB`, `gradBuf = 60.8 MiB`):
 
-| Buffer | Stride & Layout (`f32` / `vec4<f32>`) | Size (`C64 × 8`) |
+| Buffer | Stride & Layout (`f32` / `vec4<f32>`) | Size (`C64 × 12`) |
 | :--- | :--- | :---: |
 | `cellGeom` | `8 vec4`/cell: `0:(rx,ry,rz,area)`, `1:(ex,ey,ez,sinLat)`, `2:(nx,ny,nz,invArea)`, `3:(elevM,landFrac,albedo,z0)`, `4..7:(gradW[d].xyz, lapCoeff[d])` | `3.15 MB` |
 | `edgeGeom` | `16 vec4`/cell (4 edges × 4): `0:(n.xyz,edgeLen)`, `1:(m.xyz,distCenter)`, `2:(eDir.xyz,f32(nbIdx))`, `3:(drm.xyz,cosNonOrtho)` | `6.29 MB` |
-| `statePool` | `4 slots × numCells × 8 × 2 vec4`: `vec0:(vx,vy,vz,theta)`, `vec1:(q,phiPrime,omega,cloud)`. Slots: `0=active`, `1=RK1`, `2=RK2`, `3=Laplacian scratch` (`vec1.y=theta'`). | `25.17 MB` |
+| `statePool` | `4 slots × numCells × 12 × 2 vec4`: `vec0:(vx,vy,vz,theta)`, `vec1:(q,phiPrime,omega,cloud)`. Slots: `0=active`, `1=RK1`, `2=RK2`, `3=Laplacian scratch` (`vec1.y=theta'`). | `37.75 MB` |
 | `surfPool` | `4 slots × numCells × 1 vec4`: `(ps, Ts, wSoil, precipRate)`. Slot `3`: `.x=ocnDiffRate`, `.y=prevPs` (hourly barometer). | `1.57 MB` |
-| `gradBuf` | `numCells × 8 × 6 vec4`: `0:(pgf.xyz,Tv')`, `1:(gTh.xyz,pMid)`, `2:(gQ.xyz,dp)`, `3..5:(gVx/y/z.xyz, 0)` | `18.87 MB` |
+| `gradBuf` | `numCells × 12 × 6 vec4`: `0:(pgf.xyz,Tv')`, `1:(gTh.xyz,pMid)`, `2:(gQ.xyz,dp)`, `3..5:(gVx/y/z.xyz, 0)` | `28.31 MB` |
 | `diag2d` | `numCells × 4 vec4`: `0:(u10.xyz,mslp)`, `1:(cape,cin,stormIdx,precipMmDay)`, `2:(cloud,shear,v500,omega700)`, `3:(t2m,insol,gustBoost,pTendPaHr)` | `1.57 MB` |
 
 **Per-Step Execution Order:**
@@ -159,7 +161,7 @@ All compute and render passes stay strictly $\le 6$ storage buffers per stage (u
 
 Do **not** break these when extending the NWP solver or shaders:
 
-1. **Exact Simmons–Burridge `alpha` Lower Bound:** Keep `alpha` clamped to `[1e-4, 0.99]`, never `0.05` (surface layer `k=7` has $\alpha_7 \approx 0.0255$). Violating this breaks `pMid` and ruins hydrostatic lake-at-rest over mountains.
+1. **Exact Simmons–Burridge `alpha` Lower Bound:** Keep `alpha` clamped to `[1e-4, 0.99]`, never `0.05` (surface layer `k=11` has $\alpha_{11} \approx 0.0178$). Violating this breaks `pMid` and ruins hydrostatic lake-at-rest over mountains.
 2. **Sign-Safe Venkatakrishnan Limiter:** Always compute $a = \max(0, \pm \Delta_{\max/\min}) \ge 0$ and $b = |\Delta_f| > 0$ before evaluating $(a^2 + 2ab + \varepsilon^2)/(a^2 + 2b^2 + ab + \varepsilon^2)$. Never multiply both sides by signed `deltaFace` with a positive floor in the denominator.
 3. **Terrain-Referenced $\theta'$ Hyperdiffusion:** Never apply $\nabla^4$ directly to raw $\theta$ along sloping $\eta$-levels; always subtract $T_{\text{ref}}(p_{\text{ref}}/p_{\text{mid}})^\kappa$ first so mountain slopes don't spuriously heat/cool.
 4. **Float32-Unbiased RK3 Combination:** Always use `u0 + w * (uEul - u0)` instead of `(1 - w) * u0 + w * uEul` in WGSL to avoid the `+2.98e-8/step` IEEE-754 `f32(1/3) + f32(2/3)` rounding drift.
@@ -181,8 +183,8 @@ Do **not** break these when extending the NWP solver or shaders:
   - Balanced Jablonowski–Williamson (2006) baroclinic cyclogenesis (`C24` reaches `34 kt` surface winds by Day 9 with `-1.8e-8` mass drift).
   - Full moist tilted-planet physics: mass conservation (`< 10^{-5}`), non-negative moisture ($q \ge 0$), trade winds, realistic CAPE/storms, 24h diurnal land heating contrast, and seasonal ITCZ shift.
 - **Live WebGPU Demo (`http://localhost:5173/weather.html`, 0 Console / WGSL / WebGPU errors):**
-  - **CPU vs. GPU Parity (`C16×8`, 6 full RK3+Phys steps):** `ps` rel diff `3.91e-5%`, `v` max diff `5.01e-4 m/s` (`1.35e-3%`), CAPE diff `0.88 J/kg` (`~29–48×` speedup at `C16`).
-  - **`C64×8` Climate & Throughput:** `~190–539 steps/s` during fast-forward, `5e-7` to `6e-6` mass drift, deepening extratropical lows (`980–984 hPa`, `30+ kt` winds) with concentric 4 hPa isobars and cyclonic spiraling streamlines, `1500–3500 J/kg` CAPE thunderstorm cells, seasonal ITCZ migration (peaking northward behind NH summer solstice and reversing south in SH summer), and clean `100% Aquaplanet` (`1.8e-7` mass drift, clear Trades + dual-hemisphere mid-latitude Westerlies).
+  - **CPU vs. GPU Parity (`C16×12`, 6 full RK3+Phys steps):** `ps` rel diff `3.26e-5%`, `θ` rel diff `4.10e-4%`, `v` max diff `8.10e-4 m/s` (`2.09e-3%`), CAPE diff `0.27 J/kg`.
+  - **`C64×12` Climate & Tropical Dynamics:** `~120–219 steps/s`, `4.7e-7` to `9.0e-6` mass drift over 32 simulated days, sharp `~6°–10°` ITCZ rainband (`ITCZ: 9.6°N` in NH summer), brisk trade winds (`-4.3` to `-6.4 m/s` zonal mean, `13–18 kt` trades in both hemispheres), dual-hemisphere mid-latitude westerlies (`+1.7` to `+2.3 m/s`), dry subsiding subtropics (`10–40%` mid-tropospheric RH across a resolved trade-wind inversion), deep mid-latitude lows (`966 hPa`, `35+ kt`), and emergent closed tropical cyclones / ITCZ-breakdown vortices (e.g., `998.5 hPa` deepening core at `15.3°N` with 3–4 concentric 4 hPa isobars, calm eye, `22 kn` spiraling eyewall, `+39 kn` squall gusts, and `148 mm/day` spiral rainbands).
 
 ### Suggested Next Directions for the NWP Model
 1. **Stronger Continental Mid-Latitude Westerlies & Deeper Storm Tracks:** On `100% Aquaplanet`, dual-hemisphere mid-latitude surface westerlies (`+W`) appear cleanly; on continental worlds (`68%` ocean), zonal-mean `36–58°` surface wind can still dip slightly negative when polar highs sit around `1045–1055 hPa`. Next experiments to strengthen the Ferrel cell and reach `35–55 kt` oceanic gales:

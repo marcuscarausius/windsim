@@ -1,10 +1,26 @@
 /**
- * Planetary configuration, atmospheric constants, and 8-level hybrid sigma-p grid
+ * Planetary configuration, atmospheric constants, and 12-level hybrid sigma-p grid
  * for WindSim's global Numerical Weather Prediction (NWP) prototype.
  */
 
-export const NUM_LEVELS = 8;
+export const NUM_LEVELS = 12;
 export const NUM_HALF_LEVELS = NUM_LEVELS + 1;
+
+// Key diagnostic & physics level indices on the 12-level grid (at sea level ps = 1013.25 hPa):
+//   k=0:  ~45 hPa (stratosphere sponge)
+//   k=1: ~110 hPa (tropopause)
+//   k=2: ~196 hPa (tropical cyclone outflow & subtropical jet)
+//   k=3: ~299 hPa (upper troposphere / deep-shear top)
+//   k=5: ~533 hPa (500 hPa jet & steering level)
+//   k=6: ~648 hPa (~700 hPa mid-lower ascent)
+//   k=8: ~832 hPa (~1.55 km trade-wind inversion cap)
+//   k=11: ~995 hPa (~139 m AGL surface Ekman PBL)
+export const LEVEL_OUTFLOW = 2;
+export const LEVEL_SHEAR_TOP = 3;
+export const LEVEL_500 = 5;
+export const LEVEL_700 = 6;
+export const LEVEL_SHALLOW_TOP = 8;
+export const LEVEL_SFC = NUM_LEVELS - 1;
 
 // Fundamental atmospheric & physical constants (SI)
 export const R_DRY = 287.05;           // J / (kg K)
@@ -22,17 +38,19 @@ export const RHO_WATER = 1025.0;       // kg / m^3
 export const CP_WATER = 3990.0;        // J / (kg K)
 
 /**
- * 8-level Simmons-Burridge hybrid sigma-p interface coefficients:
+ * 12-level Simmons-Burridge hybrid sigma-p interface coefficients:
  *   p_{k+1/2} = HYBRID_A[k] * P_REF + HYBRID_B[k] * p_s
- * Index 0 = model top (20 hPa pure isobaric lid), index 8 = surface (p_s).
- * Verified positive layer thickness even over 5,000 m mountain peaks (p_s ~ 540 hPa).
+ * Index 0 = model top (20 hPa pure isobaric lid), index 12 = surface (p_s).
+ * Resolves the ~1.5 km trade-wind inversion, shallow trade-cumulus layer,
+ * and 150-245 hPa tropical-cyclone outflow while keeping dp > 11 hPa even over
+ * 5,000 m mountain peaks (p_s ~ 520 hPa).
  */
 export const HYBRID_A = new Float32Array([
-  0.02, 0.10, 0.22, 0.28, 0.24, 0.15, 0.06, 0.01, 0.00,
+  0.020, 0.075, 0.145, 0.215, 0.260, 0.265, 0.235, 0.180, 0.125, 0.075, 0.035, 0.010, 0.000,
 ]);
 
 export const HYBRID_B = new Float32Array([
-  0.00, 0.00, 0.03, 0.12, 0.34, 0.60, 0.82, 0.94, 1.00,
+  0.000, 0.000, 0.005, 0.030, 0.095, 0.205, 0.355, 0.515, 0.660, 0.785, 0.885, 0.955, 1.000,
 ]);
 
 export type GridResolution = 16 | 24 | 32 | 48 | 64 | 96;

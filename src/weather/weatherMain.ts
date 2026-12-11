@@ -5,7 +5,7 @@
  *   1. Planet Setup & Landmass Preview — instant 3D cubed-sphere terrain/bathymetry
  *      preview (default 95% water) while adjusting Seed, Axial Tilt, Grid (C48/C64/C96),
  *      and Ocean Coverage, with zero atmospheric simulation running yet.
- *   2. Atmosphere Simulation — builds the 8-level WebGPU compute NWP solver on demand,
+ *   2. Atmosphere Simulation — builds the 12-level WebGPU compute NWP solver on demand,
  *      spins up global weather, renders zero-copy overlays + dense curved wind streamlines,
  *      and drives live zonal climate profiling, click-to-probe telemetry & CPU-GPU parity.
  */
@@ -443,7 +443,7 @@ async function bootstrap(): Promise<void> {
     gpu.destroy();
 
     return (
-      `C16×8 (${nSteps} RK3+Phys steps):\n` +
+      `C16×12 (${nSteps} RK3+Phys steps):\n` +
       `CPU ${cpuMs.toFixed(1)} ms · GPU ${gpuMs.toFixed(1)} ms (${(cpuMs / Math.max(0.1, gpuMs)).toFixed(1)}×)\n` +
       `ps rel diff: ${(maxPsRel * 100).toExponential(2)}%\n` +
       `θ  rel diff: ${(maxThRel * 100).toExponential(2)}%\n` +
@@ -528,8 +528,8 @@ async function bootstrap(): Promise<void> {
     if (gpuSolver) {
       let stepsThisFrame = 0;
       if (pendingJumpSteps > 0) {
-        // Chunked fast-forward so UI & 3D planet animate smoothly while spinning up!
-        const chunk = resolution >= 96 ? 12 : 24;
+        // Chunked fast-forward so UI & 3D planet animate smoothly without risking GPU TDR!
+        const chunk = resolution >= 96 ? 6 : 12;
         stepsThisFrame = Math.min(chunk, pendingJumpSteps);
         pendingJumpSteps -= stepsThisFrame;
         if (pendingJumpSteps === 0) {
@@ -541,7 +541,7 @@ async function bootstrap(): Promise<void> {
       } else if (!paused) {
         const targetSimSec = speedHrsPerSec * 3600.0 * dtFrame;
         stepAccum += targetSimSec / gpuSolver.dtDyn;
-        const maxStepsPerFrame = resolution >= 96 ? 12 : 24;
+        const maxStepsPerFrame = resolution >= 96 ? 6 : 12;
         stepsThisFrame = Math.min(maxStepsPerFrame, Math.floor(stepAccum));
         stepAccum -= stepsThisFrame;
         if (stepAccum > maxStepsPerFrame) stepAccum = 0;

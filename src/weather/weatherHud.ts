@@ -6,7 +6,7 @@
  *      and Ocean Coverage (default 95% water) while inspecting the live 3D globe
  *      with zero atmosphere computation running.
  *   2. Atmosphere Simulation — click "Build Atmosphere & Start Simulation" to
- *      construct the 8-level WebGPU NWP solver, spin up weather systems, and explore
+ *      construct the 12-level WebGPU NWP solver, spin up weather systems, and explore
  *      7 overlays, customizable curved wind streamlines (density & length sliders),
  *      live zonal Trades/Westerlies/ITCZ profiling, and click-to-probe stations.
  */
@@ -205,7 +205,7 @@ export class WeatherHudController {
         <div class="clock-sub">Rotate/zoom the globe, adjust Seed, Tilt, Grid &amp; Ocean Coverage, then press <strong>Build Atmosphere &amp; Start Simulation</strong>.</div>
       `;
       this.telemetryEl.innerHTML = `
-        <div class="standby-note">Build the atmosphere to begin 8-level WebGPU NWP integration and live global telemetry.</div>
+        <div class="standby-note">Build the atmosphere to begin 12-level WebGPU NWP integration and live global telemetry.</div>
       `;
       this.clearZonalChart();
     }
@@ -266,7 +266,7 @@ export class WeatherHudController {
       <div class="stat"><span>Trades (6–26°)</span><strong class="${summary.meanTradeU10Ms < 0 ? 'good' : 'warn'}">${summary.meanTradeU10Ms.toFixed(1)} m/s</strong></div>
       <div class="stat"><span>Westerlies (36–58°)</span><strong class="${summary.meanMidLatU10Ms > 0 ? 'good' : 'warn'}">${summary.meanMidLatU10Ms >= 0 ? '+' : ''}${summary.meanMidLatU10Ms.toFixed(1)} m/s</strong></div>
       <div class="stat"><span>Mass Drift</span><strong>${massDriftRel.toExponential(1)}</strong></div>
-      <div class="stat"><span>GPU Perf (C${gridN}×8)</span><strong>${fps.toFixed(0)} FPS · ${stepsPerSec.toFixed(0)} st/s</strong></div>
+      <div class="stat"><span>GPU Perf (C${gridN}×12)</span><strong>${fps.toFixed(0)} FPS · ${stepsPerSec.toFixed(0)} st/s</strong></div>
     `;
   }
 
@@ -587,7 +587,7 @@ export class WeatherHudController {
           <div class="title-row">
             <div>
               <h1>WindSim Global NWP</h1>
-              <div class="sub">8-Level Cubed-Sphere HPE · WebGPU Compute</div>
+              <div class="sub">12-Level Cubed-Sphere HPE · WebGPU Compute</div>
             </div>
             <a class="nav-link" href="./index.html">Sail Sim →</a>
           </div>

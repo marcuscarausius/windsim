@@ -1,5 +1,5 @@
 /**
- * CPU Reference Solver for WindSim's 8-Level Hybrid Sigma-P Hydrostatic Primitive
+ * CPU Reference Solver for WindSim's 12-Level Hybrid Sigma-P Hydrostatic Primitive
  * Equations (HPE) Global NWP Model on an Equiangular Cubed Sphere.
  *
  * Uses identical Float32Array memory layouts as the WGSL WebGPU compute solver so
@@ -34,6 +34,11 @@ import {
   HYBRID_A,
   HYBRID_B,
   KAPPA,
+  LEVEL_500,
+  LEVEL_700,
+  LEVEL_SFC,
+  LEVEL_SHALLOW_TOP,
+  LEVEL_SHEAR_TOP,
   L_VAPOR,
   NUM_LEVELS,
   P_REF,
@@ -114,6 +119,49 @@ export function saturationVaporPressurePa(TK: number): number {
 export function saturationSpecificHumidity(TK: number, pPa: number): number {
   const es = Math.min(0.5 * pPa, saturationVaporPressurePa(TK));
   return (EPS_VAPOR * es) / Math.max(1.0, pPa - (1.0 - EPS_VAPOR) * es);
+}
+
+/** Exact-LCL dry-to-moist adiabatic parcel lifting step from pPrev -> pCur */
+function liftParcelStep(
+  tPrev: number,
+  qPrev: number,
+  pPrev: number,
+  pCur: number,
+): [number, number] {
+  const tDry = tPrev * Math.pow(Math.max(1e-6, pCur / pPrev), KAPPA);
+  const qsDry = saturationSpecificHumidity(tDry, pCur);
+  if (qPrev <= qsDry) {
+    return [tDry, qPrev];
+  }
+
+  const qsPrev = saturationSpecificHumidity(tPrev, pPrev);
+  let pStart = pPrev;
+  let tStart = tPrev;
+  if (qPrev < qsPrev && qsPrev > qsDry * 1.0001) {
+    const den = Math.max(1e-6, Math.log(qsPrev / Math.max(1e-8, qsDry)));
+    const fDry = Math.max(0.0, Math.min(1.0, Math.log(qsPrev / Math.max(1e-8, qPrev)) / den));
+    pStart = pPrev * Math.pow(Math.max(1e-6, pCur / pPrev), fDry);
+    tStart = tPrev * Math.pow(Math.max(1e-6, pStart / pPrev), KAPPA);
+  }
+
+  let tp = tStart;
+  let pp = pStart;
+  const dLnP = Math.log(Math.max(1e-6, pCur / pp)) * 0.5;
+  for (let sub = 0; sub < 2; sub++) {
+    const pMidSub = pp * Math.exp(0.5 * dLnP);
+    const qs1 = saturationSpecificHumidity(tp, pp);
+    const slope1 =
+      (R_DRY * tp + L_VAPOR * qs1) /
+      (CP_DRY + (L_VAPOR * L_VAPOR * qs1) / (R_VAPOR * tp * tp));
+    const tSub = Math.max(170.0, tp + 0.5 * dLnP * slope1);
+    const qs2 = saturationSpecificHumidity(tSub, pMidSub);
+    const slope2 =
+      (R_DRY * tSub + L_VAPOR * qs2) /
+      (CP_DRY + (L_VAPOR * L_VAPOR * qs2) / (R_VAPOR * tSub * tSub));
+    tp = Math.max(170.0, tp + dLnP * slope2);
+    pp *= Math.exp(dLnP);
+  }
+  return [tp, saturationSpecificHumidity(tp, pCur)];
 }
 
 /**
@@ -1270,7 +1318,7 @@ export class NwpCpuSolver {
 
     // Ocean heat capacity scales directly with params.oceanMixedLayerM
     const cOcean = RHO_WATER * CP_WATER * this.params.oceanMixedLayerM;
-    const cLand = 1.4e6; // ~0.8 m soil equivalent -> crisp 6-12 K diurnal continental swing
+    const cLand = 7.5e5; // ~0.35 m diurnal soil skin depth -> crisp 7-11 K diurnal swing peaking ~14:30-15:30 LST
     const wMaxSoil = 150.0; // kg/m^2 (= 150 mm water bucket)
 
     // Pre-pass: gentle ocean-only horizontal heat diffusion (prevents polar freeze without flattening baroclinicity)
@@ -1299,7 +1347,7 @@ export class NwpCpuSolver {
       this.oceanTempScratch[c] = kOcnSafe * lapT * invArea; // K/s
     }
 
-    // Per-column physics arrays (small K=8 buffers, matching WGSL registers)
+    // Per-column physics arrays (small K=12 buffers, matching WGSL registers)
     const pHalf = new Float64Array(NUM_LEVELS + 1);
     const pMid = new Float64Array(NUM_LEVELS);
     const dp = new Float64Array(NUM_LEVELS);
@@ -1311,16 +1359,19 @@ export class NwpCpuSolver {
     const exner = new Float64Array(NUM_LEVELS);
     const zMid = new Float64Array(NUM_LEVELS);
     const cloudLvl = new Float64Array(NUM_LEVELS);
-    const tauLwHalf = new Float64Array(NUM_LEVELS + 1);
+    const prevCloud = new Float64Array(NUM_LEVELS);
+    const dTauLayer = new Float64Array(NUM_LEVELS);
     const downLw = new Float64Array(NUM_LEVELS + 1);
     const upLw = new Float64Array(NUM_LEVELS + 1);
-    const Tparcel = new Float64Array(NUM_LEVELS);
-    const qparcel = new Float64Array(NUM_LEVELS);
-    // Tridiagonal solver scratch (K = 8)
+    const tEnt = new Float64Array(NUM_LEVELS);
+    const qEnt = new Float64Array(NUM_LEVELS);
+    // Tridiagonal solver scratch (K = 12)
     const triA = new Float64Array(NUM_LEVELS);
     const triB = new Float64Array(NUM_LEVELS);
     const triC = new Float64Array(NUM_LEVELS);
     const triD = new Float64Array(NUM_LEVELS);
+    const kDiffRate = new Float64Array(NUM_LEVELS - 1);
+    const thArr = new Float64Array(NUM_LEVELS);
 
     for (let c = 0; c < numCells; c++) {
       const cBase = c * CELL_GEOM_FLOATS;
@@ -1340,22 +1391,20 @@ export class NwpCpuSolver {
       let ws = s2[s2Idx + 2];
 
       // Unpack column
-      let pwv = 0.0; // precipitable water vapor (kg/m^2)
-      let colCloud = 0.0;
       for (let k = 0; k < NUM_LEVELS; k++) {
         const idx = (c * NUM_LEVELS + k) * STATE3D_FLOATS;
         const geom = levelPressureGeometry(ps, k);
         pHalf[k] = geom.pTop;
         pMid[k] = geom.pMid;
         dp[k] = geom.dp;
-        exner[k] = Math.pow(geom.pMid / P_REF, KAPPA);
+        exner[k] = Math.pow(Math.max(1e-6, geom.pMid / P_REF), KAPPA);
 
         vx[k] = s3[idx + 0];
         vy[k] = s3[idx + 1];
         vz[k] = s3[idx + 2];
-        T[k] = s3[idx + 3] * exner[k];
+        T[k] = Math.max(160.0, Math.min(360.0, s3[idx + 3] * exner[k]));
         q[k] = Math.max(0.0, s3[idx + 4]);
-        pwv += (q[k] * dp[k]) / GRAVITY;
+        prevCloud[k] = Math.max(0.0, Math.min(1.0, s3[idx + 7]));
       }
       pHalf[NUM_LEVELS] = ps;
 
@@ -1368,20 +1417,32 @@ export class NwpCpuSolver {
         zHalf += dZ;
       }
 
-      // Diagnostic layer clouds from RH + ascent (used for radiation & visualization)
-      let clearProb = 1.0;
+      // Diagnostic layer clouds (stratiform RH + ascent + decaying convective anvil memory)
       for (let k = 0; k < NUM_LEVELS; k++) {
         const qs = saturationSpecificHumidity(T[k], pMid[k]);
         const rh = q[k] / Math.max(1e-6, qs);
         const omegaK = s3[(c * NUM_LEVELS + k) * STATE3D_FLOATS + 6];
-        const rhCrit = k >= 6 ? 0.80 : 0.72;
+        const rhCrit = k >= 9 ? 0.88 : k === 8 ? 0.85 : 0.82;
         const rhCloud = Math.max(0.0, Math.min(1.0, (rh - rhCrit) / (1.0 - rhCrit)));
-        const liftBoost = omegaK < -0.02 ? Math.min(0.35, (-omegaK - 0.02) * 2.5) : 0.0;
-        const cf = k === 0 ? 0.0 : Math.min(1.0, rhCloud * rhCloud + liftBoost * rhCloud);
+        const liftBoost = omegaK < -0.025 ? Math.min(0.35, (-omegaK - 0.025) * 2.4) : 0.0;
+        let cf = 0.0;
+        if (k >= 2) {
+          cf = Math.min(1.0, rhCloud * rhCloud + liftBoost * rhCloud);
+          if (k >= 9 && omegaK >= -0.025) {
+            cf *= 0.65;
+          }
+          if (k <= 4) {
+            cf = Math.max(cf, 0.68 * prevCloud[k]);
+          }
+        }
         cloudLvl[k] = cf;
-        clearProb *= 1.0 - cf;
       }
-      colCloud = 1.0 - clearProb;
+
+      // 3-deck maximum-random overlap (High: k=2..4, Mid: k=5..8, Low: k=9..11)
+      let cloudHigh = Math.max(cloudLvl[2], cloudLvl[3], cloudLvl[4]);
+      let cloudMid = Math.max(cloudLvl[5], cloudLvl[6], cloudLvl[7], cloudLvl[8]);
+      let cloudLow = Math.max(cloudLvl[9], cloudLvl[10], cloudLvl[11]);
+      let colCloud = 1.0 - (1.0 - cloudLow) * (1.0 - cloudMid) * (1.0 - cloudHigh);
 
       // --- 1. Insolation (24h rotating sun OR diurnal-mean) ---
       let cosZ: number;
@@ -1405,8 +1466,10 @@ export class NwpCpuSolver {
         albedoSfc = Math.max(albedoSfc, baseAlbedo + snowFrac * (0.55 - baseAlbedo));
       }
 
-      // --- 2. Frierson (2006) 2-Stream Gray SW & LW Radiation ---
-      const atmReflect = 0.08 + 0.28 * colCloud;
+      // --- 2. Interactive 2-Stream Gray SW & Layer-by-Layer Water-Vapor + Cloud LW Radiation ---
+      const cloudSwEff =
+        1.0 - (1.0 - 0.90 * cloudLow) * (1.0 - 0.78 * cloudMid) * (1.0 - 0.52 * cloudHigh);
+      const atmReflect = 0.08 + 0.27 * cloudSwEff;
       const swTop = sToa * (1.0 - atmReflect);
       const tauSw0 = 0.22;
       let swPrev = swTop;
@@ -1419,56 +1482,54 @@ export class NwpCpuSolver {
       }
       const swSfcAbsorbed = (1.0 - albedoSfc) * swPrev;
 
-      // Longwave optical depth (Frierson 2006 Earth-like equator-to-pole contrast + water vapor + cloud greenhouse)
-      const tau0 =
-        1.15 +
-        4.85 * (cosLat * cosLat) +
-        1.0 * Math.min(1.0, pwv / 45.0) +
-        0.55 * colCloud;
-      const fLin = 0.2;
-      for (let k = 0; k <= NUM_LEVELS; k++) {
-        const sig = pHalf[k] / ps;
-        const sig2 = sig * sig;
-        tauLwHalf[k] = tau0 * (fLin * sig + (1.0 - fLin) * sig2 * sig2);
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const sigMid = pMid[k] / ps;
+        const dSig = dp[k] / ps;
+        const dTauDry = (0.76 + 1.00 * sigMid * sigMid * sigMid) * dSig;
+        const wLayer = (q[k] * dp[k]) / GRAVITY;
+        const dTauWv = 0.072 * wLayer * (0.55 + 1.45 * sigMid);
+        const dTauCld = k >= 2 && k <= 10 ? 1.25 * cloudLvl[k] : 0.0;
+        dTauLayer[k] = Math.max(0.0, Math.min(6.0, dTauDry + dTauWv + dTauCld));
       }
 
       // Downward LW sweep (TOA -> surface)
       downLw[0] = 0.0;
       for (let k = 0; k < NUM_LEVELS; k++) {
-        const dTau = Math.max(0.0, tauLwHalf[k + 1] - tauLwHalf[k]);
-        const trans = Math.exp(-dTau);
-        const B = STEFAN_BOLTZMANN * Math.pow(T[k], 4);
+        const trans = Math.exp(-dTauLayer[k]);
+        const tk2 = T[k] * T[k];
+        const B = STEFAN_BOLTZMANN * tk2 * tk2;
         downLw[k + 1] = downLw[k] * trans + B * (1.0 - trans);
       }
       // Upward LW sweep (surface -> TOA)
-      upLw[NUM_LEVELS] = STEFAN_BOLTZMANN * Math.pow(Ts, 4);
+      const ts2 = Ts * Ts;
+      upLw[NUM_LEVELS] = STEFAN_BOLTZMANN * ts2 * ts2;
       for (let k = NUM_LEVELS - 1; k >= 0; k--) {
-        const dTau = Math.max(0.0, tauLwHalf[k + 1] - tauLwHalf[k]);
-        const trans = Math.exp(-dTau);
-        const B = STEFAN_BOLTZMANN * Math.pow(T[k], 4);
+        const trans = Math.exp(-dTauLayer[k]);
+        const tk2 = T[k] * T[k];
+        const B = STEFAN_BOLTZMANN * tk2 * tk2;
         upLw[k] = upLw[k + 1] * trans + B * (1.0 - trans);
       }
       for (let k = 0; k < NUM_LEVELS; k++) {
         const netRad = (upLw[k + 1] - upLw[k]) + (downLw[k] - downLw[k + 1]);
-        T[k] += dtPhys * (GRAVITY / (CP_DRY * dp[k])) * netRad;
+        T[k] = Math.max(160.0, Math.min(360.0, T[k] + dtPhys * (GRAVITY / (CP_DRY * dp[k])) * netRad));
       }
 
-      // --- 3. Surface Bulk Aerodynamic Fluxes & Implicit Vertical PBL ---
-      const kSfc = NUM_LEVELS - 1;
-      const zSfc = Math.max(40.0, zMid[kSfc]);
+      // --- 3. Realistic Charnock Marine Fluxes (WISHE-ready Ck/Cd) & 12-Level Implicit PBL ---
+      const kSfc = LEVEL_SFC;
+      const zSfc = Math.max(35.0, zMid[kSfc]);
       const vSfcMag = Math.hypot(vx[kSfc], vy[kSfc], vz[kSfc]);
-      const vEff = Math.hypot(vSfcMag, 1.8);
+      const vEff = Math.hypot(vSfcMag, 1.5);
 
-      // Charnock ocean roughness vs. land roughness
+      // True Charnock ocean roughness with Powell/Donelan high-wind saturation cap
       const z0 =
         landFrac < 0.5
-          ? Math.max(0.0002, Math.min(0.015, 0.0002 + 0.00008 * vSfcMag * vSfcMag))
+          ? Math.max(0.00012, Math.min(0.0024, 0.00012 + 2.6e-6 * vSfcMag * vSfcMag))
           : baseZ0;
       const lnZ = Math.log(zSfc / z0);
       const cdNeutral = (0.4 / lnZ) * (0.4 / lnZ);
 
       // Bulk Richardson number for atmospheric stability
-      const exnerSfc = Math.pow(ps / P_REF, KAPPA);
+      const exnerSfc = Math.pow(Math.max(1e-6, ps / P_REF), KAPPA);
       const thSfcAir = T[kSfc] / exner[kSfc];
       const thGround = Ts / exnerSfc;
       const qSatSfc = saturationSpecificHumidity(Ts, ps);
@@ -1476,29 +1537,41 @@ export class NwpCpuSolver {
       const thvGround = thGround * (1.0 + 0.608 * qSatSfc);
       const riBulk = ((GRAVITY * zSfc) / Math.max(200.0, thvAir)) * ((thvAir - thvGround) / (vEff * vEff));
 
-      let stabFactor: number;
+      let stabDrag: number;
+      let stabHeat: number;
       if (riBulk < 0.0) {
         const absRi = -riBulk;
-        stabFactor = Math.min(2.4, 1.0 + (6.0 * absRi) / (1.0 + 3.0 * Math.sqrt(absRi)));
+        stabDrag = Math.min(1.55, 1.0 + (3.2 * absRi) / (1.0 + 3.0 * Math.sqrt(absRi)));
+        stabHeat = Math.min(2.10, 1.0 + (4.8 * absRi) / (1.0 + 3.0 * Math.sqrt(absRi)));
       } else {
-        stabFactor = Math.max(0.15, 1.0 / Math.pow(1.0 + 5.0 * riBulk, 2));
+        const dStab = 1.0 + 5.0 * riBulk;
+        const sFac = Math.max(0.15, 1.0 / (dStab * dStab));
+        stabDrag = sFac;
+        stabHeat = sFac;
       }
 
-      const cDrag = cdNeutral * stabFactor;
-      const cHeat = Math.min(0.025, 0.85 * cDrag);
+      const cDrag = cdNeutral * stabDrag;
+      // Over land, aerodynamic roughness for heat/moisture is ~0.1 * z0m (Garratt 1992 / ECMWF);
+      // over ocean, keep WISHE-ready Ck/Cd ~ 1.12-1.25.
+      let cHeat: number;
+      if (landFrac >= 0.5) {
+        const lnZh = lnZ + 2.302585;
+        const cdHeatNeutral = (0.4 / lnZh) * (0.4 / lnZh);
+        cHeat = Math.min(0.025, cdHeatNeutral * stabHeat);
+      } else {
+        cHeat = Math.min(0.025, 1.12 * cdNeutral * stabHeat);
+      }
       const rhoSfc = ps / (R_DRY * Math.max(200.0, T[kSfc] * (1.0 + 0.608 * q[kSfc])));
       const evapBeta = landFrac < 0.5 ? 1.0 : Math.max(0.05, Math.min(1.0, ws / (0.45 * wMaxSoil)));
 
-      // Implicitly damped surface flux transfer rates (prevents thin-layer oscillations)
       const massSfc = dp[kSfc] / GRAVITY; // kg/m^2
       const dragRate = (rhoSfc * cDrag * vEff) / massSfc; // 1/s
       const heatRate = (rhoSfc * cHeat * vEff) / massSfc; // 1/s
       const evapRate = (rhoSfc * cHeat * evapBeta * vEff) / massSfc; // 1/s
 
-      // Compute vertical eddy diffusivity Kz at interior interfaces k+1/2 (k = 0..6)
-      const kDiffRate = new Float64Array(NUM_LEVELS - 1);
-      for (let k = 0; k < NUM_LEVELS - 1; k++) {
-        const dz = Math.max(100.0, zMid[k] - zMid[k + 1]);
+      // Compute vertical eddy diffusivity Kz at interior interfaces k+1/2 (k = 0..10)
+      for (let k = 0; k < kSfc; k++) {
+        const dz = Math.max(80.0, zMid[k] - zMid[k + 1]);
         const zInt = 0.5 * (zMid[k] + zMid[k + 1]);
         const dVx = vx[k] - vx[k + 1];
         const dVy = vy[k] - vy[k + 1];
@@ -1510,8 +1583,7 @@ export class NwpCpuSolver {
         const nSq = ((GRAVITY / Math.max(200.0, 0.5 * (thvUp + thvDn))) * (thvUp - thvDn)) / dz;
         const ri = nSq / Math.max(1e-6, shearSq);
 
-        // Mixing length decays rapidly above PBL (~2.5 km)
-        const lMax = 160.0 * Math.exp(-zInt / 2200.0);
+        const lMax = 150.0 * Math.exp(-zInt / 2000.0);
         const lMix = (0.4 * zInt) / (1.0 + (0.4 * zInt) / Math.max(5.0, lMax));
         let fRi: number;
         if (ri < 0.0) {
@@ -1519,13 +1591,13 @@ export class NwpCpuSolver {
         } else {
           fRi = ri < 0.25 ? Math.pow(1.0 - 4.0 * ri, 2) : 0.0;
         }
-        const Kz = Math.min(120.0, lMix * lMix * Math.sqrt(shearSq + 1e-6) * fRi + 0.3);
+        const kzBg = 0.06 + 0.24 * Math.exp(-zInt / 1800.0);
+        const Kz = Math.min(120.0, lMix * lMix * Math.sqrt(shearSq + 1e-6) * fRi + kzBg);
         const rhoInt = pHalf[k + 1] / (R_DRY * Math.max(200.0, 0.5 * (T[k] + T[k + 1])));
-        // Convert Kz (m^2/s) to pressure-mass diffusive conductance: rho^2 * g * Kz / dp_int
         kDiffRate[k] = (rhoInt * Kz) / dz; // kg / (m^2 s)
       }
 
-      // Helper to solve 8-level implicit backward-Euler tridiagonal diffusion in-place
+      // Helper to solve 12-level implicit backward-Euler tridiagonal diffusion in-place
       const solveTridiag = (
         arr: Float64Array,
         sfcRate: number,
@@ -1534,27 +1606,24 @@ export class NwpCpuSolver {
         for (let k = 0; k < NUM_LEVELS; k++) {
           const mK = dp[k] / GRAVITY;
           const upC = k > 0 ? (dtPhys * kDiffRate[k - 1]) / mK : 0.0;
-          const dnC = k < NUM_LEVELS - 1 ? (dtPhys * kDiffRate[k]) / mK : 0.0;
+          const dnC = k < kSfc ? (dtPhys * kDiffRate[k]) / mK : 0.0;
           const sfcC = k === kSfc ? dtPhys * sfcRate : 0.0;
           triA[k] = -upC;
           triB[k] = 1.0 + upC + dnC + sfcC;
           triC[k] = -dnC;
           triD[k] = arr[k] + sfcC * sfcTarget;
         }
-        // Thomas forward sweep
         for (let k = 1; k < NUM_LEVELS; k++) {
           const w = triA[k] / triB[k - 1];
           triB[k] -= w * triC[k - 1];
           triD[k] -= w * triD[k - 1];
         }
-        // Back substitution
-        arr[NUM_LEVELS - 1] = triD[NUM_LEVELS - 1] / triB[NUM_LEVELS - 1];
-        for (let k = NUM_LEVELS - 2; k >= 0; k--) {
+        arr[kSfc] = triD[kSfc] / triB[kSfc];
+        for (let k = kSfc - 1; k >= 0; k--) {
           arr[k] = (triD[k] - triC[k] * arr[k + 1]) / triB[k];
         }
       };
 
-      // Implicit PBL diffusion on velocity (with surface drag -> 0)
       solveTridiag(vx, dragRate, 0.0);
       solveTridiag(vy, dragRate, 0.0);
       solveTridiag(vz, dragRate, 0.0);
@@ -1563,11 +1632,9 @@ export class NwpCpuSolver {
         vx[k] -= vr * rx; vy[k] -= vr * ry; vz[k] -= vr * rz;
       }
 
-      // Implicit PBL diffusion on potential temperature & moisture (saving exact surface fluxes!)
-      const thArr = new Float64Array(NUM_LEVELS);
       for (let k = 0; k < NUM_LEVELS; k++) thArr[k] = T[k] / exner[k];
       solveTridiag(thArr, heatRate, thGround);
-      for (let k = 0; k < NUM_LEVELS; k++) T[k] = thArr[k] * exner[k];
+      for (let k = 0; k < NUM_LEVELS; k++) T[k] = Math.max(160.0, Math.min(360.0, thArr[k] * exner[k]));
 
       const shFlux = CP_DRY * massSfc * heatRate * (thGround - thArr[kSfc]) * exnerSfc;
 
@@ -1593,53 +1660,19 @@ export class NwpCpuSolver {
         }
       }
 
-      // --- 5. Parcel Lifting (CAPE / CIN) & Simplified Betts-Miller Convection ---
-      // Start parcel from surface PBL layer (k = 7)
-      Tparcel[kSfc] = T[kSfc];
-      qparcel[kSfc] = q[kSfc];
-
+      // --- 5a. Undiluted Exact-LCL Parcel Lift (Diagnostic CAPE / CIN) ---
+      let tUndil = T[kSfc];
+      let qUndil = q[kSfc];
       let cape = 0.0;
-      let cin = 0.0;
+      let cinRaw = 0.0;
       let hasPositiveBuoy = false;
-      let lnb = kSfc;
 
       for (let k = kSfc - 1; k >= 1; k--) {
-        const tPrev = Tparcel[k + 1];
-        const qPrev = qparcel[k + 1];
-        const pPrev = pMid[k + 1];
-        const pCur = pMid[k];
+        const [tL, qL] = liftParcelStep(tUndil, qUndil, pMid[k + 1], pMid[k]);
+        tUndil = tL;
+        qUndil = qL;
 
-        // Dry adiabatic lift first
-        const tDry = tPrev * Math.pow(pCur / pPrev, KAPPA);
-        const qsDry = saturationSpecificHumidity(tDry, pCur);
-
-        if (qPrev <= qsDry) {
-          Tparcel[k] = tDry;
-          qparcel[k] = qPrev;
-        } else {
-          // Saturated moist-adiabatic ascent (2 midpoint substeps in ln p)
-          let tp = tPrev;
-          const dLnP = Math.log(pCur / pPrev) * 0.5;
-          let pp = pPrev;
-          for (let sub = 0; sub < 2; sub++) {
-            const pMidSub = pp * Math.exp(0.5 * dLnP);
-            const qs1 = saturationSpecificHumidity(tp, pp);
-            const slope1 =
-              (R_DRY * tp + L_VAPOR * qs1) /
-              (CP_DRY + (L_VAPOR * L_VAPOR * qs1) / (R_VAPOR * tp * tp));
-            const tHalf = tp + 0.5 * dLnP * slope1;
-            const qs2 = saturationSpecificHumidity(tHalf, pMidSub);
-            const slope2 =
-              (R_DRY * tHalf + L_VAPOR * qs2) /
-              (CP_DRY + (L_VAPOR * L_VAPOR * qs2) / (R_VAPOR * tHalf * tHalf));
-            tp = Math.max(170.0, tp + dLnP * slope2);
-            pp *= Math.exp(dLnP);
-          }
-          Tparcel[k] = tp;
-          qparcel[k] = saturationSpecificHumidity(tp, pCur);
-        }
-
-        const tvP = Tparcel[k] * (1.0 + 0.608 * qparcel[k]);
+        const tvP = tUndil * (1.0 + 0.608 * qUndil);
         const tvE = T[k] * (1.0 + 0.608 * q[k]);
         const dLnLayer = Math.log(pHalf[k + 1] / Math.max(1.0, pHalf[k]));
         const buoy = R_DRY * (tvP - tvE) * dLnLayer;
@@ -1647,54 +1680,141 @@ export class NwpCpuSolver {
         if (buoy > 0.0) {
           cape += buoy;
           hasPositiveBuoy = true;
-          lnb = k;
         } else if (!hasPositiveBuoy) {
-          cin += -buoy;
+          cinRaw += -buoy;
         }
       }
+      const cin = hasPositiveBuoy ? cinRaw : 0.0;
 
-      // Simplified Betts-Miller (Frierson 2007) energy-conserving moist convective relaxation
+      // --- 5b. Entraining Plume Lift (sensitive to free-tropospheric humidity & trade inversion) ---
+      tEnt[kSfc] = T[kSfc];
+      qEnt[kSfc] = q[kSfc];
+      const epsEnt = 0.18e-3;
+      let capeEnt = 0.0;
+      let cinEntRaw = 0.0;
+      let hasEntPos = false;
+      let lnbEnt = kSfc;
+
+      for (let k = kSfc - 1; k >= 1; k--) {
+        const [tLift, qLift] = liftParcelStep(tEnt[k + 1], qEnt[k + 1], pMid[k + 1], pMid[k]);
+        const dz = Math.max(80.0, zMid[k] - zMid[k + 1]);
+        const lam = 1.0 - Math.exp(-epsEnt * dz);
+        let tMix = (1.0 - lam) * tLift + lam * T[k];
+        let qMix = (1.0 - lam) * qLift + lam * q[k];
+        const qsMix = saturationSpecificHumidity(tMix, pMid[k]);
+        if (qMix > qsMix) {
+          const dqsDT = (L_VAPOR * qsMix) / (R_VAPOR * tMix * tMix);
+          const dq = (qMix - qsMix) / (1.0 + (L_VAPOR / CP_DRY) * dqsDT);
+          qMix -= dq;
+          tMix += (L_VAPOR / CP_DRY) * dq;
+        }
+        tEnt[k] = tMix;
+        qEnt[k] = qMix;
+
+        const tvP = tMix * (1.0 + 0.608 * qMix);
+        const tvE = T[k] * (1.0 + 0.608 * q[k]);
+        const dLnLayer = Math.log(pHalf[k + 1] / Math.max(1.0, pHalf[k]));
+        const buoy = R_DRY * (tvP - tvE) * dLnLayer;
+
+        if (buoy > 0.0) {
+          capeEnt += buoy;
+          hasEntPos = true;
+          lnbEnt = k;
+        } else if (!hasEntPos) {
+          cinEntRaw += -buoy;
+        } else if (buoy < -15.0) {
+          break;
+        }
+      }
+      const cinEnt = hasEntPos ? cinEntRaw : 9999.0;
+
+      // --- 5c. Deep Precipitating Convection (free-tropospheric heating, WISHE-safe) vs. ---
+      //         Trade-Inversion-Capped Shallow Cumulus (strictly k = max(lnbEnt, 8)..11)
       let precipConv = 0.0;
-      if (cape > 15.0 && lnb < kSfc) {
-        const rhRef = 0.72;
-        const alphaConv = 1.0 - Math.exp(-dtPhys / 7200.0); // 2-hr convective adjustment timescale
+      let didDeep = false;
+
+      if (capeEnt > 35.0 && lnbEnt <= 5 && cinEnt < 110.0) {
+        const rhTarget = 0.80;
+        const cinGate = Math.exp(-cinEnt / 45.0);
+        const alphaDeep = (1.0 - Math.exp(-dtPhys / 10800.0)) * cinGate;
 
         let deltaH = 0.0;
         let deltaQ = 0.0;
         let sumCpM = 0.0;
-        for (let k = lnb; k <= kSfc; k++) {
+        for (let k = lnbEnt; k < kSfc; k++) {
           const mK = dp[k] / GRAVITY;
-          const qRef = rhRef * saturationSpecificHumidity(Tparcel[k], pMid[k]);
-          deltaH += CP_DRY * (Tparcel[k] - T[k]) * mK;
-          deltaQ += L_VAPOR * (q[k] - qRef) * mK;
+          const qTgt = rhTarget * saturationSpecificHumidity(tEnt[k], pMid[k]);
+          deltaH += CP_DRY * (tEnt[k] - T[k]) * mK;
+          deltaQ += L_VAPOR * (q[k] - qTgt) * mK;
           sumCpM += CP_DRY * mK;
         }
 
-        if (deltaQ > 0.0 && deltaH > 0.0 && sumCpM > 0.0) {
-          // Deep precipitating convection: shift T_ref uniformly to conserve moist static energy exactly!
-          const shiftT = (deltaQ - deltaH) / sumCpM;
-          for (let k = lnb; k <= kSfc; k++) {
-            const qRef = rhRef * saturationSpecificHumidity(Tparcel[k], pMid[k]);
-            T[k] += alphaConv * (Tparcel[k] + shiftT - T[k]);
-            q[k] = Math.max(0.0, q[k] + alphaConv * (qRef - q[k]));
+        // Export excess subcloud moisture (above 84% RH) upward into free-tropospheric latent heating
+        // without heating k=11 (preserves WISHE disequilibrium while capping runaway CAPE)
+        const mSfcC = dp[kSfc] / GRAVITY;
+        const qTgtSfc = 0.84 * saturationSpecificHumidity(T[kSfc], pMid[kSfc]);
+        const dqSfcEx = Math.max(0.0, q[kSfc] - qTgtSfc);
+        const dESfcRate = 0.60 * L_VAPOR * dqSfcEx * mSfcC;
+        const deltaQTot = deltaQ + dESfcRate;
+
+        if (deltaQTot > 0.0 && deltaH > 0.0 && sumCpM > 0.0) {
+          const shiftT = (deltaQTot - deltaH) / sumCpM;
+          for (let k = lnbEnt; k < kSfc; k++) {
+            const qTgt = rhTarget * saturationSpecificHumidity(tEnt[k], pMid[k]);
+            T[k] += alphaDeep * (tEnt[k] + shiftT - T[k]);
+            q[k] = Math.max(0.0, q[k] + alphaDeep * (qTgt - q[k]));
           }
-          precipConv = (alphaConv * deltaQ) / (L_VAPOR * dtPhys);
-        } else if (deltaH > 0.0 && sumCpM > 0.0) {
-          // Shallow non-precipitating trade-wind convection: redistributes moisture upward, conserves heat & moisture
-          let sumM = 0.0;
-          let sumQdiff = 0.0;
-          for (let k = lnb; k <= kSfc; k++) {
-            const mK = dp[k] / GRAVITY;
-            const qRef = rhRef * saturationSpecificHumidity(Tparcel[k], pMid[k]);
-            sumQdiff += (qRef - q[k]) * mK;
-            sumM += mK;
-          }
+          q[kSfc] = Math.max(0.0, q[kSfc] - 0.60 * alphaDeep * dqSfcEx);
+          precipConv = (alphaDeep * deltaQTot) / (L_VAPOR * dtPhys);
+          didDeep = true;
+        }
+      }
+
+      if (!didDeep && hasEntPos && lnbEnt < kSfc) {
+        const kTopSh = Math.max(lnbEnt, LEVEL_SHALLOW_TOP);
+        const rhSh = 0.78;
+        const alphaSh = 0.45 * (1.0 - Math.exp(-dtPhys / 10800.0));
+
+        let deltaH = 0.0;
+        let sumCpM = 0.0;
+        let sumM = 0.0;
+        let sumQdiff = 0.0;
+        for (let k = kTopSh; k <= kSfc; k++) {
+          const mK = dp[k] / GRAVITY;
+          const qTgt = rhSh * saturationSpecificHumidity(tEnt[k], pMid[k]);
+          deltaH += CP_DRY * (tEnt[k] - T[k]) * mK;
+          sumCpM += CP_DRY * mK;
+          sumQdiff += (qTgt - q[k]) * mK;
+          sumM += mK;
+        }
+        if (deltaH > 0.0 && sumCpM > 0.0) {
           const shiftQ = sumQdiff / Math.max(1.0, sumM);
           const shiftT = -deltaH / sumCpM;
-          for (let k = lnb; k <= kSfc; k++) {
-            const qRef = rhRef * saturationSpecificHumidity(Tparcel[k], pMid[k]) - shiftQ;
-            T[k] += 0.5 * alphaConv * (Tparcel[k] + shiftT - T[k]);
-            q[k] = Math.max(0.0, q[k] + 0.5 * alphaConv * (qRef - q[k]));
+          for (let k = kTopSh; k <= kSfc; k++) {
+            const qTgt = rhSh * saturationSpecificHumidity(tEnt[k], pMid[k]) - shiftQ;
+            T[k] += alphaSh * (tEnt[k] + shiftT - T[k]);
+            q[k] = Math.max(0.0, q[k] + alphaSh * (qTgt - q[k]));
+          }
+          // Cloud-top entrainment drying across trade inversion (kTopSh - 1 <-> kTopSh),
+          // gated to humid cumulus tops (rhTop > 0.78) so dry continents stay cloud-free aloft
+          if (kTopSh > 1) {
+            const kAbv = kTopSh - 1;
+            const rhTop = q[kTopSh] / Math.max(1e-6, saturationSpecificHumidity(T[kTopSh], pMid[kTopSh]));
+            const rhAbv = q[kAbv] / Math.max(1e-6, saturationSpecificHumidity(T[kAbv], pMid[kAbv]));
+            if (rhTop > 0.78 && rhAbv < 0.72) {
+              const entGate = Math.max(0.0, Math.min(1.0, (rhTop - 0.78) / 0.22));
+              const mAbv = dp[kAbv] / GRAVITY;
+              const mTop = dp[kTopSh] / GRAVITY;
+              const dM = 0.10 * entGate * alphaSh * Math.min(mAbv, mTop);
+              const thAbv = T[kAbv] / exner[kAbv];
+              const thTop = T[kTopSh] / exner[kTopSh];
+              const dTh = thAbv - thTop;
+              const dQ = q[kAbv] - q[kTopSh];
+              T[kAbv] = Math.max(160.0, Math.min(360.0, (thAbv - (dM / mAbv) * dTh) * exner[kAbv]));
+              T[kTopSh] = Math.max(160.0, Math.min(360.0, (thTop + (dM / mTop) * dTh) * exner[kTopSh]));
+              q[kAbv] = Math.max(0.0, q[kAbv] - (dM / mAbv) * dQ);
+              q[kTopSh] = Math.max(0.0, q[kTopSh] + (dM / mTop) * dQ);
+            }
           }
         }
       }
@@ -1712,9 +1832,21 @@ export class NwpCpuSolver {
         ws = wMaxSoil;
       }
 
-      // Boost cloud fraction where deep convection is active (vivid ITCZ & thunderstorm tops!)
-      const convCloud = Math.min(0.95, precipConv * 86400.0 / 18.0);
-      colCloud = Math.min(1.0, Math.max(colCloud, convCloud));
+      // Update layer clouds with active deep convective tower / anvil cloud
+      const convCloud = Math.max(0.0, Math.min(0.95, (precipConv * 86400.0 - 2.0) / 24.0));
+      if (didDeep && convCloud > 0.0) {
+        const kAnvilBot = Math.min(5, lnbEnt + 2);
+        for (let k = lnbEnt; k <= 9; k++) {
+          if (k >= 2) {
+            const wC = k <= kAnvilBot ? 1.0 : 0.65;
+            cloudLvl[k] = Math.max(cloudLvl[k], convCloud * wC);
+          }
+        }
+      }
+      cloudHigh = Math.max(cloudLvl[2], cloudLvl[3], cloudLvl[4]);
+      cloudMid = Math.max(cloudLvl[5], cloudLvl[6], cloudLvl[7], cloudLvl[8]);
+      cloudLow = Math.max(cloudLvl[9], cloudLvl[10], cloudLvl[11]);
+      colCloud = 1.0 - (1.0 - cloudLow) * (1.0 - cloudMid) * (1.0 - cloudHigh);
 
       // Write back updated column state
       s2[s2Idx + 1] = Ts;
@@ -1728,36 +1860,33 @@ export class NwpCpuSolver {
         s3[idx + 2] = vz[k];
         s3[idx + 3] = Math.max(160.0, Math.min(750.0, T[k] / exner[k]));
         s3[idx + 4] = Math.max(0.0, Math.min(0.06, q[k]));
-        s3[idx + 7] = Math.max(cloudLvl[k], k >= 2 && k <= 6 ? convCloud : 0.0);
+        s3[idx + 7] = cloudLvl[k];
       }
 
       // --- 7. Sailing & Subgrid Thunderstorm Diagnostics ---
-      // 10 m wind via log-law scaling from lowest PBL level (~215 m AGL)
-      const r10 = Math.max(0.38, Math.min(0.88, Math.log(10.0 / z0) / Math.log(zSfc / z0)));
+      const r10 = Math.max(0.42, Math.min(0.90, Math.log(10.0 / z0) / Math.log(zSfc / z0)));
       const u10x = vx[kSfc] * r10;
       const u10y = vy[kSfc] * r10;
       const u10z = vz[kSfc] * r10;
 
-      // Mean Sea-Level Pressure (standard WMO reduction using surface air temp + lapse rate)
       const t2m = 0.65 * T[kSfc] + 0.35 * Ts;
       const tMeanRef = Math.max(255.0, t2m + 0.00325 * elev);
       const mslp = ps * Math.exp((GRAVITY * elev) / (R_DRY * tMeanRef));
 
-      // Deep-layer wind shear (level 2 ~ 325 hPa minus level 7 surface) & 500 hPa wind (level 3)
-      const shX = vx[2] - vx[kSfc];
-      const shY = vy[2] - vy[kSfc];
-      const shZ = vz[2] - vz[kSfc];
+      const shX = vx[LEVEL_SHEAR_TOP] - vx[kSfc];
+      const shY = vy[LEVEL_SHEAR_TOP] - vy[kSfc];
+      const shZ = vz[LEVEL_SHEAR_TOP] - vz[kSfc];
       const deepShear = Math.hypot(shX, shY, shZ);
-      const v500Mag = Math.hypot(vx[3], vy[3], vz[3]);
-      const omega700 = s3[(c * NUM_LEVELS + 4) * STATE3D_FLOATS + 6]; // ~665 hPa ascent
+      const v500Mag = Math.hypot(vx[LEVEL_500], vy[LEVEL_500], vz[LEVEL_500]);
+      const omega700 = s3[(c * NUM_LEVELS + LEVEL_700) * STATE3D_FLOATS + 6];
 
       // Subgrid thunderstorm / convective squall intensity index [0..1]
       const precipMmDay = totalPrecip * 86400.0;
-      const fCape = Math.min(1.5, Math.max(0.0, (cape - 80.0) / 1100.0));
+      const fCape = Math.min(1.4, Math.max(0.0, (cape - 180.0) / 1600.0));
       const fCin = Math.exp(-cin / 120.0);
       const fLift = Math.min(
         1.5,
-        0.30 + Math.max(0.0, -omega700) / 0.08 + (precipConv * 86400.0) / 14.0,
+        0.10 + Math.max(0.0, -omega700) / 0.09 + (precipConv * 86400.0) / 22.0,
       );
       const fShear = 0.78 + 0.018 * Math.min(35.0, deepShear);
       const stormIdx = Math.max(0.0, Math.min(1.0, fCape * fCin * fLift * fShear));
@@ -1806,11 +1935,11 @@ export class NwpCpuSolver {
       const Ts = s2[c * SURF2D_FLOATS + 1];
 
       const idxSfc = (c * NUM_LEVELS + kSfc) * STATE3D_FLOATS;
-      const idxMid = (c * NUM_LEVELS + 3) * STATE3D_FLOATS;
-      const idxUp = (c * NUM_LEVELS + 2) * STATE3D_FLOATS;
-      const idx700 = (c * NUM_LEVELS + 4) * STATE3D_FLOATS;
+      const idxMid = (c * NUM_LEVELS + LEVEL_500) * STATE3D_FLOATS;
+      const idxUp = (c * NUM_LEVELS + LEVEL_SHEAR_TOP) * STATE3D_FLOATS;
+      const idx700 = (c * NUM_LEVELS + LEVEL_700) * STATE3D_FLOATS;
 
-      const r10 = landFrac < 0.5 ? 0.78 : 0.60;
+      const r10 = landFrac < 0.5 ? 0.80 : 0.62;
       const vxS = s3[idxSfc + 0];
       const vyS = s3[idxSfc + 1];
       const vzS = s3[idxSfc + 2];
