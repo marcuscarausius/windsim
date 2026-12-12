@@ -196,18 +196,24 @@ fn evalSubTri(
     let vRel = u.velCG.xyz + cross(u.omega.xyz, rDamp) - vWater;
 
     let vn = dot(vRel, n);
+    let vFwdScalar = dot(vRel, fwdWorld);
     let nDotFwd = dot(n, fwdWorld);
-    let formWeight = 1.0 - (1.0 - u.damp1.w) * (nDotFwd * nDotFwd);
+    let vnFwd = vFwdScalar * nDotFwd;
+    let vnCross = vn - vnFwd;
+    let vnEff = vnCross + u.damp1.w * vnFwd;
 
-    let cn = select(u.damp0.z, u.damp0.y, vn >= 0.0) * formWeight;
-    let linN = u.damp0.w * formWeight;
-    let fnMag = -(0.5 * rho * cn * abs(vn) * vn + linN * vn) * area;
+    let cn = select(u.damp0.z, u.damp0.y, vnEff >= 0.0);
+    let fnMag = -(0.5 * rho * cn * abs(vnEff) * vnEff + u.damp0.w * vnEff) * area;
 
     let vt = vRel - vn * n;
     let vtSpeed = length(vt);
-    let ftCoeff = -(0.5 * rho * u.damp1.x * vtSpeed + u.damp1.y) * area;
+    let vtFwd = dot(vt, fwdWorld) * fwdWorld;
+    let vtCross = vt - vtFwd;
+    let skinCoeff = -(0.5 * rho * u.damp1.x * vtSpeed) * area;
+    let linFwdCoeff = -(u.damp1.y * 0.03) * area;
+    let linCrossCoeff = -u.damp1.y * area;
 
-    let fd = fnMag * n + ftCoeff * vt;
+    let fd = fnMag * n + skinCoeff * vt + linFwdCoeff * vtFwd + linCrossCoeff * vtCross;
     res.force = res.force + fd;
     res.torque = res.torque + cross(rDamp, fd);
     res.dragMag = length(fd);

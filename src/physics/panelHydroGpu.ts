@@ -557,13 +557,15 @@ export class PanelHydroGPU {
           this.kuttaUploadU32[ko + 12] = useL; this.kuttaUploadU32[ko + 13] = useR; this.kuttaUploadU32[ko + 14] = 0; this.kuttaUploadU32[ko + 15] = 0;
 
           kuttaEdges.push({ pA, pB, panelL: useL, panelR: useR, wakeNormal: wNormal, wakeDir, gamma: 0 });
-        } else if (config.enableSharpEdgeSeparation && vFlowMag > 0.05) {
+        } else if (config.enableSharpEdgeSeparation && vFlowMag > 0.05 && v3Dot(avgN, localFlowDir) > -0.45) {
           const crossDir = v3Normalize(v3Cross(edgeTan, avgN));
           const vCross = v3Dot(vLocalBody, crossDir);
-          const hEff = (0.5 * (activeAreas[pL] + activeAreas[pR])) / edgeLen;
-          const sepArea = edgeLen * Math.min(hEff, 1.2);
+          const hEff = (1.35 * Math.sqrt(activeAreas[pL] * activeAreas[pR])) / edgeLen;
+          const sepArea = edgeLen * Math.min(hEff, 0.85);
+          const aftFace = Math.max(0, v3Dot(avgN, localFlowDir));
+          const edgeCd = config.sharpEdgeCd * (1.0 - 0.82 * aftFace * aftFace);
           const sharpness = Math.sin(0.5 * edge.dihedralRad);
-          const fSepMag = -0.5 * SEAWATER_DENSITY * config.sharpEdgeCd * sharpness * Math.abs(vCross) * vCross * sepArea;
+          const fSepMag = -0.5 * SEAWATER_DENSITY * edgeCd * sharpness * Math.abs(vCross) * vCross * sepArea;
 
           const dfx = fSepMag * crossDir.x;
           const dfy = fSepMag * crossDir.y;
@@ -697,8 +699,8 @@ export class PanelHydroGPU {
       this.wgReadbackBuffer.unmap();
       this.phiReadbackBuffer.unmap();
 
-      // Trefftz-plane vortex-wake induced drag floor (matches CPU reference identically)
-      if (kuttaEdges.length > 0 && speedCg > 0.1) {
+      // Exact d'Alembert / Trefftz-plane potential-flow longitudinal drag (matches CPU reference identically)
+      if (speedCg > 0.1) {
         let inducedDrag = 0;
         for (const ke of kuttaEdges) {
           const edgeLen = v3Len(v3Sub(ke.pB, ke.pA));
@@ -718,13 +720,11 @@ export class PanelHydroGPU {
           }
           inducedDrag += 0.5 * SEAWATER_DENSITY * Math.abs(ke.gamma * wInd) * edgeLen;
         }
-        const currentDrag = -(potFx * -flowDir.x + potFy * -flowDir.y + potFz * -flowDir.z);
-        if (inducedDrag > currentDrag) {
-          const extraD = inducedDrag - Math.max(0, currentDrag);
-          potFx += flowDir.x * extraD;
-          potFy += flowDir.y * extraD;
-          potFz += flowDir.z * extraD;
-        }
+        const currentDrag = potFx * flowDir.x + potFy * flowDir.y + potFz * flowDir.z;
+        const corrD = inducedDrag - currentDrag;
+        potFx += flowDir.x * corrD;
+        potFy += flowDir.y * corrD;
+        potFz += flowDir.z * corrD;
       }
 
       const sepSide = sepFx * portWorld.x + sepFy * portWorld.y + sepFz * portWorld.z;

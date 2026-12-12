@@ -532,18 +532,23 @@ export class PanelHydroCPU {
           wakeDir,
           gamma: 0,
         });
-      } else if (config.enableSharpEdgeSeparation && vFlowMag > 0.05) {
+      } else if (config.enableSharpEdgeSeparation && vFlowMag > 0.05 && v3Dot(avgN, localFlowDir) > -0.45) {
         // Non-trailing sharp edge (e.g., 90-degree timber bar keel bottom edges, hard chines, transom!):
+        // Skip sharp bow stem leading edges (avgN opposing flowDir) where flow cleaves rather than separates.
         // Flow moving laterally across a sharp edge separates and sheds longitudinal vortices.
         // Cross-flow vector perpendicular to edge tangent AND perpendicular to average outward normal:
         const crossDir = v3Normalize(v3Cross(edgeTan, avgN));
         const vCross = v3Dot(vLocalBody, crossDir);
-        // Effective separation strip width scales with adjacent panel height perpendicular to edge
-        const hEff = 0.5 * (panL.area + panR.area) / edgeLen;
-        const sepArea = edgeLen * Math.min(hEff, 1.2);
-        // Scale by sin(dihedral/2) so 90-deg bar keel edges separate strongly while gentle creases don't
+        // Effective separation strip width scales with geometric mean of adjacent panel heights
+        // (tri height = 2 * area / edgeLen) so a narrow cap doesn't inherit a huge hull-side chord.
+        const hEff = (1.35 * Math.sqrt(panL.area * panR.area)) / edgeLen;
+        const sepArea = edgeLen * Math.min(hEff, 0.85);
+        // Scale by sin(dihedral/2) so 90-deg bar keel edges separate strongly while gentle creases don't.
+        // Downstream-facing transom edges have much lower base drag (~0.18) than cross-flow bar keels (1.35).
+        const aftFace = Math.max(0, v3Dot(avgN, localFlowDir));
+        const edgeCd = config.sharpEdgeCd * (1.0 - 0.82 * aftFace * aftFace);
         const sharpness = Math.sin(0.5 * edge.dihedralRad);
-        const fSepMag = -0.5 * SEAWATER_DENSITY * config.sharpEdgeCd * sharpness * Math.abs(vCross) * vCross * sepArea;
+        const fSepMag = -0.5 * SEAWATER_DENSITY * edgeCd * sharpness * Math.abs(vCross) * vCross * sepArea;
 
         const dfx = fSepMag * crossDir.x;
         const dfy = fSepMag * crossDir.y;
@@ -755,44 +760,36 @@ export class PanelHydroCPU {
       sideMomentXAcc += sideF * localX;
     }
 
-    // Add Kutta-Joukowski / Trefftz-plane vortex-wake induced drag correction on trailing edges
-    // (guarantees exact non-negative induced drag even on coarse meshes where discrete LE suction varies!)
-    if (kuttaEdges.length > 0 && speedCg > 0.1) {
+    // Enforce exact d'Alembert / Trefftz-plane potential-flow longitudinal drag:
+    // Surface-pressure integration of low-order BEM panels on coarse hulls with sharp transoms/bows
+    // has non-cancelling numerical drag along flowDir; replace that spurious longitudinal component
+    // with the exact Trefftz-plane vortex-wake induced drag while preserving 100% of 3D lift & moments!
+    if (speedCg > 0.1) {
       let inducedDrag = 0;
-      const halfSpanInv = 1 / Math.max(0.5, vesselLength * 0.25);
       for (const ke of kuttaEdges) {
         const edgeLen = v3Len(v3Sub(ke.pB, ke.pA));
-        // Self/downwash induced drag scale: D_i ~ 0.5 * rho * Gamma^2 * (edgeLen / span)
-        // Computed accurately via Biot-Savart downwash from all trailing vortex filaments at ke midpoint!
         const mid = vec3(0.5 * (ke.pA.x + ke.pB.x), 0.5 * (ke.pA.y + ke.pB.y), 0.5 * (ke.pA.z + ke.pB.z));
         let wInd = 0;
         for (const other of kuttaEdges) {
-          // Each wake strip has bound trailing vortex filaments at pA (+gamma) and pB (-gamma)
           const rA = v3Sub(mid, other.pA);
           const rB = v3Sub(mid, other.pB);
-          // Perpendicular distance to semi-infinite vortex line along wakeDir
           const crossA = v3Cross(other.wakeDir, rA);
           const crossB = v3Cross(other.wakeDir, rB);
           const core = 0.08 * edgeLen + 0.03;
           const dA2 = v3Dot(crossA, crossA) + core * core;
           const dB2 = v3Dot(crossB, crossB) + core * core;
-          // Trefftz-plane downwash (semi-infinite filament factor = 1 / (4*pi*r) at TE!)
           const vIndA = v3Scale(crossA, (other.gamma * INV_4PI) / dA2);
           const vIndB = v3Scale(crossB, (-other.gamma * INV_4PI) / dB2);
           wInd += v3Dot(v3Add(vIndA, vIndB), ke.wakeNormal);
         }
-        // Induced drag = 0.5 * rho * |Gamma * wInd| * edgeLen
         inducedDrag += 0.5 * SEAWATER_DENSITY * Math.abs(ke.gamma * wInd) * edgeLen;
       }
-      void halfSpanInv;
-      // Add induced drag opposing flow velocity (only the positive shortfall if surface pressure drag < Di)
-      const currentDrag = -(potFx * (-flowDir.x) + potFy * (-flowDir.y) + potFz * (-flowDir.z));
-      if (inducedDrag > currentDrag) {
-        const extraD = inducedDrag - Math.max(0, currentDrag);
-        potFx += flowDir.x * extraD;
-        potFy += flowDir.y * extraD;
-        potFz += flowDir.z * extraD;
-      }
+      // Note: flowDir points downstream (-velCG / |velCG|), so drag component along +flowDir is dot(potF, flowDir).
+      const currentDrag = potFx * flowDir.x + potFy * flowDir.y + potFz * flowDir.z;
+      const corrD = inducedDrag - currentDrag;
+      potFx += flowDir.x * corrD;
+      potFy += flowDir.y * corrD;
+      potFz += flowDir.z * corrD;
     }
 
     const totalFx = potFx + sepFx;

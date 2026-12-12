@@ -21,6 +21,12 @@ import {
 } from './physics/aeroVlmCpu';
 import { AeroVlmGPU } from './physics/aeroVlmGpu';
 import {
+  SailClothCPU,
+  SailClothStepResult,
+  defaultSailClothConfig,
+} from './physics/sailClothCpu';
+import { SailClothGPU } from './physics/sailClothGpu';
+import {
   HydroResult,
   computeHydrostaticsCPU,
   computeITTC57FrictionCoeff,
@@ -95,16 +101,20 @@ async function bootstrap(): Promise<void> {
   const panelCPU = new PanelHydroCPU();
   const aeroGPU = new AeroVlmGPU(renderer.device);
   const aeroCPU = new AeroVlmCPU();
+  const clothGPU = new SailClothGPU(renderer.device);
+  const clothCPU = new SailClothCPU();
 
   const panelConfig = defaultPanelHydroConfig(true);
   panelConfig.solverIterations = 14;
   const aeroConfig = defaultAeroVlmConfig(true);
   aeroConfig.solverIterations = 16;
+  const clothConfig = defaultSailClothConfig();
 
   const camera = new OrbitCamera(canvas);
   const sea = createDefaultSeaState(0.0);
   const damping = defaultHydroDamping(true, true);
   let panelBemEnabled = true;
+  let clothFsiEnabled = true;
 
   function syncDampingForActiveSolvers(): void {
     damping.cnPush = panelBemEnabled ? 0.28 : 0.75;
@@ -123,7 +133,7 @@ async function bootstrap(): Promise<void> {
   );
 
   let sailPlan: VesselSailPlan = createSailPlanForRig(activePreset.rigStyle);
-  let sailMesh: BuiltSailMesh = buildSailMesh(sailPlan, defaultSailTrim());
+  let sailMesh: BuiltSailMesh = buildSailMesh(sailPlan, defaultSailTrim(), 2);
 
   let solverMode: SolverMode = 'gpu';
   let paused = false;
@@ -131,6 +141,7 @@ async function bootstrap(): Promise<void> {
   let simTime = 0;
   let appliedRudderDeg = 0;
   let lastTrimKey = '';
+  let lastReefFrac = 0;
 
   let driveCtrl: DriveControlsState = {
     mode: 'sail',
@@ -161,6 +172,7 @@ async function bootstrap(): Promise<void> {
   let lastHydro: HydroResult = computeHydrostaticsCPU(activePreset.mesh, bodyState, massProps, sea, 0, damping);
   let lastPanel: PanelHydroResult | null = null;
   let lastAero: AeroResult | null = null;
+  let lastCloth: SailClothStepResult | null = null;
 
   function defaultMaxThrustFor(preset: VesselPreset): number {
     const totalMass = preset.defaultMassItems.reduce((s, m) => s + (m.enabled ? m.massKg : 0), 0);
@@ -183,11 +195,27 @@ async function bootstrap(): Promise<void> {
 
   function rebuildSailsAndSparsIfTrimChanged(force = false): void {
     const t = driveCtrl.sailTrim;
-    const key = `${t.yardBraceDeg.toFixed(1)}_${t.mainSheetDeg.toFixed(1)}_${t.jibSheetDeg.toFixed(1)}_${t.reefFrac.toFixed(2)}_${t.camberSign}`;
+    if (clothFsiEnabled && !force) {
+      // In Cloth FSI mode, only rebuild rest mesh topology when reefing changes;
+      // yard bracing & sheet lengths deform the live cloth dynamically every frame!
+      if (Math.abs(t.reefFrac - lastReefFrac) > 0.01) {
+        lastReefFrac = t.reefFrac;
+        sailMesh = buildSailMesh(sailPlan, t, 2);
+        clothGPU.uploadMeshTopology(sailMesh);
+        clothCPU.initFromMesh(sailMesh);
+        const spars = sailPlan.buildSpars(t, sailMesh.positions, sailMesh.clothTopology);
+        renderer.updateRigAndSailMeshes(spars, sailMesh);
+      }
+      return;
+    }
+    const key = `${t.yardBraceDeg.toFixed(1)}_${t.mainSheetDeg.toFixed(1)}_${t.jibSheetDeg.toFixed(1)}_${t.reefFrac.toFixed(2)}_${t.camberSign}_${clothFsiEnabled}`;
     if (!force && key === lastTrimKey) return;
     lastTrimKey = key;
-    sailMesh = buildSailMesh(sailPlan, t);
-    const spars = sailPlan.buildSpars(t);
+    lastReefFrac = t.reefFrac;
+    sailMesh = buildSailMesh(sailPlan, t, 2);
+    clothGPU.uploadMeshTopology(sailMesh);
+    clothCPU.initFromMesh(sailMesh);
+    const spars = sailPlan.buildSpars(t, sailMesh.positions, sailMesh.clothTopology);
     renderer.updateRigAndSailMeshes(spars, sailMesh);
   }
 
@@ -229,9 +257,12 @@ async function bootstrap(): Promise<void> {
     windConfig = defaultWindConfig(driveCtrl.windSpeedKnots * KNOTS_TO_MS, driveCtrl.windFromDeg);
 
     sailPlan = createSailPlanForRig(preset.rigStyle);
-    sailMesh = buildSailMesh(sailPlan, driveCtrl.sailTrim);
-    const spars = sailPlan.buildSpars(driveCtrl.sailTrim);
+    sailMesh = buildSailMesh(sailPlan, driveCtrl.sailTrim, 2);
+    clothGPU.uploadMeshTopology(sailMesh);
+    clothCPU.initFromMesh(sailMesh);
+    const spars = sailPlan.buildSpars(driveCtrl.sailTrim, sailMesh.positions, sailMesh.clothTopology);
     lastTrimKey = '';
+    lastReefFrac = driveCtrl.sailTrim.reefFrac;
 
     wakeConfig = createKelvinWakeConfig(preset.dimensions.length, preset.dimensions.draftTotal, 128);
     wakeGPU.setConfig(wakeConfig);
@@ -241,8 +272,10 @@ async function bootstrap(): Promise<void> {
     panelCPU.reset();
     aeroGPU.reset();
     aeroCPU.reset();
+    clothGPU.reset();
     lastPanel = null;
     lastAero = null;
+    lastCloth = null;
 
     renderOpts.maxPressureScalePa = SEAWATER_DENSITY * GRAVITY * preset.dimensions.draftTotal * 1.15;
 
@@ -284,6 +317,11 @@ async function bootstrap(): Promise<void> {
       panelCPU.reset();
       aeroGPU.reset();
       aeroCPU.reset();
+      if (mode === 'gpu') {
+        clothGPU.syncStateFromMesh(sailMesh);
+      } else {
+        clothCPU.initFromMesh(sailMesh);
+      }
     },
     onRunParityCheck: async () => {
       const snapMesh = activePreset.mesh;
@@ -318,26 +356,58 @@ async function bootstrap(): Promise<void> {
       const gpuPMs = performance.now() - tp1;
       const pFErr = v3Len(v3Sub(gpuP.forceWorld, cpuP.forceWorld)) / Math.max(10, v3Len(cpuP.forceWorld));
 
-      // 3. 3D Sail VLM CPU vs GPU
-      let aeroLine = '3D Sail VLM: (no sails on preset)';
+      // 3. 3D Sail UVLM CPU vs GPU
+      let aeroLine = '3D UVLM: (no sails on preset)';
+      let clothLine = 'XPBD Cloth: (no sails on preset)';
       if (sailMesh.panels.length > 0 && windConfig.trueWindSpeed10 > 0.1) {
         const aCfg = { ...aeroConfig, solverIterations: 18 };
         const ta0 = performance.now();
-        const cpuA = new AeroVlmCPU().solve(sailMesh, snapState, snapMass, windConfig, aCfg);
+        const cpuA = new AeroVlmCPU().solve(sailMesh, snapState, snapMass, windConfig, aCfg, 0.016);
         const cpuAMs = performance.now() - ta0;
         aeroGPU.reset();
         const ta1 = performance.now();
-        const gpuA = await aeroGPU.solve(sailMesh, snapState, snapMass, windConfig, aCfg);
+        const gpuA = await aeroGPU.solve(sailMesh, snapState, snapMass, windConfig, aCfg, 0.016);
         const gpuAMs = performance.now() - ta1;
         const aFErr = v3Len(v3Sub(gpuA.forceWorld, cpuA.forceWorld)) / Math.max(1, v3Len(cpuA.forceWorld));
         const aTErr = v3Len(v3Sub(gpuA.torqueWorld, cpuA.torqueWorld)) / Math.max(1, v3Len(cpuA.torqueWorld));
-        aeroLine = `3D VLM (${gpuA.panelCount}s): CPU ${cpuAMs.toFixed(1)}ms · GPU ${gpuAMs.toFixed(1)}ms | F ${(aFErr * 100).toExponential(1)}% T ${(aTErr * 100).toExponential(1)}%`;
+        aeroLine = `3D UVLM (${gpuA.panelCount}s): CPU ${cpuAMs.toFixed(1)}ms · GPU ${gpuAMs.toFixed(1)}ms | F ${(aFErr * 100).toExponential(1)}% T ${(aTErr * 100).toExponential(1)}%`;
+
+        // 4. XPBD Sail Cloth CPU vs GPU parity (exact same initial state, trim, and aero forces!)
+        if (sailMesh.clothTopology) {
+          const trimSnap = { ...driveCtrl.sailTrim };
+          const cpuMesh = buildSailMesh(sailPlan, trimSnap, 2);
+          const gpuMesh = buildSailMesh(sailPlan, trimSnap, 2);
+          const parityClothCpu = new SailClothCPU();
+          parityClothCpu.initFromMesh(cpuMesh);
+          const parityClothGpu = new SailClothGPU(renderer.device);
+          parityClothGpu.uploadMeshTopology(gpuMesh);
+
+          const tc0 = performance.now();
+          parityClothCpu.step(sailPlan, trimSnap, cpuMesh, snapState, cpuA.panelForces, 0.016, clothConfig);
+          const cpuCMs = performance.now() - tc0;
+
+          const tc1 = performance.now();
+          await parityClothGpu.step(sailPlan, trimSnap, gpuMesh, snapState, cpuA.panelForces, 0.016, clothConfig);
+          const gpuCMs = performance.now() - tc1;
+          parityClothGpu.destroy();
+
+          let diffSq = 0;
+          let refSq = 0;
+          for (let i = 0; i < cpuMesh.positions.length; i++) {
+            const d = gpuMesh.positions[i] - cpuMesh.positions[i];
+            diffSq += d * d;
+            refSq += cpuMesh.positions[i] * cpuMesh.positions[i];
+          }
+          const cRelErr = Math.sqrt(diffSq) / Math.max(1e-4, Math.sqrt(refSq));
+          clothLine = `XPBD Cloth (${cpuMesh.clothTopology?.vertCount ?? 0}v): CPU ${cpuCMs.toFixed(1)}ms · GPU ${gpuCMs.toFixed(1)}ms | Pos ${(cRelErr * 100).toExponential(1)}%`;
+        }
       }
 
       return [
         `Hydro (${snapMesh.triangleCount}t): CPU ${cpuHMs.toFixed(1)}ms · GPU ${gpuHMs.toFixed(1)}ms | F ${(hFErr * 100).toExponential(1)}%`,
         `3D BEM (${gpuP.activePanelCount}p): CPU ${cpuPMs.toFixed(0)}ms · GPU ${gpuPMs.toFixed(1)}ms | F ${(pFErr * 100).toExponential(1)}%`,
         aeroLine,
+        clothLine,
       ].join('\n');
     },
     onRenderOptionsChange: (opts) => {
@@ -379,6 +449,19 @@ async function bootstrap(): Promise<void> {
         panelGPU.reset();
         panelCPU.reset();
       }
+    },
+    onClothFsiEnabledChange: (enabled) => {
+      clothFsiEnabled = enabled;
+      if (!enabled) {
+        lastCloth = null;
+        if (sailMesh.velocities) sailMesh.velocities.fill(0);
+      }
+      rebuildSailsAndSparsIfTrimChanged(true);
+    },
+    onFreeWakeEnabledChange: (enabled) => {
+      aeroConfig.enableFreeWake = enabled;
+      aeroGPU.freeWake.reset();
+      aeroCPU.freeWake.reset();
     },
     onHeelTest: (deg) => {
       const rad = (deg * Math.PI) / 180;
@@ -495,20 +578,39 @@ async function bootstrap(): Promise<void> {
         const dt = Math.min(frameDt, 1 / 45) / substeps;
         const tCompStart = performance.now();
 
-        // Update auto-trimmed sails & articulated spars smoothly for current apparent wind angle
-        if (driveCtrl.mode === 'sail' && sailPlan.sails.length > 0 && driveCtrl.autoTrim) {
+        // Update sail trim & leeward sheet tack tracking for current apparent wind angle
+        if (driveCtrl.mode === 'sail' && sailPlan.sails.length > 0) {
           const fwdW = quatRotateVec3(bodyState.quat, vec3(1, 0, 0));
           const portW = quatRotateVec3(bodyState.quat, vec3(0, 1, 0));
           const tw10 = evalTrueWindWorld(10.0, windConfig);
           const aw10 = v3Sub(tw10, bodyState.velCG);
           const awaRad = Math.atan2(-v3Dot(aw10, portW), -v3Dot(aw10, fwdW));
-          const targetTrim = computeAutoSailTrim(awaRad, driveCtrl.sailTrim.reefFrac, activePreset.rigStyle);
-          // Smoothly slew yards & sheets (feels like real crew sheeting/bracing!)
-          const alpha = Math.min(1, frameDt * 3.5);
-          driveCtrl.sailTrim.yardBraceDeg += (targetTrim.yardBraceDeg - driveCtrl.sailTrim.yardBraceDeg) * alpha;
-          driveCtrl.sailTrim.mainSheetDeg += (targetTrim.mainSheetDeg - driveCtrl.sailTrim.mainSheetDeg) * alpha;
-          driveCtrl.sailTrim.jibSheetDeg += (targetTrim.jibSheetDeg - driveCtrl.sailTrim.jibSheetDeg) * alpha;
-          driveCtrl.sailTrim.camberSign = targetTrim.camberSign;
+
+          if (driveCtrl.autoTrim) {
+            const targetTrim = computeAutoSailTrim(awaRad, driveCtrl.sailTrim.reefFrac, activePreset.rigStyle);
+            // Smoothly slew yards & sheets (feels like real crew sheeting/bracing!)
+            const alpha = Math.min(1, frameDt * 3.5);
+            driveCtrl.sailTrim.yardBraceDeg += (targetTrim.yardBraceDeg - driveCtrl.sailTrim.yardBraceDeg) * alpha;
+            driveCtrl.sailTrim.mainSheetDeg += (targetTrim.mainSheetDeg - driveCtrl.sailTrim.mainSheetDeg) * alpha;
+            driveCtrl.sailTrim.jibSheetDeg += (targetTrim.jibSheetDeg - driveCtrl.sailTrim.jibSheetDeg) * alpha;
+            driveCtrl.sailTrim.camberSign = targetTrim.camberSign;
+          } else {
+            // Manual sheet-ease mode: keep active leeward tack side aligned with apparent wind
+            // (±5° hysteresis around head-to-wind so manual sheets never snap into the wind!)
+            if (awaRad > 0.087) {
+              driveCtrl.sailTrim.camberSign = -1; // Wind from Port -> leeward is Starboard
+            } else if (awaRad < -0.087) {
+              driveCtrl.sailTrim.camberSign = 1; // Wind from Stbd -> leeward is Port
+            }
+            const lee = driveCtrl.sailTrim.camberSign < 0 ? -1 : 1;
+            if (activePreset.rigStyle === 'frigate') {
+              const spankerEase = Math.max(10, Math.min(72, Math.abs(driveCtrl.sailTrim.yardBraceDeg) * 0.75 + 10));
+              driveCtrl.sailTrim.mainSheetDeg = lee * spankerEase;
+            } else {
+              driveCtrl.sailTrim.mainSheetDeg = lee * Math.abs(driveCtrl.sailTrim.mainSheetDeg);
+            }
+            driveCtrl.sailTrim.jibSheetDeg = lee * Math.max(8, Math.abs(driveCtrl.sailTrim.jibSheetDeg));
+          }
           rebuildSailsAndSparsIfTrimChanged();
         }
 
@@ -537,14 +639,47 @@ async function bootstrap(): Promise<void> {
         }
 
         if (driveCtrl.mode === 'sail' && sailMesh.panels.length > 0) {
+          const dtAero = Math.min(frameDt, 1 / 35);
           if (solverMode === 'gpu') {
-            lastAero = await aeroGPU.solve(sailMesh, bodyState, massProps, windConfig, aeroConfig);
+            lastAero = await aeroGPU.solve(sailMesh, bodyState, massProps, windConfig, aeroConfig, dtAero);
           } else {
-            lastAero = aeroCPU.solve(sailMesh, bodyState, massProps, windConfig, aeroConfig);
+            lastAero = aeroCPU.solve(sailMesh, bodyState, massProps, windConfig, aeroConfig, dtAero);
             aeroGPU.uploadCpuCp(lastAero.panelCp);
+          }
+
+          // Two-Way Coupled XPBD Cloth Sail FSI: live UVLM panel forces deform sailcloth & articulate booms/gaffs!
+          if (clothFsiEnabled && sailMesh.clothTopology) {
+            const forcesForCloth = lastAero ? lastAero.panelForces : null;
+            if (solverMode === 'gpu') {
+              lastCloth = await clothGPU.step(
+                sailPlan,
+                driveCtrl.sailTrim,
+                sailMesh,
+                bodyState,
+                forcesForCloth,
+                dtAero,
+                clothConfig,
+              );
+            } else {
+              lastCloth = clothCPU.step(
+                sailPlan,
+                driveCtrl.sailTrim,
+                sailMesh,
+                bodyState,
+                forcesForCloth,
+                dtAero,
+                clothConfig,
+              );
+            }
+            renderer.updateSailClothVertices(sailMesh);
+            const liveSpars = sailPlan.buildSpars(driveCtrl.sailTrim, sailMesh.positions, sailMesh.clothTopology);
+            renderer.updateRigMesh(liveSpars);
+          } else {
+            lastCloth = null;
           }
         } else {
           lastAero = null;
+          lastCloth = null;
         }
 
         for (let s = 0; s < substeps; s++) {
@@ -730,6 +865,8 @@ async function bootstrap(): Promise<void> {
             activePanels: lastPanel ? lastPanel.activePanelCount : 0,
             kuttaEdges: lastPanel ? lastPanel.kuttaEdges.length : 0,
             sailPanels: sailMesh.panels.length,
+            clothVerts: sailMesh.clothTopology ? sailMesh.clothTopology.vertCount : 0,
+            sheetTensionN: lastCloth ? lastCloth.totalSheetTensionN : 0,
             totalMassTonnes: massProps.totalMassKg / 1000,
             submergedVol: lastHydro.submergedVolume,
             wettedArea: lastHydro.wettedArea,

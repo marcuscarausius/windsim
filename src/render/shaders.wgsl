@@ -232,11 +232,16 @@ fn fsSail(in: SailVertOut, @builtin(front_facing) isFront: bool) -> @location(0)
       baseCol = mix(hiCol, maxCol, (mag - 0.70) / 0.30);
     }
   } else {
-    // Subtle sailcloth panel seams
-    let seamX = min(in.quadUv.x, 1.0 - in.quadUv.x);
-    let seamY = min(in.quadUv.y, 1.0 - in.quadUv.y);
-    let seam = 1.0 - smoothstep(0.0, 0.045, min(seamX, seamY));
-    baseCol = mix(baseCol, vec3<f32>(0.76, 0.71, 0.62), seam * 0.25);
+    // Authentic stitched broadseam sailcloth panels + reinforced perimeter boltrope hem
+    let uPanel = fract(in.quadUv.x * 4.0);
+    let vPanel = fract(in.quadUv.y * 6.0);
+    let seamX = min(uPanel, 1.0 - uPanel);
+    let seamY = min(vPanel, 1.0 - vPanel);
+    let seam = 1.0 - smoothstep(0.0, 0.032, min(seamX, seamY));
+    let hemDist = min(min(in.quadUv.x, 1.0 - in.quadUv.x), min(in.quadUv.y, 1.0 - in.quadUv.y));
+    let hem = 1.0 - smoothstep(0.0, 0.028, hemDist);
+    baseCol = mix(baseCol, vec3<f32>(0.77, 0.72, 0.63), seam * 0.24);
+    baseCol = mix(baseCol, vec3<f32>(0.68, 0.61, 0.50), hem * 0.38);
   }
 
   return vec4<f32>(baseCol * lighting, 1.0);

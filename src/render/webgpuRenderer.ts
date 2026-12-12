@@ -63,6 +63,8 @@ export class WebGPURenderer {
 
   private sailVertexBuffer?: GPUBuffer;
   private sailVertexCount = 0;
+  private sailUploadScratch = new Float32Array(0);
+  private currentSailMesh?: BuiltSailMesh;
 
   private waterVertexBuffer!: GPUBuffer;
   private waterIndexBuffer!: GPUBuffer;
@@ -365,8 +367,7 @@ export class WebGPURenderer {
     this.device.queue.writeBuffer(this.hullVertexBuffer, 0, expanded);
   }
 
-  public updateRigAndSailMeshes(rig: SimpleVisualMesh, sailMesh: BuiltSailMesh): void {
-    // Update rig VB/IB
+  public updateRigMesh(rig: SimpleVisualMesh): void {
     const rigVertCount = rig.positions.length / 3;
     this.rigIndexCount = rig.indices.length;
     if (rigVertCount > 0 && this.rigIndexCount > 0) {
@@ -401,48 +402,57 @@ export class WebGPURenderer {
     } else {
       this.rigIndexCount = 0;
     }
+  }
 
-    // Update expanded 3D sail vertex buffer (pos3, norm3, panelIdx, u, v)
-    const panelCount = sailMesh.panels.length;
-    this.sailVertexCount = panelCount * 6;
-    if (panelCount > 0) {
-      const sailData = new Float32Array(this.sailVertexCount * 9);
-      const quadVerts: [number, number, number][] = [
-        [0, 0, 0], // v00 (u=0,v=0)
-        [1, 1, 0], // v10 (u=1,v=0)
-        [2, 1, 1], // v11 (u=1,v=1)
-        [0, 0, 0], // v00
-        [2, 1, 1], // v11
-        [3, 0, 1], // v01 (u=0,v=1)
-      ];
-      for (let pIdx = 0; pIdx < panelCount; pIdx++) {
-        const p = sailMesh.panels[pIdx];
-        const cornerIds = [p.v00, p.v10, p.v11, p.v01];
-        for (let k = 0; k < 6; k++) {
-          const [cSlot, uq, vq] = quadVerts[k];
-          const vid = cornerIds[cSlot];
-          const dst = (pIdx * 6 + k) * 9;
-          sailData[dst + 0] = sailMesh.positions[vid * 3 + 0];
-          sailData[dst + 1] = sailMesh.positions[vid * 3 + 1];
-          sailData[dst + 2] = sailMesh.positions[vid * 3 + 2];
-          sailData[dst + 3] = sailMesh.normals[vid * 3 + 0];
-          sailData[dst + 4] = sailMesh.normals[vid * 3 + 1];
-          sailData[dst + 5] = sailMesh.normals[vid * 3 + 2];
-          sailData[dst + 6] = pIdx;
-          sailData[dst + 7] = uq;
-          sailData[dst + 8] = vq;
-        }
-      }
-      if (!this.sailVertexBuffer || this.sailVertexBuffer.size !== sailData.byteLength) {
-        this.sailVertexBuffer?.destroy();
-        this.sailVertexBuffer = this.device.createBuffer({
-          label: 'Sail Cloth VB',
-          size: sailData.byteLength,
-          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-        });
-      }
-      this.device.queue.writeBuffer(this.sailVertexBuffer, 0, sailData);
+  public updateSailClothVertices(sailMesh: BuiltSailMesh): void {
+    this.currentSailMesh = sailMesh;
+    const triCount = sailMesh.indices.length / 3;
+    this.sailVertexCount = triCount * 3;
+    if (triCount <= 0) return;
+
+    const neededFloats = this.sailVertexCount * 9;
+    if (this.sailUploadScratch.length < neededFloats) {
+      this.sailUploadScratch = new Float32Array(neededFloats);
     }
+    const sailData = this.sailUploadScratch;
+    const pos = sailMesh.positions;
+    const norm = sailMesh.normals;
+    const idx = sailMesh.indices;
+    const triToPanel = sailMesh.triToPanel;
+    const uvs = sailMesh.uvs;
+
+    for (let t = 0; t < triCount; t++) {
+      const pIdx = triToPanel[t];
+      for (let k = 0; k < 3; k++) {
+        const vid = idx[t * 3 + k];
+        const dst = (t * 3 + k) * 9;
+        sailData[dst + 0] = pos[vid * 3 + 0];
+        sailData[dst + 1] = pos[vid * 3 + 1];
+        sailData[dst + 2] = pos[vid * 3 + 2];
+        sailData[dst + 3] = norm[vid * 3 + 0];
+        sailData[dst + 4] = norm[vid * 3 + 1];
+        sailData[dst + 5] = norm[vid * 3 + 2];
+        sailData[dst + 6] = pIdx;
+        sailData[dst + 7] = uvs[vid * 2 + 0];
+        sailData[dst + 8] = uvs[vid * 2 + 1];
+      }
+    }
+
+    const byteLen = neededFloats * 4;
+    if (!this.sailVertexBuffer || this.sailVertexBuffer.size !== byteLen) {
+      this.sailVertexBuffer?.destroy();
+      this.sailVertexBuffer = this.device.createBuffer({
+        label: 'Sail Cloth VB',
+        size: byteLen,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    this.device.queue.writeBuffer(this.sailVertexBuffer, 0, sailData.subarray(0, neededFloats));
+  }
+
+  public updateRigAndSailMeshes(rig: SimpleVisualMesh, sailMesh: BuiltSailMesh): void {
+    this.updateRigMesh(rig);
+    this.updateSailClothVertices(sailMesh);
   }
 
   public setVesselMeshes(
@@ -656,6 +666,46 @@ export class WebGPURenderer {
             vec3(aero.sailForceWorld.x * fScale, aero.sailForceWorld.y * fScale, aero.sailForceWorld.z * fScale),
           );
           this.pushLine(ceAnchor, fTip, 0.18, 0.94, 0.52);
+        }
+      }
+    }
+
+    // Draw physical running rigging ropes (sheets, tacks, topping lifts, peak halyards, vangs!)
+    if (this.currentSailMesh?.clothTopology) {
+      const pos = this.currentSailMesh.positions;
+      for (const cable of this.currentSailMesh.clothTopology.cables) {
+        if (cable.bilateral) continue; // Rigid booms & gaffs are already rendered as 3D timber/carbon spars
+        const vi = cable.vertIdx * 3;
+        const vLocal = vec3(pos[vi], pos[vi + 1], pos[vi + 2]);
+        const dist = Math.hypot(
+          vLocal.x - cable.anchor.x,
+          vLocal.y - cable.anchor.y,
+          vLocal.z - cable.anchor.z,
+        );
+        const taut = dist >= cable.restLen * 0.96;
+        const pAnchorW = v3Add(hullOrigin, quatRotateVec3(state.quat, cable.anchor));
+        const pCornerW = v3Add(hullOrigin, quatRotateVec3(state.quat, vLocal));
+        // Warm taut hemp/spectra line vs muted slack lazy sheet
+        if (taut) {
+          this.pushLine(pAnchorW, pCornerW, 0.88, 0.78, 0.54);
+        } else {
+          this.pushLine(pAnchorW, pCornerW, 0.42, 0.46, 0.52);
+        }
+      }
+    }
+
+    if (opts.showWakeRibbons && aero && aero.wakeRibbons.length > 0) {
+      for (const rib of aero.wakeRibbons) {
+        const pts = rib.points;
+        if (pts.length < 2) continue;
+        const gAbs = Math.abs(rib.gamma);
+        const t = Math.min(1.0, gAbs / 18.0);
+        const r = rib.gamma >= 0 ? 0.25 + 0.72 * t : 0.14 + 0.22 * t;
+        const g = 0.76 + 0.16 * t;
+        const b = rib.gamma >= 0 ? 0.88 - 0.52 * t : 0.95;
+        for (let k = 0; k < pts.length - 1; k++) {
+          const fade = 1.0 - (k / pts.length) * 0.55;
+          this.pushLine(pts[k], pts[k + 1], r * fade, g * fade, b * fade);
         }
       }
     }

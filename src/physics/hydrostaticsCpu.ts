@@ -207,24 +207,39 @@ export function computeHydrostaticsCPU(
       const vz = state.velCG.z + (state.omega.x * rdy - state.omega.y * rdx) - vWater.z;
 
       const vn = vx * nx + vy * ny + vz * nz;
-      // Reduce quadratic normal form drag along streamlined bow/stern axis when spectral Kelvin wake
-      // handles wave-making pressure drag, while retaining full lateral/vertical damping.
+      // Scale forward streaming normal drag by longitudinalFormScale when spectral Kelvin wake
+      // handles wave-making pressure drag, while retaining 100% of heave/roll/pitch/leeway damping.
+      const vFwdScalar = vx * fwdWorld.x + vy * fwdWorld.y + vz * fwdWorld.z;
       const nDotFwd = nx * fwdWorld.x + ny * fwdWorld.y + nz * fwdWorld.z;
-      const formWeight = 1.0 - (1.0 - damping.longitudinalFormScale) * (nDotFwd * nDotFwd);
+      const vnFwd = vFwdScalar * nDotFwd;
+      const vnCross = vn - vnFwd;
+      const vnEff = vnCross + damping.longitudinalFormScale * vnFwd;
 
-      const cn = (vn >= 0 ? damping.cnPush : damping.cnPull) * formWeight;
-      const linN = damping.cLinNormal * formWeight;
-      const fn = -(0.5 * rho * cn * Math.abs(vn) * vn + linN * vn) * area;
+      const cn = vnEff >= 0 ? damping.cnPush : damping.cnPull;
+      const fn = -(0.5 * rho * cn * Math.abs(vnEff) * vnEff + damping.cLinNormal * vnEff) * area;
 
       const vtx = vx - vn * nx;
       const vty = vy - vn * ny;
       const vtz = vz - vn * nz;
       const vtSpeed = Math.hypot(vtx, vty, vtz);
-      const ftCoeff = -(0.5 * rho * damping.cfTangent * vtSpeed + damping.cLinTangent) * area;
+      // Apply pure ITTC-57 turbulent skin friction along all tangential directions,
+      // while restricting linear bilge-eddy damping (cLinTangent) to cross-flow / roll / heave
+      // tangential motion (so straight-ahead forward motion obeys pure ITTC-57 without fake linear drag).
+      const vtFwdMag = vtx * fwdWorld.x + vty * fwdWorld.y + vtz * fwdWorld.z;
+      const vtFwdX = vtFwdMag * fwdWorld.x;
+      const vtFwdY = vtFwdMag * fwdWorld.y;
+      const vtFwdZ = vtFwdMag * fwdWorld.z;
+      const vtCrossX = vtx - vtFwdX;
+      const vtCrossY = vty - vtFwdY;
+      const vtCrossZ = vtz - vtFwdZ;
 
-      const fdx = fn * nx + ftCoeff * vtx;
-      const fdy = fn * ny + ftCoeff * vty;
-      const fdz = fn * nz + ftCoeff * vtz;
+      const skinCoeff = -(0.5 * rho * damping.cfTangent * vtSpeed) * area;
+      const linFwdCoeff = -(damping.cLinTangent * 0.03) * area;
+      const linCrossCoeff = -damping.cLinTangent * area;
+
+      const fdx = fn * nx + skinCoeff * vtx + linFwdCoeff * vtFwdX + linCrossCoeff * vtCrossX;
+      const fdy = fn * ny + skinCoeff * vty + linFwdCoeff * vtFwdY + linCrossCoeff * vtCrossY;
+      const fdz = fn * nz + skinCoeff * vtz + linFwdCoeff * vtFwdZ + linCrossCoeff * vtCrossZ;
       dragMag = Math.hypot(fdx, fdy, fdz);
 
       // Accumulate forward-opposing viscous/form drag for telemetry

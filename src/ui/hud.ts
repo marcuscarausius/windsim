@@ -37,6 +37,8 @@ export interface HudCallbacks {
   onSetRelativeWindAngle: (twaDeg: number) => void;
   onWakeEnabledChange: (enabled: boolean) => void;
   onPanelBemEnabledChange: (enabled: boolean) => void;
+  onClothFsiEnabledChange: (enabled: boolean) => void;
+  onFreeWakeEnabledChange: (enabled: boolean) => void;
   onHeelTest: (deg: number) => void;
   onDropTest: () => void;
   onRollImpulse: () => void;
@@ -71,6 +73,8 @@ export interface TelemetrySnapshot {
   activePanels: number;
   kuttaEdges: number;
   sailPanels: number;
+  clothVerts: number;
+  sheetTensionN: number;
   totalMassTonnes: number;
   submergedVol: number;
   wettedArea: number;
@@ -169,7 +173,7 @@ export class HudController {
     left.innerHTML = `
       <div class="title-row">
         <h1>WINDSIM</h1>
-        <span class="badge">M4 · 3D Sail VLM + Hydro</span>
+        <span class="badge">M5 · Cloth FSI + UVLM</span>
       </div>
     `;
 
@@ -279,6 +283,17 @@ export class HudController {
     });
     autoTrimLbl.append(this.autoTrimInput, document.createTextNode('Auto-Trim Sails & Yards for AWA'));
 
+    const leeSideLabel = () => (this.ctrl.sailTrim.camberSign < 0 ? 'Stbd' : 'Port');
+
+    const formatBraceOrMain = (v: number) => {
+      if (this.rigStyle === 'frigate') {
+        return `${v >= 0 ? '+' : ''}${v.toFixed(0)}°`;
+      }
+      return v < 0.5 ? '0° (Center)' : `${v.toFixed(0)}° · ${leeSideLabel()}`;
+    };
+
+    const formatJibEase = (v: number) => `${v.toFixed(0)}° · ${leeSideLabel()}`;
+
     const braceOrMain = this.makeSliderWithRefs(
       'Yard Brace',
       -55,
@@ -291,30 +306,31 @@ export class HudController {
         if (this.rigStyle === 'frigate') {
           this.ctrl.sailTrim.yardBraceDeg = v;
         } else {
-          this.ctrl.sailTrim.mainSheetDeg = v;
-          this.ctrl.sailTrim.camberSign = v >= 0 ? 1 : -1;
+          const lee = this.ctrl.sailTrim.camberSign < 0 ? -1 : 1;
+          this.ctrl.sailTrim.mainSheetDeg = lee * Math.max(0, v);
         }
         this.cb.onDriveControlsChange(this.cloneCtrl());
       },
-      (v) => `${v >= 0 ? '+' : ''}${v.toFixed(0)}°`,
+      formatBraceOrMain,
     );
     this.braceOrMainInput = braceOrMain.input;
     this.braceOrMainLabelEl = braceOrMain.labelEl;
     this.braceOrMainValEl = braceOrMain.valEl;
 
     const jibBuilt = this.makeSliderWithRefs(
-      'Jib Sheet',
-      -70,
-      70,
+      'Jib Sheet (Ease)',
+      8,
+      75,
       1,
-      this.ctrl.sailTrim.jibSheetDeg,
+      Math.max(8, Math.abs(this.ctrl.sailTrim.jibSheetDeg)),
       (v) => {
         this.ctrl.autoTrim = false;
         this.autoTrimInput.checked = false;
-        this.ctrl.sailTrim.jibSheetDeg = v;
+        const lee = this.ctrl.sailTrim.camberSign < 0 ? -1 : 1;
+        this.ctrl.sailTrim.jibSheetDeg = lee * Math.max(8, v);
         this.cb.onDriveControlsChange(this.cloneCtrl());
       },
-      (v) => `${v >= 0 ? '+' : ''}${v.toFixed(0)}°`,
+      formatJibEase,
     );
     this.jibSheetInput = jibBuilt.input;
     this.jibSheetValEl = jibBuilt.valEl;
@@ -410,6 +426,8 @@ export class HudController {
     const physicsChecks = document.createElement('div');
     physicsChecks.className = 'check-grid';
     physicsChecks.append(
+      this.makeCheckbox('Cloth FSI (XPBD)', true, (v) => this.cb.onClothFsiEnabledChange(v)),
+      this.makeCheckbox('UVLM Free Wake', true, (v) => this.cb.onFreeWakeEnabledChange(v)),
       this.makeCheckbox('3D Hull BEM', true, (v) => this.cb.onPanelBemEnabledChange(v)),
       this.makeCheckbox('Kelvin Wake (FFT)', this.renderOpts.wakeEnabled, (v) => {
         this.renderOpts.wakeEnabled = v;
@@ -420,7 +438,7 @@ export class HudController {
         this.renderOpts.wakeHeatmap = v;
         this.cb.onRenderOptionsChange({ ...this.renderOpts });
       }),
-      this.makeCheckbox('Kutta Ribbons', this.renderOpts.showWakeRibbons, (v) => {
+      this.makeCheckbox('Kutta & Sail Wakes', this.renderOpts.showWakeRibbons, (v) => {
         this.renderOpts.showWakeRibbons = v;
         this.cb.onRenderOptionsChange({ ...this.renderOpts });
       }),
@@ -454,12 +472,12 @@ export class HudController {
     solverRow.append(this.gpuBtn, this.cpuBtn);
 
     const parityBtn = document.createElement('button');
-    parityBtn.textContent = 'Run 3-Solver CPU vs GPU Parity';
+    parityBtn.textContent = 'Run 4-Solver CPU vs GPU Parity';
     this.parityEl = document.createElement('div');
     this.parityEl.className = 'parity-box';
-    this.parityEl.textContent = 'Verifies Hydrostatics + 3D Hull BEM + 3D Sail VLM.';
+    this.parityEl.textContent = 'Verifies Hydro + 3D BEM + 3D UVLM + XPBD Cloth.';
     parityBtn.addEventListener('click', async () => {
-      this.parityEl.textContent = 'Running 3-solver parity check...';
+      this.parityEl.textContent = 'Running 4-solver parity check...';
       this.parityEl.textContent = await this.cb.onRunParityCheck();
     });
     solverSec.append(solverRow, parityBtn, this.parityEl);
@@ -614,17 +632,37 @@ export class HudController {
 
   public syncLiveTrimAndRudder(ctrl: DriveControlsState): void {
     this.ctrl = { ...ctrl, sailTrim: { ...ctrl.sailTrim } };
-    this.windDirInput.value = String(Math.round(((ctrl.windFromDeg % 360) + 360) % 360));
+    const activeEl = document.activeElement;
+    if (activeEl !== this.windDirInput) {
+      this.windDirInput.value = String(Math.round(((ctrl.windFromDeg % 360) + 360) % 360));
+    }
     this.windDirValEl.textContent = `${Math.round(((ctrl.windFromDeg % 360) + 360) % 360)}°`;
 
-    const primaryVal = this.rigStyle === 'frigate' ? ctrl.sailTrim.yardBraceDeg : ctrl.sailTrim.mainSheetDeg;
-    this.braceOrMainInput.value = String(Math.round(primaryVal));
-    this.braceOrMainValEl.textContent = `${primaryVal >= 0 ? '+' : ''}${primaryVal.toFixed(0)}°`;
+    const leeSide = ctrl.sailTrim.camberSign < 0 ? 'Stbd' : 'Port';
+    if (this.rigStyle === 'frigate') {
+      const braceVal = ctrl.sailTrim.yardBraceDeg;
+      if (activeEl !== this.braceOrMainInput) {
+        this.braceOrMainInput.value = String(Math.round(braceVal));
+      }
+      this.braceOrMainValEl.textContent = `${braceVal >= 0 ? '+' : ''}${braceVal.toFixed(0)}°`;
+    } else {
+      const mainEase = Math.abs(ctrl.sailTrim.mainSheetDeg);
+      if (activeEl !== this.braceOrMainInput) {
+        this.braceOrMainInput.value = String(Math.round(mainEase));
+      }
+      this.braceOrMainValEl.textContent =
+        mainEase < 0.5 ? '0° (Center)' : `${mainEase.toFixed(0)}° · ${leeSide}`;
+    }
 
-    this.jibSheetInput.value = String(Math.round(ctrl.sailTrim.jibSheetDeg));
-    this.jibSheetValEl.textContent = `${ctrl.sailTrim.jibSheetDeg >= 0 ? '+' : ''}${ctrl.sailTrim.jibSheetDeg.toFixed(0)}°`;
+    const jibEase = Math.max(8, Math.abs(ctrl.sailTrim.jibSheetDeg));
+    if (activeEl !== this.jibSheetInput) {
+      this.jibSheetInput.value = String(Math.round(jibEase));
+    }
+    this.jibSheetValEl.textContent = `${jibEase.toFixed(0)}° · ${leeSide}`;
 
-    this.rudderInput.value = String(Math.round(ctrl.rudderDeg));
+    if (activeEl !== this.rudderInput) {
+      this.rudderInput.value = String(Math.round(ctrl.rudderDeg));
+    }
     this.rudderValEl.textContent =
       Math.abs(ctrl.rudderDeg) < 0.5
         ? '0° Center'
@@ -718,8 +756,8 @@ export class HudController {
       this.braceOrMainInput.min = '-55';
       this.braceOrMainInput.max = '55';
     } else {
-      this.braceOrMainLabelEl.textContent = 'Main Sheet (Boom Angle)';
-      this.braceOrMainInput.min = '-80';
+      this.braceOrMainLabelEl.textContent = 'Main Sheet (Max Boom)';
+      this.braceOrMainInput.min = '0';
       this.braceOrMainInput.max = '80';
     }
 
@@ -850,8 +888,8 @@ export class HudController {
         <div class="stat-val">${t.awsKnots.toFixed(1)} kn · ${Math.abs(t.awaDeg).toFixed(0)}°${awaSide}</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">Sail Drive / Heel Force</div>
-        <div class="stat-val">${(t.aeroDriveN / 1000).toFixed(1)} / ${(t.aeroHeelN / 1000).toFixed(1)} kN</div>
+        <div class="stat-label">Sail Drive / Heel / Sheets</div>
+        <div class="stat-val">${(t.aeroDriveN / 1000).toFixed(1)} / ${(t.aeroHeelN / 1000).toFixed(1)} / ${(t.sheetTensionN / 1000).toFixed(1)} kN</div>
       </div>
       <div class="stat-card">
         <div class="stat-label">Leeway β / Rudder δ</div>
@@ -870,7 +908,7 @@ export class HudController {
         <div class="stat-val ${gmClass}">${Math.abs(t.heelDeg).toFixed(1)}°${heelSide} · ${Math.abs(t.trimDeg).toFixed(1)}°${trimDir} · ${t.gmMeters.toFixed(2)}m</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">${t.solverMode.toUpperCase()} (${t.sailPanels}s+${t.activePanels}h) / FPS</div>
+        <div class="stat-label">${t.solverMode.toUpperCase()} (${t.clothVerts}c+${t.sailPanels}s+${t.activePanels}h) / FPS</div>
         <div class="stat-val">${t.computeMs.toFixed(1)} ms · ${Math.round(t.fps)}</div>
       </div>
     `;

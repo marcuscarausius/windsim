@@ -3,7 +3,7 @@
 This repository (`c:\Users\mjmrp\windsim`) contains **WindSim**, a GPU-accelerated sailing and global weather simulation prototype built with **TypeScript + Vite + Vitest + raw WebGPU (`WGSL`)** and **zero external runtime dependencies**.
 
 It currently houses two standalone interactive WebGPU demos sharing math utilities and build/test tooling:
-1. **Sailboat Naval Physics & Sailing Prototype (`index.html`, `src/main.ts`)** — 6-DOF rigid body, clipped-triangle 3D hydrostatics, 2D spectral Kelvin wake, 3D Morino BEM hull hydrodynamics, and 3D VLM sail aerodynamics. Full reference: **[ARCHITECTURE.md](./ARCHITECTURE.md)**.
+1. **Sailboat Naval Physics & Sailing Prototype (`index.html`, `src/main.ts`)** — 6-DOF rigid body, clipped-triangle 3D hydrostatics, 2D spectral Kelvin wake, 3D Morino BEM hull hydrodynamics, and two-way coupled deformable XPBD sail cloth + unsteady Free-Wake 3D UVLM sail aerodynamics. Full reference: **[ARCHITECTURE.md](./ARCHITECTURE.md)**.
 2. **Global NWP Weather Simulation Demo (`weather.html`, `src/weather/weatherMain.ts`)** — 12-level Hybrid $\sigma$–$p$ Hydrostatic Primitive Equations on an equiangular cubed sphere (`C48`/`C64`/`C96`) with interactive layer-by-layer water-vapor & cloud 2-stream radiation, Charnock/WISHE implicit PBL, exact-LCL entraining-plume deep & trade-inversion-capped shallow convection (native CAPE/CIN), 24-hour diurnal cycle, interactive slab ocean/land bucket, GPU wind streamlines, emergent tropical cyclones/ITCZ breakdown vortices, and seamless 3D globe rendering. Full reference: **[WEATHER_NWP.md](./WEATHER_NWP.md)**.
 
 ---
@@ -16,7 +16,7 @@ It currently houses two standalone interactive WebGPU demos sharing math utiliti
 npm run dev     # Start Vite dev server:
                 #   Sailboat sim: http://localhost:5173/index.html
                 #   Global NWP:   http://localhost:5173/weather.html
-npm test        # Run all 8 Vitest suites (28 tests: 23 sailing + 5 NWP)
+npm test        # Run all 9 Vitest suites (34 tests: 29 sailing + 5 NWP)
 npm run build   # Strict tsc --noEmit + multi-page Vite production build
 npm run deploy  # Build dist/ and publish to GitHub Pages (gh-pages branch)
 ```
@@ -34,7 +34,7 @@ Read **[ARCHITECTURE.md](./ARCHITECTURE.md)** (Sailboat) and **[WEATHER_NWP.md](
 ### Shared WebGPU / WGSL Invariants
 1. **Zero Runtime Dependencies:** Keep `dependencies` empty in `package.json` (only dev tooling like `vite`, `typescript`, `vitest`, `@webgpu/types`).
 2. **8-Storage-Buffer Per-Stage Limit:** Default `adapter.requestDevice()` limits `maxStorageBuffersPerShaderStage = 8`. Pack multi-slot arrays into pooled storage buffers (`workVecs` in BEM/VLM; `statePool`/`surfPool` in NWP) so every shader stays $\le 8$.
-3. **WGSL Reserved Keywords & Eager `select`:** Never use `half`, `filter`, or other WGSL §15.2 reserved words as identifiers. Never divide inside `select(0.0, a / b, cond)` (both operands evaluate eagerly); use explicit `if` guards. Always check `shaderModule.getCompilationInfo()` and wire `device.onuncapturederror`.
+3. **WGSL Reserved Keywords & Eager `select`:** Never use `half`, `filter`, `target`, `active`, or other WGSL §15.2 reserved words as identifiers. Never divide inside `select(0.0, a / b, cond)` (both operands evaluate eagerly); use explicit `if` guards. Always check `shaderModule.getCompilationInfo()` and wire `device.onuncapturederror`.
 4. **Vertex/Fragment Storage Access:** Vertex and fragment shaders may only bind `var<storage, read>` (`read-only-storage`); keep `read_write` compute passes in separate shader modules (e.g., `globeParticles.wgsl` vs. `globeShaders.wgsl`).
 5. **Serialized & Destroy-Safe `mapAsync` Readbacks:** Chain GPU readbacks through a promise queue so UI/parity checks cannot race on `MAP_READ` buffers, and guard `mapAsync` with `try/catch` + `this.destroyed` checks so world/vessel rebuilds never emit uncaught `AbortError`s.
 6. **CPU + GPU Parity Culture:** Every physics solver maintains a paired CPU reference (`*Cpu.ts`) and WGSL GPU solver (`*Gpu.ts` + `*.wgsl`) sharing exact buffer layouts, validated by Vitest analytical/conservation benchmarks and live in-app parity checks.

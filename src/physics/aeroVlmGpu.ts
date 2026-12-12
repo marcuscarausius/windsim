@@ -1,12 +1,10 @@
 import { BuiltSailMesh } from '../geometry/sailplan';
 import { quatRotateVec3 } from '../math/quat';
 import {
-  Vec3,
   v3Add,
   v3Cross,
   v3Dot,
   v3Len,
-  v3Lerp,
   v3Normalize,
   v3Scale,
   v3Sub,
@@ -16,7 +14,12 @@ import {
   AIR_DENSITY,
   AeroResult,
   AeroVlmConfig,
+  MAX_WAKE_RINGS,
+  SailFreeWakeManager,
+  SailWakeRibbon,
+  WakeVortexRing,
   WindConfig,
+  buildVlmPanelGeometries,
   defaultAeroVlmConfig,
   evalTrueWindWorld,
 } from './aeroVlmCpu';
@@ -27,14 +30,17 @@ import { RigidBodyState, getHullOriginWorld } from './rigidBody';
 const MAX_PANELS = 256;
 const MAX_WG = Math.ceil(MAX_PANELS / 64);
 const PANEL_FLOATS = 44; // 11 vec4 (176 bytes)
+const WAKE_FLOATS = 16; // 4 vec4 (64 bytes)
 const UNIFORM_FLOATS = 12; // 3 vec4 (48 bytes)
 
 /**
- * WebGPU 3D Vortex-Ring Lattice (VLM) + Post-Stall/Downwind Separation + Multi-Mast Wind Shadow solver.
- * Runs in ~0.2-0.5 ms on GPU and exposes `panelCpBuffer` zero-copy to the 3D sail renderer.
+ * WebGPU Two-Way Coupled 3D Unsteady Vortex-Ring Lattice (UVLM) + Convecting Free Vortex Wake
+ * + Post-Stall/Downwind Separation + Multi-Mast Wind Shadow + Per-Panel Cloth FSI Force Export.
+ * Strictly uses 8 storage buffers (<= WebGPU universal limit) and exposes `panelCpBuffer` zero-copy to shaders.wgsl.
  */
 export class AeroVlmGPU {
   public readonly panelCpBuffer: GPUBuffer;
+  public readonly freeWake = new SailFreeWakeManager();
 
   private device: GPUDevice;
   private uniformBuffer: GPUBuffer;
@@ -45,8 +51,12 @@ export class AeroVlmGPU {
   private workVecsBuffer: GPUBuffer;
   private scalarsBuffer: GPUBuffer;
   private wgOutBuffer: GPUBuffer;
+  private panelForcesBuffer: GPUBuffer;
+  private wakeRingsBuffer: GPUBuffer;
+
   private wgReadbackBuffer: GPUBuffer;
   private gammaReadbackBuffer: GPUBuffer;
+  private forcesReadbackBuffer: GPUBuffer;
 
   private bg0: GPUBindGroup;
 
@@ -65,13 +75,15 @@ export class AeroVlmGPU {
   private pComputeForces: GPUComputePipeline;
 
   private panelUpload = new Float32Array(MAX_PANELS * PANEL_FLOATS);
+  private wakeUpload = new Float32Array(MAX_WAKE_RINGS * WAKE_FLOATS);
   private prevGamma = new Float32Array(MAX_PANELS);
   private prevPanelCount = 0;
   private solveQueue: Promise<unknown> = Promise.resolve();
+  private destroyed = false;
 
   constructor(device: GPUDevice) {
     this.device = device;
-    const mod = device.createShaderModule({ label: 'AeroVLM 3D Sail Shaders', code: aeroWgsl });
+    const mod = device.createShaderModule({ label: 'AeroUVLM 3D Sail Shaders', code: aeroWgsl });
     void mod.getCompilationInfo().then((info) => {
       for (const m of info.messages) {
         if (m.type === 'error') {
@@ -94,11 +106,23 @@ export class AeroVlmGPU {
     this.scalarsBuffer = mkBuf('Aero Scalars', 32, GPUBufferUsage.STORAGE);
     this.panelCpBuffer = mkBuf('Aero PanelCp', MAX_PANELS * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     this.wgOutBuffer = mkBuf('Aero WG Out', MAX_WG * 8 * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+    this.panelForcesBuffer = mkBuf(
+      'Aero PanelForces',
+      MAX_PANELS * 16,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    );
+    this.wakeRingsBuffer = mkBuf(
+      'Aero WakeRings',
+      MAX_WAKE_RINGS * WAKE_FLOATS * 4,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    );
+
     this.wgReadbackBuffer = mkBuf('Aero WG Readback', MAX_WG * 8 * 4, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
     this.gammaReadbackBuffer = mkBuf('Aero Gamma Readback', MAX_PANELS * 4, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+    this.forcesReadbackBuffer = mkBuf('Aero Forces Readback', MAX_PANELS * 16, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
 
     const layout0 = device.createBindGroupLayout({
-      label: 'AeroVLM Layout',
+      label: 'AeroUVLM Layout (8 Storage Buffers)',
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
@@ -107,6 +131,8 @@ export class AeroVlmGPU {
         { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
       ],
     });
 
@@ -120,6 +146,8 @@ export class AeroVlmGPU {
         { binding: 4, resource: { buffer: this.scalarsBuffer } },
         { binding: 5, resource: { buffer: this.panelCpBuffer } },
         { binding: 6, resource: { buffer: this.wgOutBuffer } },
+        { binding: 7, resource: { buffer: this.panelForcesBuffer } },
+        { binding: 8, resource: { buffer: this.wakeRingsBuffer } },
       ],
     });
 
@@ -144,6 +172,7 @@ export class AeroVlmGPU {
 
   public reset(): void {
     this.prevGamma.fill(0);
+    this.freeWake.reset();
     this.device.queue.writeBuffer(this.panelCpBuffer, 0, new Float32Array(MAX_PANELS));
   }
 
@@ -158,6 +187,7 @@ export class AeroVlmGPU {
     massProps: MassProperties,
     wind: WindConfig,
     config: AeroVlmConfig = defaultAeroVlmConfig(true),
+    dtWake = 0.0,
   ): Promise<AeroResult> {
     const run = async (): Promise<AeroResult> => {
       const N = Math.min(MAX_PANELS, sailMesh.panels.length);
@@ -170,98 +200,90 @@ export class AeroVlmGPU {
       const awSpeed10 = Math.hypot(aw10.x, aw10.y, aw10.z);
       const awaRad = awSpeed10 > 0.05 ? Math.atan2(-v3Dot(aw10, portWorld), -v3Dot(aw10, fwdWorld)) : 0;
 
-      if (N === 0 || awSpeed10 < 0.05) {
+      if (this.destroyed || N === 0 || awSpeed10 < 0.05) {
         return {
           forceWorld: vec3(0, 0, 0),
           torqueWorld: vec3(0, 0, 0),
           sailForceWorld: vec3(0, 0, 0),
           rigWindageForceWorld: vec3(0, 0, 0),
           panelCp: new Float32Array(N),
+          panelForces: new Float32Array(N * 4),
           gammas: new Float32Array(N),
           apparentWindSpeed: awSpeed10,
           apparentWindAngleRad: awaRad,
           attachedFraction: 1,
           panelCount: N,
+          wakeRibbons: [],
         };
       }
 
       if (this.prevPanelCount !== N) {
         this.prevGamma.fill(0);
+        this.freeWake.reset();
         this.prevPanelCount = N;
-      }
-
-      // Pack sail panel geometry in world space (~0.04 ms for 184 panels)
-      const vertCount = sailMesh.positions.length / 3;
-      const wVerts: Vec3[] = new Array(vertCount);
-      for (let i = 0; i < vertCount; i++) {
-        const lp = vec3(
-          sailMesh.positions[i * 3],
-          sailMesh.positions[i * 3 + 1],
-          sailMesh.positions[i * 3 + 2],
-        );
-        wVerts[i] = v3Add(hullOrigin, quatRotateVec3(state.quat, lp));
       }
 
       const wakeDir = v3Normalize(vec3(aw10.x, aw10.y, 0));
       const wakeLen = config.wakeLength;
 
-      const vAppAt = (pt: Vec3): Vec3 => {
-        const tw = evalTrueWindWorld(pt.z, wind);
-        const r = v3Sub(pt, state.posCG);
-        const vBody = v3Add(state.velCG, v3Cross(state.omega, r));
-        return v3Sub(tw, vBody);
-      };
+      // 1. Build identical live curved panels & unsteady cloth velocities via shared helper
+      const { geoms, reverseSquare } = buildVlmPanelGeometries(
+        sailMesh,
+        state,
+        massProps,
+        wind,
+        wakeDir,
+        wakeLen,
+        awaRad,
+      );
+
+      // 2. Advect & pack Unsteady Free Vortex Wake rings
+      let wakeRings: WakeVortexRing[] = [];
+      let wakeRibbons: SailWakeRibbon[] = [];
+      if (config.enableFreeWake && dtWake > 1e-6) {
+        const fw = this.freeWake.prepareStep(
+          geoms,
+          this.prevGamma,
+          wind,
+          wakeDir,
+          wakeLen,
+          config.freeWakeRows,
+          dtWake,
+          reverseSquare,
+        );
+        wakeRings = fw.wakeRings;
+        wakeRibbons = fw.ribbons;
+      }
 
       const pu = this.panelUpload;
       for (let i = 0; i < N; i++) {
-        const p = sailMesh.panels[i];
-        const p00 = wVerts[p.v00];
-        const p10 = wVerts[p.v10];
-        const p11 = wVerts[p.v11];
-        const p01 = wVerts[p.v01];
-
-        const cVec = vec3(
-          0.5 * (p10.x - p00.x + p11.x - p01.x),
-          0.5 * (p10.y - p00.y + p11.y - p01.y),
-          0.5 * (p10.z - p00.z + p11.z - p01.z),
-        );
-        const sVec = vec3(
-          0.5 * (p01.x - p00.x + p11.x - p10.x),
-          0.5 * (p01.y - p00.y + p11.y - p10.y),
-          0.5 * (p01.z - p00.z + p11.z - p10.z),
-        );
-        const crossCS = v3Cross(cVec, sVec);
-        const area = Math.max(1e-6, v3Len(crossCS));
-        const normal = v3Scale(crossCS, 1 / area);
-        const chordDir = v3Normalize(cVec);
-
-        const r0 = v3Lerp(p00, p10, 0.25);
-        const r3 = v3Lerp(p01, p11, 0.25);
-        const r1 = p.isTrailingEdge
-          ? v3Add(p10, v3Scale(wakeDir, wakeLen))
-          : v3Add(p00, v3Scale(v3Sub(p10, p00), 1.25));
-        const r2 = p.isTrailingEdge
-          ? v3Add(p11, v3Scale(wakeDir, wakeLen))
-          : v3Add(p01, v3Scale(v3Sub(p11, p01), 1.25));
-
-        const colloc = v3Lerp(v3Lerp(p00, p10, 0.75), v3Lerp(p01, p11, 0.75), 0.5);
-        const boundMid = v3Lerp(r0, r3, 0.5);
-        const boundVec = v3Sub(r0, r3);
-        const vAppC = vAppAt(colloc);
-        const vAppB = vAppAt(boundMid);
-
+        const g = geoms[i];
         const o = i * PANEL_FLOATS;
-        pu[o + 0] = colloc.x; pu[o + 1] = colloc.y; pu[o + 2] = colloc.z; pu[o + 3] = area;
-        pu[o + 4] = boundMid.x; pu[o + 5] = boundMid.y; pu[o + 6] = boundMid.z; pu[o + 7] = p.sailIndex;
-        pu[o + 8] = boundVec.x; pu[o + 9] = boundVec.y; pu[o + 10] = boundVec.z; pu[o + 11] = p.upstreamPanel;
-        pu[o + 12] = r0.x; pu[o + 13] = r0.y; pu[o + 14] = r0.z; pu[o + 15] = 0;
-        pu[o + 16] = r1.x; pu[o + 17] = r1.y; pu[o + 18] = r1.z; pu[o + 19] = 0;
-        pu[o + 20] = r2.x; pu[o + 21] = r2.y; pu[o + 22] = r2.z; pu[o + 23] = 0;
-        pu[o + 24] = r3.x; pu[o + 25] = r3.y; pu[o + 26] = r3.z; pu[o + 27] = 0;
-        pu[o + 28] = normal.x; pu[o + 29] = normal.y; pu[o + 30] = normal.z; pu[o + 31] = 0;
-        pu[o + 32] = chordDir.x; pu[o + 33] = chordDir.y; pu[o + 34] = chordDir.z; pu[o + 35] = 0;
-        pu[o + 36] = vAppC.x; pu[o + 37] = vAppC.y; pu[o + 38] = vAppC.z; pu[o + 39] = 0;
-        pu[o + 40] = vAppB.x; pu[o + 41] = vAppB.y; pu[o + 42] = vAppB.z; pu[o + 43] = 0;
+        pu[o + 0] = g.colloc.x; pu[o + 1] = g.colloc.y; pu[o + 2] = g.colloc.z; pu[o + 3] = g.area;
+        pu[o + 4] = g.boundMid.x; pu[o + 5] = g.boundMid.y; pu[o + 6] = g.boundMid.z; pu[o + 7] = g.sailIndex;
+        pu[o + 8] = g.boundVec.x; pu[o + 9] = g.boundVec.y; pu[o + 10] = g.boundVec.z; pu[o + 11] = g.upstreamPanel;
+        pu[o + 12] = g.r0.x; pu[o + 13] = g.r0.y; pu[o + 14] = g.r0.z; pu[o + 15] = 0;
+        pu[o + 16] = g.r1.x; pu[o + 17] = g.r1.y; pu[o + 18] = g.r1.z; pu[o + 19] = 0;
+        pu[o + 20] = g.r2.x; pu[o + 21] = g.r2.y; pu[o + 22] = g.r2.z; pu[o + 23] = 0;
+        pu[o + 24] = g.r3.x; pu[o + 25] = g.r3.y; pu[o + 26] = g.r3.z; pu[o + 27] = 0;
+        pu[o + 28] = g.normal.x; pu[o + 29] = g.normal.y; pu[o + 30] = g.normal.z; pu[o + 31] = 0;
+        pu[o + 32] = g.chordDir.x; pu[o + 33] = g.chordDir.y; pu[o + 34] = g.chordDir.z; pu[o + 35] = 0;
+        pu[o + 36] = g.vAppColloc.x; pu[o + 37] = g.vAppColloc.y; pu[o + 38] = g.vAppColloc.z; pu[o + 39] = 0;
+        pu[o + 40] = g.vAppBound.x; pu[o + 41] = g.vAppBound.y; pu[o + 42] = g.vAppBound.z; pu[o + 43] = 0;
+      }
+
+      const wakeCount = Math.min(MAX_WAKE_RINGS, wakeRings.length);
+      if (wakeCount > 0) {
+        const wu = this.wakeUpload;
+        for (let w = 0; w < wakeCount; w++) {
+          const wr = wakeRings[w];
+          const o = w * WAKE_FLOATS;
+          wu[o + 0] = wr.r0.x; wu[o + 1] = wr.r0.y; wu[o + 2] = wr.r0.z; wu[o + 3] = wr.gamma;
+          wu[o + 4] = wr.r1.x; wu[o + 5] = wr.r1.y; wu[o + 6] = wr.r1.z; wu[o + 7] = wr.core;
+          wu[o + 8] = wr.r2.x; wu[o + 9] = wr.r2.y; wu[o + 10] = wr.r2.z; wu[o + 11] = wr.sailIndex;
+          wu[o + 12] = wr.r3.x; wu[o + 13] = wr.r3.y; wu[o + 14] = wr.r3.z; wu[o + 15] = 0;
+        }
+        this.device.queue.writeBuffer(this.wakeRingsBuffer, 0, wu.subarray(0, wakeCount * WAKE_FLOATS));
       }
 
       const qRef = 0.5 * AIR_DENSITY * awSpeed10 * awSpeed10;
@@ -275,13 +297,15 @@ export class AeroVlmGPU {
       u[6] = state.posCG.z;
       u[7] = AIR_DENSITY;
       u[8] = qRef;
-      u[9] = 0; u[10] = 0; u[11] = 0;
+      u[9] = wakeCount;
+      u[10] = 0;
+      u[11] = 0;
 
       this.device.queue.writeBuffer(this.uniformBuffer, 0, u);
       this.device.queue.writeBuffer(this.panelsBuffer, 0, pu.subarray(0, N * PANEL_FLOATS));
       this.device.queue.writeBuffer(this.workVecsBuffer, 0, this.prevGamma.subarray(0, N));
 
-      const enc = this.device.createCommandEncoder({ label: 'AeroVLM 3D Sail Solve' });
+      const enc = this.device.createCommandEncoder({ label: 'AeroUVLM 3D Sail Solve' });
       const pass = enc.beginComputePass();
       pass.setBindGroup(0, this.bg0);
 
@@ -325,17 +349,58 @@ export class AeroVlmGPU {
 
       const wgBytes = wg1D * 8 * 4;
       const gBytes = N * 4;
+      const fBytes = N * 16;
       enc.copyBufferToBuffer(this.wgOutBuffer, 0, this.wgReadbackBuffer, 0, wgBytes);
       enc.copyBufferToBuffer(this.workVecsBuffer, 0, this.gammaReadbackBuffer, 0, gBytes);
+      enc.copyBufferToBuffer(this.panelForcesBuffer, 0, this.forcesReadbackBuffer, 0, fBytes);
       this.device.queue.submit([enc.finish()]);
 
-      await Promise.all([
-        this.wgReadbackBuffer.mapAsync(GPUMapMode.READ, 0, wgBytes),
-        this.gammaReadbackBuffer.mapAsync(GPUMapMode.READ, 0, gBytes),
-      ]);
+      try {
+        await Promise.all([
+          this.wgReadbackBuffer.mapAsync(GPUMapMode.READ, 0, wgBytes),
+          this.gammaReadbackBuffer.mapAsync(GPUMapMode.READ, 0, gBytes),
+          this.forcesReadbackBuffer.mapAsync(GPUMapMode.READ, 0, fBytes),
+        ]);
+      } catch {
+        return {
+          forceWorld: vec3(0, 0, 0),
+          torqueWorld: vec3(0, 0, 0),
+          sailForceWorld: vec3(0, 0, 0),
+          rigWindageForceWorld: vec3(0, 0, 0),
+          panelCp: new Float32Array(0),
+          panelForces: new Float32Array(N * 4),
+          gammas: new Float32Array(N),
+          apparentWindSpeed: awSpeed10,
+          apparentWindAngleRad: awaRad,
+          attachedFraction: 1,
+          panelCount: N,
+          wakeRibbons: [],
+        };
+      }
+
+      if (this.destroyed) {
+        try { this.wgReadbackBuffer.unmap(); } catch { /* ignore */ }
+        try { this.gammaReadbackBuffer.unmap(); } catch { /* ignore */ }
+        try { this.forcesReadbackBuffer.unmap(); } catch { /* ignore */ }
+        return {
+          forceWorld: vec3(0, 0, 0),
+          torqueWorld: vec3(0, 0, 0),
+          sailForceWorld: vec3(0, 0, 0),
+          rigWindageForceWorld: vec3(0, 0, 0),
+          panelCp: new Float32Array(0),
+          panelForces: new Float32Array(N * 4),
+          gammas: new Float32Array(N),
+          apparentWindSpeed: awSpeed10,
+          apparentWindAngleRad: awaRad,
+          attachedFraction: 1,
+          panelCount: N,
+          wakeRibbons: [],
+        };
+      }
 
       const wgView = new Float32Array(this.wgReadbackBuffer.getMappedRange(0, wgBytes));
       const gView = new Float32Array(this.gammaReadbackBuffer.getMappedRange(0, gBytes));
+      const fView = new Float32Array(this.forcesReadbackBuffer.getMappedRange(0, fBytes));
 
       let sailFx = 0, sailFy = 0, sailFz = 0, attArea = 0;
       let sailTx = 0, sailTy = 0, sailTz = 0, totArea = 0;
@@ -352,6 +417,7 @@ export class AeroVlmGPU {
       }
 
       const gammas = new Float32Array(N);
+      const panelForces = new Float32Array(N * 4);
       let gValid = Number.isFinite(sailFx) && Number.isFinite(sailFy) && Number.isFinite(sailFz) &&
         Number.isFinite(sailTx) && Number.isFinite(sailTy) && Number.isFinite(sailTz);
       for (let i = 0; i < N; i++) {
@@ -362,6 +428,16 @@ export class AeroVlmGPU {
           gValid = false;
           gammas[i] = 0;
         }
+        const fx = fView[i * 4 + 0];
+        const fy = fView[i * 4 + 1];
+        const fz = fView[i * 4 + 2];
+        const vm = fView[i * 4 + 3];
+        if (Number.isFinite(fx) && Number.isFinite(fy) && Number.isFinite(fz) && Number.isFinite(vm)) {
+          panelForces[i * 4 + 0] = fx;
+          panelForces[i * 4 + 1] = fy;
+          panelForces[i * 4 + 2] = fz;
+          panelForces[i * 4 + 3] = vm;
+        }
       }
       if (gValid) {
         this.prevGamma.set(gammas, 0);
@@ -369,10 +445,12 @@ export class AeroVlmGPU {
         this.prevGamma.fill(0);
         sailFx = 0; sailFy = 0; sailFz = 0;
         sailTx = 0; sailTy = 0; sailTz = 0;
+        panelForces.fill(0);
       }
 
       this.wgReadbackBuffer.unmap();
       this.gammaReadbackBuffer.unmap();
+      this.forcesReadbackBuffer.unmap();
 
       // Add rig/spar parasitic windage (exact match to CPU reference)
       let rigF = vec3(0, 0, 0);
@@ -393,16 +471,22 @@ export class AeroVlmGPU {
         sailForceWorld: vec3(sailFx, sailFy, sailFz),
         rigWindageForceWorld: rigF,
         panelCp: new Float32Array(0),
+        panelForces,
         gammas,
         apparentWindSpeed: awSpeed10,
         apparentWindAngleRad: awaRad,
         attachedFraction: totArea > 1e-5 ? attArea / totArea : 1,
         panelCount: N,
+        wakeRibbons,
       };
     };
 
     const next = this.solveQueue.then(run, run);
     this.solveQueue = next.catch(() => {});
     return next;
+  }
+
+  public destroy(): void {
+    this.destroyed = true;
   }
 }

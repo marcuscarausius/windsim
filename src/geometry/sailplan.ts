@@ -1,18 +1,18 @@
-import { Vec3, v3Add, v3Cross, v3Len, v3Lerp, v3Normalize, v3Scale, v3Sub, vec3 } from '../math/vec3';
+import { Vec3, v3Add, v3Cross, v3Dot, v3Len, v3Lerp, v3Normalize, v3Scale, v3Sub, vec3 } from '../math/vec3';
 import { SimpleVisualMesh } from './rigGeometry';
 
 export type SailKind = 'square' | 'main' | 'jib' | 'gaff';
 
 export interface SailTrimState {
-  /** Square-rig yard brace angle (deg, -55..+55): positive rotates starboard yardarm forward (+X), port yardarm aft (-X) */
+  /** Square-rig yard brace angle (deg, -55..+55): positive rotates port yardarm forward (+X), stbd aft (-X) */
   yardBraceDeg: number;
-  /** Fore-and-aft mainsail/spanker boom angle (deg, -82..+82): positive swings boom to PORT (+Y) */
+  /** Fore-and-aft mainsail/spanker boom/sheet limit angle (deg, -82..+82): positive swings boom to PORT (+Y) */
   mainSheetDeg: number;
   /** Jib / staysail clew sheet angle (deg, -70..+70): positive swings clew to PORT (+Y) */
   jibSheetDeg: number;
   /** Reefing fraction [0 = full sail, 0.7 = heavily reefed] */
   reefFrac: number;
-  /** Direction of sail camber belly (+1 = bows toward +normal/port, -1 = bows toward -normal/starboard) */
+  /** Direction of parametric sail camber belly (+1 = port, -1 = starboard); unused by cloth FSI (emerges physically!) */
   camberSign: number;
 }
 
@@ -29,36 +29,51 @@ export function defaultSailTrim(): SailTrimState {
 export interface SailQuadPanel {
   /** Which sail this panel belongs to (index in SailPlan.sails) */
   sailIndex: number;
-  /** Chordwise grid index (0 = luff/leading edge, nu-1 = leech/trailing edge) */
+  /** Chordwise VLM grid index (0 = luff/leading edge, nu-1 = leech/trailing edge) */
   iu: number;
-  /** Spanwise grid index (0 = foot, nv-1 = head) */
+  /** Spanwise VLM grid index (0 = foot, nv-1 = head) */
   iv: number;
   nu: number;
   nv: number;
-  /** Vertex indices into SailMesh.positions: (q00=luff-foot, q10=leech-foot, q11=leech-head, q01=luff-head) */
+  /** Corner vertex indices into SailMesh.positions: (v00=luff-foot, v10=leech-foot, v11=leech-head, v01=luff-head) */
   v00: number;
   v10: number;
   v11: number;
   v01: number;
+  /**
+   * Optional 2:1 nested fine-cloth midpoint vertex indices for accurate curved 3/4-chord VLM collocation
+   * and conservative 9-node aerodynamic force distribution (-1 when clothSubdiv == 1).
+   */
+  vMidFoot: number;
+  vMidLeech: number;
+  vMidHead: number;
+  vMidLuff: number;
+  vCenter: number;
   /** Upstream chordwise panel index (-1 if leading edge) for bound circulation deltaGamma = Gamma_i - Gamma_up */
   upstreamPanel: number;
-  /** True if this panel lies on the trailing edge (leech) and sheds a semi-infinite trailing wake */
+  /** True if this panel lies on the trailing edge (leech) and sheds a trailing wake */
   isTrailingEdge: boolean;
+  /** True if this panel belongs to a square sail (whose leading/trailing yardarm swaps on port vs starboard tack) */
+  isSquare: boolean;
 }
 
 export interface SailSpec {
   id: string;
   name: string;
   kind: SailKind;
-  /** Structured quad counts: nu = chordwise panels (luff->leech), nv = spanwise panels (foot->head) */
+  /** Coarse VLM structured quad counts: nu = chordwise panels (luff->leech), nv = spanwise panels (foot->head) */
   nu: number;
   nv: number;
-  /** Peak camber / chord ratio (e.g. 0.11 for Bermudan main, 0.14 for square sail) */
+  /** Peak designed broadseam camber / chord ratio (e.g. 0.10 for Bermudan main, 0.13 for square sail) */
   camberRatio: number;
   /** Chordwise location of max draft (0.35..0.50) */
   draftPos: number;
   /** Upper-leech twist angle (rad) */
   twistRad: number;
+  /** Sailcloth areal density (kg/m^2): ~0.65 for heavy frigate flax canvas, ~0.38 for modern Dacron */
+  arealDensityKgM2?: number;
+  /** Optional normalized spanwise locations [0..1] of stiff fiberglass/wood battens (e.g. [0.22, 0.44, 0.66, 0.84]) */
+  battenFracs?: number[];
   /** Evaluate the 4 un-cambered hull-local corners (luffFoot, leechFoot, leechHead, luffHead) for current trim */
   evalCorners: (trim: SailTrimState) => {
     luffFoot: Vec3;
@@ -66,18 +81,143 @@ export interface SailSpec {
     leechHead: Vec3;
     luffHead: Vec3;
   };
+  /** Optional running-rigging cable specs evaluated dynamically from current trim */
+  evalRigging?: (trim: SailTrimState) => {
+    /** Hull-local anchor points & max cable lengths for free sail corners */
+    cables: Array<{
+      corner: 'luffFoot' | 'leechFoot' | 'leechHead' | 'luffHead';
+      anchor: Vec3;
+      restLen: number;
+      /** If true, enforces bilateral rigid spar length (boom / gaff) instead of unilateral rope */
+      bilateral?: boolean;
+      compliance?: number;
+    }>;
+  };
+}
+
+export interface RigCapsule {
+  p0: Vec3;
+  p1: Vec3;
+  radius: number;
+}
+
+export interface SailClothCstTri {
+  i0: number;
+  i1: number;
+  i2: number;
+  /** Inverse 2x2 rest material frame Dm^-1 = [d00, d01; d10, d11] (column-major: col0=(d00,d10), col1=(d01,d11)) */
+  invDm00: number;
+  invDm01: number;
+  invDm10: number;
+  invDm11: number;
+  /** Rest triangle area (m^2) */
+  restArea: number;
+  /** Warp/weft membrane compliance (m^2/N) */
+  stretchCompliance: number;
+  /** Bias shear compliance (m^2/N, typically 5-8x softer than warp/weft for woven sailcloth) */
+  shearCompliance: number;
+  /** Disjoint parallel graph-coloring batch [0..7] */
+  color: number;
+}
+
+export interface SailClothDistConstraint {
+  i0: number;
+  i1: number;
+  restLen: number;
+  compliance: number;
+  /** 0 = bilateral (batten/rigid edge), 1 = unilateral tension-only (boltrope/rope: active only if d > restLen) */
+  unilateral: number;
+  /** Disjoint parallel graph-coloring batch [0..5] (0..3 = boltrope/batten/bending, 4..5 = unilateral LRA tethers) */
+  color: number;
+}
+
+export interface SailClothCable {
+  /** Cloth vertex index attached to this sheet/tack/vang/spar cable */
+  vertIdx: number;
+  sailIndex: number;
+  corner: 'luffFoot' | 'leechFoot' | 'leechHead' | 'luffHead';
+  anchor: Vec3;
+  restLen: number;
+  bilateral: boolean;
+  compliance: number;
+}
+
+export interface SailClothSpanTrack {
+  /** Which sail this belongs to */
+  sailIndex: number;
+  /** Vertex indices along a rigid articulated spar (e.g., gaff head vertices between pinned throat and free peak) */
+  vertIndices: number[];
+  /** Start vertex (pinned throat/tack) and end vertex (free peak/clew) */
+  startVert: number;
+  endVert: number;
+  /** If true, enforces loose-foot max sag distance instead of hard collinear pin */
+  looseMaxSag: number;
+}
+
+export interface SailClothSailRange {
+  sailIndex: number;
+  kind: SailKind;
+  vertStart: number;
+  vertCount: number;
+  cNu: number;
+  cNv: number;
+  /** Key corner cloth vertex indices */
+  vLuffFoot: number;
+  vLeechFoot: number;
+  vLeechHead: number;
+  vLuffHead: number;
+  /** Characteristic chord/span scale for analytical air added-mass regularization (m) */
+  charLength: number;
+  arealDensity: number;
+}
+
+export interface SailClothTopology {
+  /** Fine-mesh vertex count across all sails */
+  vertCount: number;
+  /** Subdivision factor relative to VLM panels (2 for interactive cloth FSI, 1 for un-subdivided tests) */
+  clothSubdiv: number;
+  /** Per-sail cloth grid metadata */
+  sails: SailClothSailRange[];
+  /** Per-vertex inverse mass (0 for pinned mast/yard/forestay vertices) */
+  invMass: Float32Array;
+  /** Per-vertex lumped surface area (m^2) */
+  vertArea: Float32Array;
+  /** Per-vertex analytical air added mass (kg) for Robin FSI stability */
+  addedMass: Float32Array;
+  /** Per-vertex pin flag (1 = pinned to rig spar/stay, 0 = free cloth) */
+  isPinned: Uint8Array;
+  /** Per-vertex normalized (u, v) coordinates inside its sail [0..1] for pin-target updates */
+  vertSailIdx: Uint16Array;
+  vertU: Float32Array;
+  vertV: Float32Array;
+  /** 8-color graph-colored continuum CST triangle membrane constraints (with tension-only wrinkling!) */
+  cstTris: SailClothCstTri[];
+  cstColorOffsets: number[];
+  /** 4-color graph-colored boltrope + bending + batten distance constraints */
+  distConstraints: SailClothDistConstraint[];
+  distColorOffsets: number[];
+  /** Dynamic running-rigging cables (sheets, tacks, clewlines, boom/gaff rigid spars) */
+  cables: SailClothCable[];
+  /** Intermediate spar tracks (gaff head along live gaff spar, loose-foot shelf) */
+  sparTracks: SailClothSpanTrack[];
+  /** Mast / bowsprit / spreader collision capsules in hull-local frame */
+  capsules: RigCapsule[];
 }
 
 export interface BuiltSailMesh {
-  /** Flat hull-local vertex positions [x, y, z, ...] */
+  /** Flat hull-local vertex positions [x, y, z, ...] (mutated live by Cloth FSI when active!) */
   positions: Float32Array;
   /** Smooth vertex normals [nx, ny, nz, ...] */
   normals: Float32Array;
-  /** Render triangle indices (2 triangles per quad panel: 6 indices per panel) */
+  /** Optional hull-local instantaneous cloth vertex velocities [vx, vy, vz, ...] for unsteady VLM RHS */
+  velocities?: Float32Array;
+  /** Render triangle indices (2 triangles per fine cloth quad) */
   indices: Uint32Array;
-  /** Panel index for each render triangle (length = indices.length / 3) */
+  /** Parent coarse VLM panel index for each render triangle (length = indices.length / 3) */
   triToPanel: Uint32Array;
-  /** Structured VLM quad panels */
+  /** Per-vertex UV within its parent sail [u, v] for realistic canvas panel-seam shading */
+  uvs: Float32Array;
+  /** Structured coarse VLM quad panels */
   panels: SailQuadPanel[];
   /** Total sail area (m^2) */
   totalArea: number;
@@ -85,6 +225,10 @@ export interface BuiltSailMesh {
   rigWindageArea: number;
   /** Characteristic rig windage center height (m) */
   rigWindageZ: number;
+  /** Subdivision level used when building this mesh (1 = VLM-only, 2 = 2:1 nested cloth mesh) */
+  clothSubdiv: number;
+  /** Optional cloth simulation topology (built when clothSubdiv >= 2 or requested) */
+  clothTopology?: SailClothTopology;
 }
 
 export interface VesselSailPlan {
@@ -92,8 +236,10 @@ export interface VesselSailPlan {
   sails: SailSpec[];
   rigWindageArea: number;
   rigWindageZ: number;
-  /** Build articulated 3D spars (masts, braced yards, swung booms/gaffs) matching current trim */
-  buildSpars: (trim: SailTrimState) => SimpleVisualMesh;
+  /** Build articulated 3D spars (masts, braced yards, swung booms/gaffs) matching current trim or live cloth corners */
+  buildSpars: (trim: SailTrimState, livePositions?: Float32Array, clothTopo?: SailClothTopology) => SimpleVisualMesh;
+  /** Build hull-local collision capsules (masts, yards, bowsprit) for cloth collision projection */
+  buildCapsules?: (trim: SailTrimState) => RigCapsule[];
 }
 
 /**
@@ -150,9 +296,8 @@ function appendTaperedSpar(
 }
 
 /**
- * Helper to define a square sail suspended between an upper yard and lower yard/sheets on a mast at `mastX`.
- * Chordwise direction `u` goes from the windward yardarm (luff) to the leeward yardarm (leech) when braced,
- * or port->starboard (horizontal airfoil section!) while spanwise `v` goes bottom->top!
+ * Helper to define a square sail suspended from an upper braced yard, with lower corners (tack & clew)
+ * sheeted down to the lower yardarms (for topsails/topgallants) or deck sheet blocks (for courses).
  */
 function makeSquareSailSpec(
   id: string,
@@ -163,39 +308,66 @@ function makeSquareSailSpec(
   zHead: number,
   halfWidthFoot: number,
   halfWidthHead: number,
+  nu = 4,
+  nv = 4,
 ): SailSpec {
   return {
     id,
     name,
     kind: 'square',
-    nu: 4,
-    nv: 4,
-    camberRatio: 0.13,
+    nu,
+    nv,
+    camberRatio: 0.135,
     draftPos: 0.48,
-    twistRad: 0.05,
+    twistRad: 0.04,
+    arealDensityKgM2: 0.65,
     evalCorners: (trim) => {
       // Positive yardBraceDeg braces the PORT (+Y) yardarm FORWARD (+X) and STARBOARD (-Y) yardarm AFT (-X)
       // (proper trim for wind coming from PORT, awaRad > 0!).
-      // Rotate by -braceRad so (+yh) -> dx' = +yh * sin(braceRad) > 0 (forward!).
+      // Keep vertex indexing strictly continuous across tacking (u=0 is ALWAYS Port yardarm, u=1 ALWAYS Starboard yardarm)
+      // so dynamic cloth never swaps vertices when yardBraceDeg crosses 0; VLM flips wake side automatically on starboard tack!
       const braceRad = (trim.yardBraceDeg * Math.PI) / 180;
-      const zFootReef = zHead - (zHead - zFoot) * (1 - 0.65 * trim.reefFrac);
+      const zFootReef = zHead - (zHead - zFoot) * (1 - 0.62 * trim.reefFrac);
       const xSail = mastX + xOffset;
 
-      const portLeading = braceRad >= 0;
-      const yLuffSign = portLeading ? 1 : -1;
-      const yLeechSign = -yLuffSign;
-
-      const lf = rotAroundZ(vec3(xSail, yLuffSign * halfWidthFoot, zFootReef), mastX, -braceRad);
-      const tf = rotAroundZ(vec3(xSail, yLeechSign * halfWidthFoot, zFootReef), mastX, -braceRad);
-      const th = rotAroundZ(vec3(xSail, yLeechSign * halfWidthHead, zHead), mastX, -braceRad);
-      const lh = rotAroundZ(vec3(xSail, yLuffSign * halfWidthHead, zHead), mastX, -braceRad);
+      const lf = rotAroundZ(vec3(xSail, halfWidthFoot, zFootReef), mastX, -braceRad);
+      const tf = rotAroundZ(vec3(xSail, -halfWidthFoot, zFootReef), mastX, -braceRad);
+      const th = rotAroundZ(vec3(xSail, -halfWidthHead, zHead), mastX, -braceRad);
+      const lh = rotAroundZ(vec3(xSail, halfWidthHead, zHead), mastX, -braceRad);
       return { luffFoot: lf, leechFoot: tf, leechHead: th, luffHead: lh };
+    },
+    evalRigging: (trim) => {
+      const braceRad = (trim.yardBraceDeg * Math.PI) / 180;
+      const zFootReef = zHead - (zHead - zFoot) * (1 - 0.62 * trim.reefFrac);
+      const xSail = mastX + xOffset;
+
+      // Sheet/tack blocks sit slightly outboard & below the lower corners (on lower yardarms or deck)
+      const drop = 0.55;
+      const out = 0.35;
+      const portAnchor = rotAroundZ(
+        vec3(xSail + 0.15, halfWidthFoot + out, zFootReef - drop),
+        mastX,
+        -braceRad,
+      );
+      const stbdAnchor = rotAroundZ(
+        vec3(xSail + 0.15, -(halfWidthFoot + out), zFootReef - drop),
+        mastX,
+        -braceRad,
+      );
+      const ropeLen = Math.hypot(out, drop) + 0.25;
+      return {
+        cables: [
+          { corner: 'luffFoot', anchor: portAnchor, restLen: ropeLen, bilateral: false, compliance: 2e-6 },
+          { corner: 'leechFoot', anchor: stbdAnchor, restLen: ropeLen, bilateral: false, compliance: 2e-6 },
+        ],
+      };
     },
   };
 }
 
 /**
- * Helper to define a fore-and-aft triangular Bermudan sail (mainsail or jib) or 4-sided gaff sail.
+ * Helper to define a fore-and-aft triangular Bermudan sail (mainsail or jib) or 4-sided gaff sail,
+ * including physical unilateral running rigging (mainsheet, gaff vang, dual jib sheets, boom/gaff spars).
  */
 function makeForeAftSailSpec(opts: {
   id: string;
@@ -209,9 +381,15 @@ function makeForeAftSailSpec(opts: {
   tack: Vec3;
   head: Vec3;
   clewBase: Vec3;
-  peakBase?: Vec3; // Optional 4th corner for gaff sail; if omitted, uses tiny headboard near head
+  peakBase?: Vec3;
   pivotX: number;
   useJibSheet: boolean;
+  arealDensityKgM2?: number;
+  battenFracs?: number[];
+  /** Hull-local deck traveler / fairlead anchor specs for physical cloth sheets */
+  sheetAnchorX?: number;
+  sheetAnchorY?: number; // Half-beam lateral fairlead offset for jib sheets (0 for centerline mainsheet traveler)
+  sheetAnchorZ?: number;
 }): SailSpec {
   return {
     id: opts.id,
@@ -222,25 +400,24 @@ function makeForeAftSailSpec(opts: {
     camberRatio: opts.camberRatio,
     draftPos: opts.draftPos,
     twistRad: opts.twistRad,
+    arealDensityKgM2: opts.arealDensityKgM2 ?? 0.42,
+    battenFracs: opts.battenFracs,
     evalCorners: (trim) => {
       const sheetDeg = opts.useJibSheet ? trim.jibSheetDeg : trim.mainSheetDeg;
-      // Rotate aft-pointing clew around mast/stay pivot:
-      // Remember: dx = clew.x - pivotX < 0; rotating by theta = -sheetRad swings clew to PORT (+Y) when sheetDeg > 0!
+      // dx = clew.x - pivotX < 0; rotating by theta = -sheetRad swings clew to PORT (+Y) when sheetDeg > 0!
       const theta = -(sheetDeg * Math.PI) / 180;
-      const reefScale = 1 - 0.65 * trim.reefFrac;
+      const reefScale = 1 - 0.62 * trim.reefFrac;
 
       const headPos = v3Lerp(opts.tack, opts.head, reefScale);
-      const clewReef = v3Lerp(opts.tack, opts.clewBase, 0.2 + 0.8 * reefScale);
+      const clewReef = v3Lerp(opts.tack, opts.clewBase, 0.25 + 0.75 * reefScale);
       const clewRot = rotAroundZ(clewReef, opts.pivotX, theta);
 
       let peakRot: Vec3;
       if (opts.peakBase) {
         const peakReef = v3Lerp(opts.tack, opts.peakBase, reefScale);
-        // Apply slight natural leech twist (gaff sags slightly further leeward than boom)
         const twistTheta = theta + Math.sign(theta || 1) * (-opts.twistRad);
         peakRot = rotAroundZ(peakReef, opts.pivotX, twistTheta);
       } else {
-        // Small 6% headboard at top of Bermudan triangular sail so top VLM panels stay well-conditioned
         const hbVec = v3Scale(v3Sub(clewRot, opts.tack), 0.06);
         peakRot = v3Add(headPos, vec3(hbVec.x, hbVec.y, 0));
       }
@@ -252,50 +429,205 @@ function makeForeAftSailSpec(opts: {
         luffHead: headPos,
       };
     },
+    evalRigging: (trim) => {
+      const sheetDeg = opts.useJibSheet ? trim.jibSheetDeg : trim.mainSheetDeg;
+      const reefScale = 1 - 0.62 * trim.reefFrac;
+      const headPos = v3Lerp(opts.tack, opts.head, reefScale);
+      const clewReef = v3Lerp(opts.tack, opts.clewBase, 0.25 + 0.75 * reefScale);
+      const theta = -(sheetDeg * Math.PI) / 180;
+      const targetClew = rotAroundZ(clewReef, opts.pivotX, theta);
+
+      const cables: Array<{
+        corner: 'luffFoot' | 'leechFoot' | 'leechHead' | 'luffHead';
+        anchor: Vec3;
+        restLen: number;
+        bilateral?: boolean;
+        compliance?: number;
+      }> = [];
+
+      if (opts.kind === 'main' || opts.kind === 'gaff') {
+        // Rigid boom spar length from gooseneck (tack) to clew!
+        const boomLen = v3Len(v3Sub(clewReef, opts.tack));
+        cables.push({
+          corner: 'leechFoot',
+          anchor: opts.tack,
+          restLen: boomLen,
+          bilateral: true,
+          compliance: 2e-7,
+        });
+
+        // Topping lift from masthead to boom clew (prevents downward mainsheet & gravity from dropping boom onto deck!)
+        const topLiftAnchor = vec3(opts.head.x, 0, Math.max(opts.head.z, (opts.peakBase?.z ?? opts.head.z) + 1.5));
+        const topLiftLen = v3Len(v3Sub(clewReef, topLiftAnchor)) + 0.08;
+        cables.push({
+          corner: 'leechFoot',
+          anchor: topLiftAnchor,
+          restLen: topLiftLen,
+          bilateral: false,
+          compliance: 6e-7,
+        });
+
+        // Unilateral mainsheet from deck traveler to clew:
+        // Symmetric centerline traveler lets the boom swing freely across during tacks/gybes
+        // and catch taut at `|sheetDeg|` on whichever side the wind pushes!
+        const travX = opts.sheetAnchorX ?? clewReef.x - 0.35;
+        const travZ = opts.sheetAnchorZ ?? Math.max(0.6, opts.tack.z - 1.1);
+        const travAnchor = vec3(travX, 0, travZ);
+        const sheetRestLen = Math.max(0.4, v3Len(v3Sub(targetClew, travAnchor)));
+        cables.push({
+          corner: 'leechFoot',
+          anchor: travAnchor,
+          restLen: sheetRestLen,
+          bilateral: false,
+          compliance: 1.2e-6,
+        });
+
+        if (opts.kind === 'gaff' && opts.peakBase) {
+          const peakReef = v3Lerp(opts.tack, opts.peakBase, reefScale);
+          const gaffLen = v3Len(v3Sub(peakReef, headPos));
+          // Rigid gaff spar from throat (luffHead) to peak (leechHead)
+          cables.push({
+            corner: 'leechHead',
+            anchor: headPos,
+            restLen: gaffLen,
+            bilateral: true,
+            compliance: 2e-7,
+          });
+          // Peak halyard from upper masthead to gaff peak (hoists & supports the gaff spar against gravity/vang!)
+          const peakHalAnchor = vec3(opts.head.x, 0, peakReef.z + 3.2);
+          const peakHalLen = v3Len(v3Sub(peakReef, peakHalAnchor)) + 0.08;
+          cables.push({
+            corner: 'leechHead',
+            anchor: peakHalAnchor,
+            restLen: peakHalLen,
+            bilateral: false,
+            compliance: 6e-7,
+          });
+          // Unilateral gaff vang / peak-sheet allowing authentic OPEN upper-leech twist
+          // (strictly smooth & symmetric around 0° — zero sign-flip discontinuity!)
+          const easeRad = Math.abs(theta);
+          const gaffEaseRad = Math.min(Math.PI * 0.48, easeRad + opts.twistRad);
+          const targetPeak = rotAroundZ(peakReef, opts.pivotX, -gaffEaseRad);
+          const vangAnchor = vec3(travX - 0.3, 0, travZ);
+          const vangLen = Math.max(0.5, v3Len(v3Sub(targetPeak, vangAnchor)));
+          cables.push({
+            corner: 'leechHead',
+            anchor: vangAnchor,
+            restLen: vangLen,
+            bilateral: false,
+            compliance: 1.5e-6,
+          });
+        }
+      } else {
+        // Jib / Genoa / Staysail: dual port & starboard inboard deck fairlead sheets!
+        // Active leeward sheet has exact strictly-monotonic length to targetClew; lazy windward sheet
+        // is cast off slack so the sail blows cleanly to leeward without ever snagging.
+        const leadX = opts.sheetAnchorX ?? clewReef.x - 1.2;
+        const leadY = opts.sheetAnchorY ?? 0.95;
+        const leadZ = opts.sheetAnchorZ ?? Math.max(0.8, opts.tack.z - 0.6);
+        const portLead = vec3(leadX, leadY, leadZ);
+        const stbdLead = vec3(leadX, -leadY, leadZ);
+
+        const activeOnPort = sheetDeg >= 0;
+        const activeLead = activeOnPort ? portLead : stbdLead;
+        // Clamp target angle to at least the fairlead track angle so hauling tighter NEVER lengthens the sheet!
+        const footLen = Math.max(0.5, Math.abs(clewReef.x - opts.pivotX));
+        const minLeadRad = Math.asin(Math.min(0.92, leadY / footLen));
+        const effEaseRad = Math.max(Math.abs(theta), minLeadRad);
+        const effTheta = activeOnPort ? -effEaseRad : effEaseRad;
+        const activeTargetClew = rotAroundZ(clewReef, opts.pivotX, effTheta);
+        const activeLen = Math.max(0.4, v3Len(v3Sub(activeTargetClew, activeLead)));
+        const lazyLen = activeLen + 3.2 * leadY + 3.0;
+
+        cables.push(
+          {
+            corner: 'leechFoot',
+            anchor: portLead,
+            restLen: activeOnPort ? activeLen : lazyLen,
+            bilateral: false,
+            compliance: 1.2e-6,
+          },
+          {
+            corner: 'leechFoot',
+            anchor: stbdLead,
+            restLen: activeOnPort ? lazyLen : activeLen,
+            bilateral: false,
+            compliance: 1.2e-6,
+          },
+        );
+      }
+
+      return { cables };
+    },
   };
 }
 
 /**
- * Create the complete parametric sailplan + articulated spar builder for any vessel rig style.
+ * Create the complete parametric sailplan + articulated spar builder + collision capsules for any vessel rig style.
  */
 export function createSailPlanForRig(rigStyle: 'frigate' | 'cutter' | 'sloop' | 'none'): VesselSailPlan {
   if (rigStyle === 'frigate') {
-    // 3-Masted Age-of-Sail Frigate: Fore, Main, Mizzen square sails + Spanker + Bowsprit Jib!
+    // 3-Masted Age-of-Sail 32-Gun Frigate (~1,180 m^2 working canvas, 12 sails, 168 VLM panels, 862 cloth verts)
     const masts = [
-      { name: 'Fore', x: 10.2, h: 25.5, r: 0.34, yards: [9.5, 16.5, 22.0], yHalf: [7.2, 5.4, 3.6] },
-      { name: 'Main', x: -0.4, h: 29.5, r: 0.40, yards: [10.5, 18.5, 25.0], yHalf: [8.6, 6.4, 4.2] },
-      { name: 'Mizzen', x: -11.0, h: 22.0, r: 0.28, yards: [9.5, 15.5], yHalf: [5.5, 3.9] },
+      { name: 'Fore', x: 10.6, h: 30.5, r: 0.36, yards: [11.0, 19.8, 26.8], yHalf: [8.8, 6.8, 4.6] },
+      { name: 'Main', x: -0.4, h: 34.5, r: 0.42, yards: [12.2, 22.2, 30.2], yHalf: [10.4, 8.0, 5.4] },
+      { name: 'Mizzen', x: -11.4, h: 26.5, r: 0.30, yards: [10.6, 18.2, 23.6], yHalf: [6.8, 5.2, 3.5] },
     ];
 
     const sails: SailSpec[] = [
       // Foremast: Course, Topsail, Topgallant
-      makeSquareSailSpec('fore_course', 'Fore Course', 10.2, 0.55, 5.2, 9.5, 6.6, 6.8),
-      makeSquareSailSpec('fore_top', 'Fore Topsail', 10.2, 0.50, 9.9, 16.4, 6.6, 5.1),
-      makeSquareSailSpec('fore_tgal', 'Fore Topgallant', 10.2, 0.42, 16.8, 21.9, 4.9, 3.4),
+      makeSquareSailSpec('fore_course', 'Fore Course', 10.6, 0.58, 5.4, 11.0, 8.2, 8.5, 4, 4),
+      makeSquareSailSpec('fore_top', 'Fore Topsail', 10.6, 0.52, 11.4, 19.7, 8.3, 6.4, 4, 4),
+      makeSquareSailSpec('fore_tgal', 'Fore Topgallant', 10.6, 0.44, 20.1, 26.7, 6.2, 4.3, 3, 3),
       // Mainmast: Course, Topsail, Topgallant
-      makeSquareSailSpec('main_course', 'Main Course', -0.4, 0.60, 5.4, 10.5, 8.0, 8.2),
-      makeSquareSailSpec('main_top', 'Main Topsail', -0.4, 0.55, 10.9, 18.4, 7.9, 6.0),
-      makeSquareSailSpec('main_tgal', 'Main Topgallant', -0.4, 0.45, 18.8, 24.9, 5.8, 4.0),
-      // Mizzenmast: Topsail, Topgallant
-      makeSquareSailSpec('mizzen_top', 'Mizzen Topsail', -11.0, 0.45, 9.8, 15.4, 5.1, 3.7),
-      // Spanker (gaff fore-and-aft sail behind Mizzenmast for weather helm & tacking!)
+      makeSquareSailSpec('main_course', 'Main Course', -0.4, 0.62, 5.6, 12.2, 9.8, 10.1, 4, 4),
+      makeSquareSailSpec('main_top', 'Main Topsail', -0.4, 0.56, 12.6, 22.1, 9.8, 7.6, 4, 4),
+      makeSquareSailSpec('main_tgal', 'Main Topgallant', -0.4, 0.46, 22.5, 30.1, 7.3, 5.1, 3, 3),
+      // Mizzenmast: Crossjack/Course, Topsail, Topgallant
+      makeSquareSailSpec('mizzen_course', 'Mizzen Course', -11.4, 0.48, 6.2, 10.6, 6.2, 6.5, 3, 3),
+      makeSquareSailSpec('mizzen_top', 'Mizzen Topsail', -11.4, 0.45, 11.0, 18.1, 6.3, 4.9, 4, 4),
+      makeSquareSailSpec('mizzen_tgal', 'Mizzen Topgallant', -11.4, 0.38, 18.5, 23.5, 4.7, 3.3, 3, 3),
+      // Mizzen Spanker (gaff fore-and-aft sail behind Mizzenmast for weather helm & tacking)
       makeForeAftSailSpec({
         id: 'spanker',
         name: 'Mizzen Spanker',
         kind: 'gaff',
         nu: 4,
         nv: 5,
-        camberRatio: 0.09,
+        camberRatio: 0.10,
         draftPos: 0.42,
         twistRad: 0.08,
-        tack: vec3(-11.35, 0, 5.8),
-        head: vec3(-11.35, 0, 11.2),
-        clewBase: vec3(-19.2, 0, 6.3),
-        peakBase: vec3(-17.6, 0, 14.6),
-        pivotX: -11.2,
+        tack: vec3(-11.8, 0, 6.0),
+        head: vec3(-11.8, 0, 12.6),
+        clewBase: vec3(-21.2, 0, 6.5),
+        peakBase: vec3(-19.4, 0, 16.5),
+        pivotX: -11.6,
         useJibSheet: false,
+        arealDensityKgM2: 0.58,
+        sheetAnchorX: -18.2,
+        sheetAnchorZ: 4.8,
       }),
-      // Bowsprit Jib (balances spanker & aids tacking)
+      // Inner Forestaysail
+      makeForeAftSailSpec({
+        id: 'frigate_staysail',
+        name: 'Forestaysail',
+        kind: 'jib',
+        nu: 3,
+        nv: 4,
+        camberRatio: 0.11,
+        draftPos: 0.40,
+        twistRad: 0.08,
+        tack: vec3(20.8, 0, 6.3),
+        head: vec3(10.9, 0, 20.5),
+        clewBase: vec3(12.2, 0, 5.8),
+        pivotX: 20.8,
+        useJibSheet: true,
+        arealDensityKgM2: 0.52,
+        sheetAnchorX: 11.5,
+        sheetAnchorY: 1.95,
+        sheetAnchorZ: 4.2,
+      }),
+      // Outer Bowsprit Jib
       makeForeAftSailSpec({
         id: 'frigate_jib',
         name: 'Bowsprit Jib',
@@ -305,20 +637,36 @@ export function createSailPlanForRig(rigStyle: 'frigate' | 'cutter' | 'sloop' | 
         camberRatio: 0.11,
         draftPos: 0.42,
         twistRad: 0.10,
-        tack: vec3(24.8, 0, 7.5),
-        head: vec3(10.5, 0, 21.5),
-        clewBase: vec3(12.2, 0, 6.8),
-        pivotX: 24.8,
+        tack: vec3(27.2, 0, 8.3),
+        head: vec3(10.9, 0, 26.8),
+        clewBase: vec3(13.4, 0, 6.8),
+        pivotX: 27.2,
         useJibSheet: true,
+        arealDensityKgM2: 0.50,
+        sheetAnchorX: 12.5,
+        sheetAnchorY: 2.55,
+        sheetAnchorZ: 4.3,
       }),
     ];
+
+    const buildCapsules = (_trim: SailTrimState): RigCapsule[] => {
+      const caps: RigCapsule[] = [];
+      for (const m of masts) {
+        // Keep mast collision radius strictly behind the sail xOffset so square sails wrap around
+        // masts cleanly when taken aback without pinching against pinned head vertices.
+        caps.push({ p0: vec3(m.x, 0, 3.0), p1: vec3(m.x, 0, m.h), radius: m.r + 0.04 });
+      }
+      caps.push({ p0: vec3(15.5, 0, 4.3), p1: vec3(27.8, 0, 8.5), radius: 0.30 });
+      return caps;
+    };
 
     return {
       rigStyle: 'frigate',
       sails,
-      rigWindageArea: 48.0,
-      rigWindageZ: 11.5,
-      buildSpars: (trim) => {
+      rigWindageArea: 52.0,
+      rigWindageZ: 13.5,
+      buildCapsules,
+      buildSpars: (trim, livePositions, clothTopo) => {
         const positions: number[] = [];
         const normals: number[] = [];
         const indices: number[] = [];
@@ -326,22 +674,34 @@ export function createSailPlanForRig(rigStyle: 'frigate' | 'cutter' | 'sloop' | 
         const spankerTheta = -(trim.mainSheetDeg * Math.PI) / 180;
 
         for (const m of masts) {
-          appendTaperedSpar(positions, normals, indices, vec3(m.x, 0, 2.5), vec3(m.x, 0, m.h), m.r, m.r * 0.38);
+          appendTaperedSpar(positions, normals, indices, vec3(m.x, 0, 2.5), vec3(m.x, 0, m.h), m.r, m.r * 0.36);
           for (let k = 0; k < m.yards.length; k++) {
             const z = m.yards[k];
             const yh = m.yHalf[k];
             const p0 = rotAroundZ(vec3(m.x + m.r * 1.15, -yh, z), m.x, -braceRad);
             const p1 = rotAroundZ(vec3(m.x + m.r * 1.15, yh, z), m.x, -braceRad);
-            appendTaperedSpar(positions, normals, indices, p0, p1, 0.16, 0.16);
+            appendTaperedSpar(positions, normals, indices, p0, p1, 0.17, 0.17);
           }
         }
-        // Bowsprit
-        appendTaperedSpar(positions, normals, indices, vec3(15.5, 0, 4.3), vec3(25.5, 0, 7.6), 0.32, 0.14);
-        // Articulated Spanker boom & gaff
-        const boomEnd = rotAroundZ(vec3(-19.5, 0, 6.3), -11.2, spankerTheta);
-        const gaffEnd = rotAroundZ(vec3(-17.8, 0, 14.8), -11.2, spankerTheta);
-        appendTaperedSpar(positions, normals, indices, vec3(-11.2, 0, 5.8), boomEnd, 0.14, 0.10);
-        appendTaperedSpar(positions, normals, indices, vec3(-11.2, 0, 11.2), gaffEnd, 0.12, 0.08);
+        // Bowsprit & jibboom
+        appendTaperedSpar(positions, normals, indices, vec3(15.5, 0, 4.3), vec3(27.8, 0, 8.5), 0.34, 0.14);
+
+        // Articulated Spanker boom & gaff (track live cloth corners when Cloth FSI is active!)
+        let boomEnd = rotAroundZ(vec3(-21.5, 0, 6.5), -11.6, spankerTheta);
+        let gaffEnd = rotAroundZ(vec3(-19.6, 0, 16.7), -11.6, spankerTheta);
+        const reefScale = 1 - 0.62 * trim.reefFrac;
+        const gaffThroat = vec3(-11.6, 0, 6.0 + (12.6 - 6.0) * reefScale);
+        if (livePositions && clothTopo) {
+          const spankerRange = clothTopo.sails.find((s) => s.kind === 'gaff');
+          if (spankerRange) {
+            const ci = spankerRange.vLeechFoot * 3;
+            const pi = spankerRange.vLeechHead * 3;
+            boomEnd = vec3(livePositions[ci], livePositions[ci + 1], livePositions[ci + 2]);
+            gaffEnd = vec3(livePositions[pi], livePositions[pi + 1], livePositions[pi + 2]);
+          }
+        }
+        appendTaperedSpar(positions, normals, indices, vec3(-11.6, 0, 6.0), boomEnd, 0.14, 0.10);
+        appendTaperedSpar(positions, normals, indices, gaffThroat, gaffEnd, 0.12, 0.08);
         return {
           positions: new Float32Array(positions),
           normals: new Float32Array(normals),
@@ -352,54 +712,71 @@ export function createSailPlanForRig(rigStyle: 'frigate' | 'cutter' | 'sloop' | 
   }
 
   if (rigStyle === 'cutter') {
-    // Traditional Full-Keel Gaff Cutter: Gaff Mainsail + Staysail + Bowsprit Jib
+    // Traditional Full-Keel Gaff Cutter: Gaff Mainsail + Forestaysail + Bowsprit Jib (~90 m^2)
     const sails: SailSpec[] = [
       makeForeAftSailSpec({
         id: 'cutter_main',
         name: 'Gaff Mainsail',
         kind: 'gaff',
-        nu: 6,
-        nv: 8,
+        nu: 5,
+        nv: 7,
         camberRatio: 0.11,
         draftPos: 0.42,
         twistRad: 0.10,
         tack: vec3(0.42, 0, 2.15),
-        head: vec3(0.35, 0, 7.2),
-        clewBase: vec3(-4.95, 0, 2.25),
-        peakBase: vec3(-4.15, 0, 10.4),
+        head: vec3(0.35, 0, 7.6),
+        clewBase: vec3(-5.15, 0, 2.25),
+        peakBase: vec3(-4.35, 0, 10.9),
         pivotX: 0.5,
         useJibSheet: false,
+        arealDensityKgM2: 0.46,
+        battenFracs: [0.32, 0.64],
+        sheetAnchorX: -4.9,
+        sheetAnchorZ: 1.05,
       }),
       makeForeAftSailSpec({
         id: 'cutter_staysail',
         name: 'Forestaysail',
         kind: 'jib',
         nu: 4,
-        nv: 6,
+        nv: 5,
         camberRatio: 0.11,
         draftPos: 0.40,
         twistRad: 0.08,
         tack: vec3(5.3, 0, 1.5),
-        head: vec3(0.45, 0, 9.2),
+        head: vec3(0.45, 0, 9.4),
         clewBase: vec3(0.95, 0, 2.0),
         pivotX: 5.3,
         useJibSheet: true,
+        arealDensityKgM2: 0.42,
+        sheetAnchorX: 0.25,
+        sheetAnchorY: 0.72,
+        sheetAnchorZ: 1.15,
       }),
       makeForeAftSailSpec({
         id: 'cutter_jib',
         name: 'Bowsprit Jib',
         kind: 'jib',
         nu: 4,
-        nv: 6,
+        nv: 5,
         camberRatio: 0.10,
         draftPos: 0.40,
         twistRad: 0.10,
         tack: vec3(7.7, 0, 1.75),
-        head: vec3(0.35, 0, 11.4),
+        head: vec3(0.35, 0, 11.6),
         clewBase: vec3(2.3, 0, 2.2),
         pivotX: 7.7,
         useJibSheet: true,
+        arealDensityKgM2: 0.38,
+        sheetAnchorX: 1.2,
+        sheetAnchorY: 0.95,
+        sheetAnchorZ: 1.15,
       }),
+    ];
+
+    const buildCapsules = (): RigCapsule[] => [
+      { p0: vec3(0.6, 0, 0.9), p1: vec3(0.3, 0, 12.6), radius: 0.18 },
+      { p0: vec3(4.5, 0, 1.3), p1: vec3(7.9, 0, 1.7), radius: 0.12 },
     ];
 
     return {
@@ -407,17 +784,30 @@ export function createSailPlanForRig(rigStyle: 'frigate' | 'cutter' | 'sloop' | 
       sails,
       rigWindageArea: 3.6,
       rigWindageZ: 5.2,
-      buildSpars: (trim) => {
+      buildCapsules,
+      buildSpars: (trim, livePositions, clothTopo) => {
         const positions: number[] = [];
         const normals: number[] = [];
         const indices: number[] = [];
         const theta = -(trim.mainSheetDeg * Math.PI) / 180;
-        appendTaperedSpar(positions, normals, indices, vec3(0.6, 0, 0.9), vec3(0.3, 0, 12.2), 0.13, 0.06);
+        appendTaperedSpar(positions, normals, indices, vec3(0.6, 0, 0.9), vec3(0.3, 0, 12.6), 0.13, 0.06);
         appendTaperedSpar(positions, normals, indices, vec3(4.5, 0, 1.3), vec3(7.9, 0, 1.7), 0.09, 0.05);
-        const boomEnd = rotAroundZ(vec3(-5.1, 0, 2.25), 0.5, theta);
-        const gaffEnd = rotAroundZ(vec3(-4.2, 0, 10.5), 0.4, theta);
+
+        let boomEnd = rotAroundZ(vec3(-5.25, 0, 2.25), 0.5, theta);
+        let gaffEnd = rotAroundZ(vec3(-4.4, 0, 11.0), 0.4, theta);
+        const reefScale = 1 - 0.62 * trim.reefFrac;
+        const gaffThroat = vec3(0.4, 0, 2.15 + (7.6 - 2.15) * reefScale);
+        if (livePositions && clothTopo) {
+          const mainRange = clothTopo.sails.find((s) => s.kind === 'gaff');
+          if (mainRange) {
+            const ci = mainRange.vLeechFoot * 3;
+            const pi = mainRange.vLeechHead * 3;
+            boomEnd = vec3(livePositions[ci], livePositions[ci + 1], livePositions[ci + 2]);
+            gaffEnd = vec3(livePositions[pi], livePositions[pi + 1], livePositions[pi + 2]);
+          }
+        }
         appendTaperedSpar(positions, normals, indices, vec3(0.5, 0, 2.15), boomEnd, 0.08, 0.06);
-        appendTaperedSpar(positions, normals, indices, vec3(0.4, 0, 7.2), gaffEnd, 0.07, 0.05);
+        appendTaperedSpar(positions, normals, indices, gaffThroat, gaffEnd, 0.07, 0.05);
         return {
           positions: new Float32Array(positions),
           normals: new Float32Array(normals),
@@ -428,7 +818,7 @@ export function createSailPlanForRig(rigStyle: 'frigate' | 'cutter' | 'sloop' | 
   }
 
   if (rigStyle === 'sloop') {
-    // Modern Fin-Keel Bermudan Sloop: High-Aspect-Ratio Mainsail + Overlapping Genoa Jib
+    // Modern Fin-Keel Bermudan Sloop: High-Aspect-Ratio Mainsail (4 full battens) + 115% Genoa Jib
     const sails: SailSpec[] = [
       makeForeAftSailSpec({
         id: 'sloop_main',
@@ -440,14 +830,18 @@ export function createSailPlanForRig(rigStyle: 'frigate' | 'cutter' | 'sloop' | 
         draftPos: 0.40,
         twistRad: 0.12,
         tack: vec3(0.42, 0, 2.2),
-        head: vec3(0.25, 0, 17.2),
-        clewBase: vec3(-4.25, 0, 2.15),
+        head: vec3(0.25, 0, 17.4),
+        clewBase: vec3(-4.35, 0, 2.15),
         pivotX: 0.5,
         useJibSheet: false,
+        arealDensityKgM2: 0.36,
+        battenFracs: [0.20, 0.40, 0.60, 0.80],
+        sheetAnchorX: -4.2,
+        sheetAnchorZ: 1.15,
       }),
       makeForeAftSailSpec({
         id: 'sloop_jib',
-        name: '110% Genoa Jib',
+        name: '115% Genoa Jib',
         kind: 'jib',
         nu: 5,
         nv: 8,
@@ -455,11 +849,21 @@ export function createSailPlanForRig(rigStyle: 'frigate' | 'cutter' | 'sloop' | 
         draftPos: 0.38,
         twistRad: 0.11,
         tack: vec3(5.85, 0, 1.55),
-        head: vec3(0.32, 0, 16.6),
-        clewBase: vec3(-0.35, 0, 2.05),
+        head: vec3(0.32, 0, 16.8),
+        clewBase: vec3(-0.45, 0, 2.05),
         pivotX: 5.85,
         useJibSheet: true,
+        arealDensityKgM2: 0.34,
+        sheetAnchorX: -1.45,
+        sheetAnchorY: 1.05,
+        sheetAnchorZ: 1.2,
       }),
+    ];
+
+    const buildCapsules = (): RigCapsule[] => [
+      { p0: vec3(0.55, 0, 1.0), p1: vec3(0.25, 0, 17.7), radius: 0.16 },
+      { p0: vec3(0.45, -1.5, 7.5), p1: vec3(0.45, 1.5, 7.5), radius: 0.06 },
+      { p0: vec3(0.38, -1.1, 12.5), p1: vec3(0.38, 1.1, 12.5), radius: 0.05 },
     ];
 
     return {
@@ -467,13 +871,22 @@ export function createSailPlanForRig(rigStyle: 'frigate' | 'cutter' | 'sloop' | 
       sails,
       rigWindageArea: 3.2,
       rigWindageZ: 7.4,
-      buildSpars: (trim) => {
+      buildCapsules,
+      buildSpars: (trim, livePositions, clothTopo) => {
         const positions: number[] = [];
         const normals: number[] = [];
         const indices: number[] = [];
         const theta = -(trim.mainSheetDeg * Math.PI) / 180;
-        appendTaperedSpar(positions, normals, indices, vec3(0.55, 0, 1.0), vec3(0.25, 0, 17.5), 0.11, 0.055);
-        const boomEnd = rotAroundZ(vec3(-4.35, 0, 2.15), 0.5, theta);
+        appendTaperedSpar(positions, normals, indices, vec3(0.55, 0, 1.0), vec3(0.25, 0, 17.7), 0.11, 0.055);
+
+        let boomEnd = rotAroundZ(vec3(-4.45, 0, 2.15), 0.5, theta);
+        if (livePositions && clothTopo) {
+          const mainRange = clothTopo.sails.find((s) => s.kind === 'main');
+          if (mainRange) {
+            const ci = mainRange.vLeechFoot * 3;
+            boomEnd = vec3(livePositions[ci], livePositions[ci + 1], livePositions[ci + 2]);
+          }
+        }
         appendTaperedSpar(positions, normals, indices, vec3(0.5, 0, 2.2), boomEnd, 0.075, 0.055);
         appendTaperedSpar(positions, normals, indices, vec3(0.45, -1.5, 7.5), vec3(0.45, 1.5, 7.5), 0.035, 0.035);
         appendTaperedSpar(positions, normals, indices, vec3(0.38, -1.1, 12.5), vec3(0.38, 1.1, 12.5), 0.03, 0.03);
@@ -491,6 +904,7 @@ export function createSailPlanForRig(rigStyle: 'frigate' | 'cutter' | 'sloop' | 
     sails: [],
     rigWindageArea: 0.5,
     rigWindageZ: 0.5,
+    buildCapsules: () => [],
     buildSpars: () => ({
       positions: new Float32Array(0),
       normals: new Float32Array(0),
@@ -500,23 +914,111 @@ export function createSailPlanForRig(rigStyle: 'frigate' | 'cutter' | 'sloop' | 
 }
 
 /**
- * Evaluate the complete 3D cambered & twisted sail quad lattice mesh for the given sailplan & trim.
+ * Evaluate the smooth designed 3D cambered point on a sail at normalized (u, v) in [0..1].
+ * Used both for initial cloth placement and for extracting the intrinsic broadseamed CST rest metric!
  */
-export function buildSailMesh(plan: VesselSailPlan, trim: SailTrimState): BuiltSailMesh {
+function evalDesignedCamberedPoint(
+  sail: SailSpec,
+  corners: { luffFoot: Vec3; leechFoot: Vec3; leechHead: Vec3; luffHead: Vec3 },
+  bellyDir: Vec3,
+  u: number,
+  v: number,
+): Vec3 {
+  const pLuff = v3Lerp(corners.luffFoot, corners.luffHead, v);
+  const pLeech = v3Lerp(corners.leechFoot, corners.leechHead, v);
+  const localChord = v3Len(v3Sub(pLeech, pLuff));
+  const spanEnv = Math.sin(Math.PI * (0.12 + 0.76 * v));
+
+  const dp = sail.draftPos;
+  let camberShape: number;
+  if (u <= dp) {
+    const t = u / dp;
+    camberShape = 2 * t - t * t;
+  } else {
+    const t = (1 - u) / (1 - dp);
+    camberShape = 2 * t - t * t;
+  }
+  const offset = localChord * sail.camberRatio * camberShape * spanEnv;
+  const pBase = v3Lerp(pLuff, pLeech, u);
+  return v3Add(pBase, v3Scale(bellyDir, offset));
+}
+
+/**
+ * Recompute smooth area-weighted vertex normals in-place for a BuiltSailMesh.
+ */
+export function recomputeSailMeshNormals(mesh: BuiltSailMesh): void {
+  const { positions, indices, normals } = mesh;
+  normals.fill(0);
+  for (let t = 0; t < indices.length; t += 3) {
+    const i0 = indices[t];
+    const i1 = indices[t + 1];
+    const i2 = indices[t + 2];
+    const ax = positions[i0 * 3], ay = positions[i0 * 3 + 1], az = positions[i0 * 3 + 2];
+    const bx = positions[i1 * 3], by = positions[i1 * 3 + 1], bz = positions[i1 * 3 + 2];
+    const cx = positions[i2 * 3], cy = positions[i2 * 3 + 1], cz = positions[i2 * 3 + 2];
+    const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+    const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+    const nx = e1y * e2z - e1z * e2y;
+    const ny = e1z * e2x - e1x * e2z;
+    const nz = e1x * e2y - e1y * e2x;
+    normals[i0 * 3] += nx; normals[i0 * 3 + 1] += ny; normals[i0 * 3 + 2] += nz;
+    normals[i1 * 3] += nx; normals[i1 * 3 + 1] += ny; normals[i1 * 3 + 2] += nz;
+    normals[i2 * 3] += nx; normals[i2 * 3 + 1] += ny; normals[i2 * 3 + 2] += nz;
+  }
+  for (let i = 0; i < normals.length; i += 3) {
+    const l = Math.hypot(normals[i], normals[i + 1], normals[i + 2]);
+    if (l > 1e-8) {
+      normals[i] /= l;
+      normals[i + 1] /= l;
+      normals[i + 2] /= l;
+    } else {
+      normals[i] = 0;
+      normals[i + 1] = 1;
+      normals[i + 2] = 0;
+    }
+  }
+}
+
+/**
+ * Evaluate the complete 3D cambered & twisted sail mesh + VLM quad lattice + optional 2:1 nested
+ * XPBD cloth topology (with intrinsic broadseamed CST rest triangles, boltropes, battens, running rigging,
+ * and mast/yard collision capsules).
+ *
+ * `clothSubdiv = 1` produces the classic VLM-resolution mesh (used by rigid/analytical tests);
+ * `clothSubdiv = 2` produces a 2:1 nested fine cloth mesh coupled to the exact same coarse VLM panel lattice!
+ */
+export function buildSailMesh(
+  plan: VesselSailPlan,
+  trim: SailTrimState,
+  clothSubdiv = 1,
+): BuiltSailMesh {
+  const sub = Math.max(1, Math.min(2, Math.round(clothSubdiv)));
   const posArr: number[] = [];
+  const uvArr: number[] = [];
   const idxArr: number[] = [];
   const triToPanelArr: number[] = [];
   const panels: SailQuadPanel[] = [];
   let totalArea = 0;
 
+  // Cloth topology accumulators
+  const sailRanges: SailClothSailRange[] = [];
+  const isPinnedArr: number[] = [];
+  const vertSailArr: number[] = [];
+  const vertUArr: number[] = [];
+  const vertVArr: number[] = [];
+  const rawCstBuckets: SailClothCstTri[][] = Array.from({ length: 8 }, () => []);
+  const rawDistBuckets: SailClothDistConstraint[][] = Array.from({ length: 6 }, () => []);
+  const cables: SailClothCable[] = [];
+  const sparTracks: SailClothSpanTrack[] = [];
+
   for (let sIdx = 0; sIdx < plan.sails.length; sIdx++) {
     const sail = plan.sails[sIdx];
-    const { luffFoot, leechFoot, leechHead, luffHead } = sail.evalCorners(trim);
+    const corners = sail.evalCorners(trim);
+    const { luffFoot, leechFoot, luffHead } = corners;
     const { nu, nv } = sail;
+    const cNu = nu * sub;
+    const cNv = nv * sub;
 
-    // Reference sail normal for camber offset:
-    // - Square sails always billow FORWARD (+X component > 0)
-    // - Fore-and-aft sails billow LEEWARD (aligned with trim.camberSign along Y)
     const footVec = v3Sub(leechFoot, luffFoot);
     const luffVec = v3Sub(luffHead, luffFoot);
     const baseNormal = v3Normalize(v3Cross(footVec, luffVec));
@@ -530,47 +1032,57 @@ export function buildSailMesh(plan: VesselSailPlan, trim: SailTrimState): BuiltS
     const bellyDir = v3Scale(baseNormal, bellySign);
 
     const vertBase = posArr.length / 3;
-    const stride = nu + 1;
+    const stride = cNu + 1;
 
-    for (let iv = 0; iv <= nv; iv++) {
-      const v = iv / nv;
-      const pLuff = v3Lerp(luffFoot, luffHead, v);
-      const pLeech = v3Lerp(leechFoot, leechHead, v);
-      const localChord = v3Len(v3Sub(pLeech, pLuff));
-
-      // Parabolic-like NACA-style camber profile peaking at draftPos (0 at luff & leech!)
-      // Plus subtle spanwise taper near extreme foot/head for realistic sail belly
-      const spanEnv = Math.sin(Math.PI * (0.12 + 0.76 * v));
-
-      for (let iu = 0; iu <= nu; iu++) {
-        const u = iu / nu;
-        const pBase = v3Lerp(pLuff, pLeech, u);
-
-        // Asymmetric airfoil camber curve peaking at u = draftPos
-        let camberShape: number;
-        const dp = sail.draftPos;
-        if (u <= dp) {
-          const t = u / dp;
-          camberShape = 2 * t - t * t;
-        } else {
-          const t = (1 - u) / (1 - dp);
-          camberShape = 2 * t - t * t;
-        }
-        const offset = localChord * sail.camberRatio * camberShape * spanEnv;
-        const p = v3Add(pBase, v3Scale(bellyDir, offset));
+    // 1. Build fine-grid vertices (cNu+1) x (cNv+1)
+    for (let iv = 0; iv <= cNv; iv++) {
+      const v = iv / cNv;
+      for (let iu = 0; iu <= cNu; iu++) {
+        const u = iu / cNu;
+        const p = evalDesignedCamberedPoint(sail, corners, bellyDir, u, v);
         posArr.push(p.x, p.y, p.z);
+        uvArr.push(u, v);
+        vertSailArr.push(sIdx);
+        vertUArr.push(u);
+        vertVArr.push(v);
+
+        // Physical pinning rules by sail archetype:
+        // - Square sail: head (iv == cNv) pinned along the braced upper yard; foot/luff/leech FREE (sheets on lower corners!)
+        // - Bermudan main / Jib: luff (iu == 0) pinned along mast or forestay; foot/leech FREE (boom/sheets on clew!)
+        // - Gaff sail: luff (iu == 0) pinned along mast; gaff head tracked dynamically via sparTrack from throat to peak!
+        let pinned = 0;
+        if (sail.kind === 'square') {
+          if (iv === cNv) pinned = 1;
+        } else {
+          if (iu === 0) pinned = 1;
+        }
+        isPinnedArr.push(pinned);
       }
     }
 
+    const vAt = (iu: number, iv: number) => vertBase + iv * stride + iu;
+    const pAt = (idx: number): Vec3 => vec3(posArr[idx * 3], posArr[idx * 3 + 1], posArr[idx * 3 + 2]);
+
+    // 2. Build coarse VLM quad panels (nu x nv) with exact references to 4 corner & 5 interior fine cloth vertices
     const panelBase = panels.length;
     for (let iv = 0; iv < nv; iv++) {
       for (let iu = 0; iu < nu; iu++) {
-        const v00 = vertBase + iv * stride + iu;
-        const v10 = vertBase + iv * stride + (iu + 1);
-        const v11 = vertBase + (iv + 1) * stride + (iu + 1);
-        const v01 = vertBase + (iv + 1) * stride + iu;
+        const u0 = iu * sub;
+        const u1 = (iu + 1) * sub;
+        const v0 = iv * sub;
+        const v1 = (iv + 1) * sub;
 
-        const pIdx = panels.length;
+        const v00 = vAt(u0, v0);
+        const v10 = vAt(u1, v0);
+        const v11 = vAt(u1, v1);
+        const v01 = vAt(u0, v1);
+
+        const vMidFoot = sub === 2 ? vAt(u0 + 1, v0) : -1;
+        const vMidLeech = sub === 2 ? vAt(u1, v0 + 1) : -1;
+        const vMidHead = sub === 2 ? vAt(u0 + 1, v1) : -1;
+        const vMidLuff = sub === 2 ? vAt(u0, v0 + 1) : -1;
+        const vCenter = sub === 2 ? vAt(u0 + 1, v0 + 1) : -1;
+
         const upstreamPanel = iu > 0 ? panelBase + iv * nu + (iu - 1) : -1;
         panels.push({
           sailIndex: sIdx,
@@ -582,64 +1094,357 @@ export function buildSailMesh(plan: VesselSailPlan, trim: SailTrimState): BuiltS
           v10,
           v11,
           v01,
+          vMidFoot,
+          vMidLeech,
+          vMidHead,
+          vMidLuff,
+          vCenter,
           upstreamPanel,
           isTrailingEdge: iu === nu - 1,
+          isSquare: sail.kind === 'square',
         });
-
-        // Two triangles for rendering this quad
-        idxArr.push(v00, v10, v11, v00, v11, v01);
-        triToPanelArr.push(pIdx, pIdx);
-
-        // Accumulate area
-        const p00 = vec3(posArr[v00 * 3], posArr[v00 * 3 + 1], posArr[v00 * 3 + 2]);
-        const p10 = vec3(posArr[v10 * 3], posArr[v10 * 3 + 1], posArr[v10 * 3 + 2]);
-        const p11 = vec3(posArr[v11 * 3], posArr[v11 * 3 + 1], posArr[v11 * 3 + 2]);
-        const p01 = vec3(posArr[v01 * 3], posArr[v01 * 3 + 1], posArr[v01 * 3 + 2]);
-        totalArea +=
-          0.5 * v3Len(v3Cross(v3Sub(p10, p00), v3Sub(p11, p00))) +
-          0.5 * v3Len(v3Cross(v3Sub(p11, p00), v3Sub(p01, p00)));
       }
     }
+
+    // 3. Build fine render triangles + 8-color intrinsic broadseamed CST membrane constraints
+    let sailArea = 0;
+    // Physical woven sailcloth membrane compliance (1 / (E * t)):
+    // Heavy frigate flax canvas: E*t ~ 1.4e5 N/m -> alpha ~ 7e-6 m^2/N; Dacron: E*t ~ 2.2e5 N/m -> alpha ~ 4.5e-6 m^2/N
+    const stretchComp = sail.kind === 'square' ? 6.5e-6 : 4.2e-6;
+    const shearComp = stretchComp * 6.0; // Bias weave is ~6x more compliant in shear -> authentic diagonal wrinkling!
+
+    const addCstTri = (i0: number, i1: number, i2: number, color: number): void => {
+      const a = pAt(i0);
+      const b = pAt(i1);
+      const c = pAt(i2);
+      const e1 = v3Sub(b, a);
+      const e2 = v3Sub(c, a);
+      const cr = v3Cross(e1, e2);
+      const area2 = v3Len(cr);
+      if (area2 < 1e-7) return;
+      const area = 0.5 * area2;
+      sailArea += area;
+
+      // Local orthonormal material basis in triangle's designed 3D cambered tangent plane:
+      // Align material axis-1 along chord/warp (u) and axis-2 orthogonal in tangent plane (weft v)
+      const nTri = v3Scale(cr, 1 / area2);
+      const uDir = v3Normalize(e1);
+      const vDir = v3Cross(nTri, uDir);
+
+      // 2x2 rest edge matrix Dm = [x10.u  x20.u; x10.v  x20.v]
+      const m00 = v3Dot(e1, uDir);
+      const m10 = v3Dot(e1, vDir);
+      const m01 = v3Dot(e2, uDir);
+      const m11 = v3Dot(e2, vDir);
+      const det = m00 * m11 - m01 * m10;
+      if (Math.abs(det) < 1e-8) return;
+      const invDet = 1 / det;
+
+      rawCstBuckets[color].push({
+        i0,
+        i1,
+        i2,
+        invDm00: m11 * invDet,
+        invDm01: -m01 * invDet,
+        invDm10: -m10 * invDet,
+        invDm11: m00 * invDet,
+        restArea: area,
+        stretchCompliance: stretchComp,
+        shearCompliance: shearComp,
+        color,
+      });
+    };
+
+    for (let iv = 0; iv < cNv; iv++) {
+      for (let iu = 0; iu < cNu; iu++) {
+        const q00 = vAt(iu, iv);
+        const q10 = vAt(iu + 1, iv);
+        const q11 = vAt(iu + 1, iv + 1);
+        const q01 = vAt(iu, iv + 1);
+
+        const parentP = panelBase + Math.floor(iv / sub) * nu + Math.floor(iu / sub);
+        idxArr.push(q00, q10, q11, q00, q11, q01);
+        triToPanelArr.push(parentP, parentP);
+
+        // 8-color vertex-disjoint coloring on a 2x2 quad tiling:
+        // blockColor in [0..3] ensures no two quads of the same color share ANY vertex;
+        // tri 0 uses blockColor*2, tri 1 uses blockColor*2 + 1!
+        const blockColor = ((iu & 1) | ((iv & 1) << 1));
+        addCstTri(q00, q10, q11, blockColor * 2);
+        addCstTri(q00, q11, q01, blockColor * 2 + 1);
+      }
+    }
+    totalArea += sailArea;
+
+    // 4. Build 4-color boltrope edge constraints + 2-hop bending & batten constraints
+    const battenRows = new Set<number>();
+    if (sail.battenFracs) {
+      for (const bf of sail.battenFracs) {
+        const row = Math.max(1, Math.min(cNv - 1, Math.round(bf * cNv)));
+        battenRows.add(row);
+      }
+    }
+
+    const addDist = (i0: number, i1: number, compliance: number, unilateral: number, color: number): void => {
+      // Skip if both endpoints are pinned
+      if (isPinnedArr[i0] && isPinnedArr[i1]) return;
+      const len = v3Len(v3Sub(pAt(i1), pAt(i0)));
+      if (len < 1e-4) return;
+      rawDistBuckets[color].push({ i0, i1, restLen: len, compliance, unilateral, color });
+    };
+
+    // 4a. Perimeter boltropes (stiff tension-only wire/hemp edges along luff, leech, foot, head)
+    const boltropeComp = 1.2e-6;
+    for (let iu = 0; iu < cNu; iu++) {
+      // Foot boltrope (iv = 0) & Head boltrope (iv = cNv)
+      addDist(vAt(iu, 0), vAt(iu + 1, 0), boltropeComp, 1, iu & 1);
+      addDist(vAt(iu, cNv), vAt(iu + 1, cNv), boltropeComp, 1, iu & 1);
+    }
+    for (let iv = 0; iv < cNv; iv++) {
+      // Luff boltrope (iu = 0) & Leech boltrope (iu = cNu)
+      addDist(vAt(0, iv), vAt(0, iv + 1), boltropeComp, 1, 2 + (iv & 1));
+      addDist(vAt(cNu, iv), vAt(cNu, iv + 1), boltropeComp, 1, 2 + (iv & 1));
+    }
+
+    // 4b. 2-hop bending & batten constraints (stride-2 edges partitioned cleanly into 4 disjoint colors!)
+    // Horizontal 2-hop (iu <-> iu+2): group by Math.floor(iu / 2) & 1 -> colors 0, 1!
+    // Wait: (0,2) and (1,3) don't share vertices, (0,2) and (2,4) DO share vertex 2!
+    // Partitioning by `(iu >> 1) & 1`: even pairs (0,2),(1,3),(4,6),(5,7)... have ZERO shared vertices!
+    for (let iv = 0; iv <= cNv; iv++) {
+      const isBatten = battenRows.has(iv);
+      // Stiff fiberglass/wood battens keep airfoil arch; regular canvas bends softly so it wrinkles naturally
+      const bendComp = isBatten ? 3.0e-5 : 1.6e-3;
+      const uni = isBatten ? 0 : 1; // Battens resist both inward & outward bending; canvas resists over-creasing softly
+      for (let iu = 0; iu + 2 <= cNu; iu++) {
+        addDist(vAt(iu, iv), vAt(iu + 2, iv), bendComp, uni, (iu >> 1) & 1);
+      }
+    }
+    // Vertical 2-hop (iv <-> iv+2): soft spanwise crease smoothing (colors 2, 3)
+    for (let iu = 0; iu <= cNu; iu++) {
+      for (let iv = 0; iv + 2 <= cNv; iv++) {
+        addDist(vAt(iu, iv), vAt(iu, iv + 2), 2.2e-3, 1, 2 + ((iv >> 1) & 1));
+      }
+    }
+
+    // 4c. Long-Range Attachment (LRA) unilateral tethers from pinned rig edges (colors 4 & 5, 100% race-free!):
+    //     Eliminates XPBD multi-vertex chain sag while staying strictly unilateral (zero resistance when luffing/tacking!).
+    const lraComp = 2.0e-6;
+    if (sail.kind === 'square') {
+      // Color 4: vertical tether from pinned upper yard (iu, cNv) directly down to every free cloth node (iu, iv)
+      for (let iv = 0; iv < cNv; iv++) {
+        for (let iu = 0; iu <= cNu; iu++) {
+          const iPin = vAt(iu, cNv);
+          const iFree = vAt(iu, iv);
+          const dLen = v3Len(v3Sub(pAt(iFree), pAt(iPin))) * 1.008;
+          if (dLen > 1e-4) {
+            rawDistBuckets[4].push({ i0: iPin, i1: iFree, restLen: dLen, compliance: lraComp, unilateral: 1, color: 4 });
+          }
+        }
+      }
+      // Color 5: diagonal tether from pinned port/stbd yardarms to opposite lower corners to prevent lateral collapse
+      const dDiagA = v3Len(v3Sub(pAt(vAt(cNu, 0)), pAt(vAt(0, cNv)))) * 1.015;
+      const dDiagB = v3Len(v3Sub(pAt(vAt(0, 0)), pAt(vAt(cNu, cNv)))) * 1.015;
+      rawDistBuckets[5].push({ i0: vAt(0, cNv), i1: vAt(cNu, 0), restLen: dDiagA, compliance: lraComp, unilateral: 1, color: 5 });
+      rawDistBuckets[5].push({ i0: vAt(cNu, cNv), i1: vAt(0, 0), restLen: dDiagB, compliance: lraComp, unilateral: 1, color: 5 });
+    } else {
+      // Fore-and-aft (Bermudan main, Gaff, Jib):
+      // Color 4: chordwise LRA tether from pinned mast/forestay luff (0, iv) to every free node (iu, iv)
+      //          -> enforces exact designed broadseam camber depth without 12-segment chain ballooning!
+      for (let iv = 0; iv <= cNv; iv++) {
+        const iPin = vAt(0, iv);
+        for (let iu = 1; iu <= cNu; iu++) {
+          const iFree = vAt(iu, iv);
+          // Slight 1.2% margin lets natural wind billow & broadseam camber breathe freely while stopping runaway sag
+          const dLen = v3Len(v3Sub(pAt(iFree), pAt(iPin))) * 1.012;
+          if (dLen > 1e-4) {
+            rawDistBuckets[4].push({ i0: iPin, i1: iFree, restLen: dLen, compliance: lraComp, unilateral: 1, color: 4 });
+          }
+        }
+      }
+      // Color 5: leech LRA tether from pinned masthead/throat (0, cNv) to every leech vertex (cNu, iv)
+      //          -> eliminates runaway 20-segment leech twist on tall Bermudan mainsails & genoas!
+      const iHead = vAt(0, cNv);
+      for (let iv = 0; iv < cNv; iv++) {
+        const iLeech = vAt(cNu, iv);
+        const dLen = v3Len(v3Sub(pAt(iLeech), pAt(iHead))) * 1.006;
+        if (dLen > 1e-4) {
+          rawDistBuckets[5].push({ i0: iHead, i1: iLeech, restLen: dLen, compliance: lraComp, unilateral: 1, color: 5 });
+        }
+      }
+    }
+
+    // 5. Running-rigging cables for free sail corners (sheets, tacks, clewlines, boom & gaff spars)
+    const cornerMap = {
+      luffFoot: vAt(0, 0),
+      leechFoot: vAt(cNu, 0),
+      leechHead: vAt(cNu, cNv),
+      luffHead: vAt(0, cNv),
+    } as const;
+
+    if (sail.evalRigging) {
+      const rig = sail.evalRigging(trim);
+      for (const c of rig.cables) {
+        cables.push({
+          vertIdx: cornerMap[c.corner],
+          sailIndex: sIdx,
+          corner: c.corner,
+          anchor: { ...c.anchor },
+          restLen: c.restLen,
+          bilateral: !!c.bilateral,
+          compliance: c.compliance ?? 2e-6,
+        });
+      }
+    }
+
+    // 6. Intermediate spar tracks:
+    //    - Gaff sail head (iv = cNv) rides smoothly along the rigid wooden gaff spar between throat & peak!
+    //    - Bermudan/Gaff mainsail foot (iv = 0) stays within loose-foot shelf sag above the boom!
+    if (sail.kind === 'gaff') {
+      const headVerts: number[] = [];
+      for (let iu = 1; iu < cNu; iu++) headVerts.push(vAt(iu, cNv));
+      sparTracks.push({
+        sailIndex: sIdx,
+        vertIndices: headVerts,
+        startVert: cornerMap.luffHead,
+        endVert: cornerMap.leechHead,
+        looseMaxSag: 0.0, // Rigidly lashed to gaff spar
+      });
+    }
+    if (sail.kind === 'main' || sail.kind === 'gaff') {
+      const footVerts: number[] = [];
+      for (let iu = 1; iu < cNu; iu++) footVerts.push(vAt(iu, 0));
+      const footLen = v3Len(v3Sub(leechFoot, luffFoot));
+      sparTracks.push({
+        sailIndex: sIdx,
+        vertIndices: footVerts,
+        startVert: cornerMap.luffFoot,
+        endVert: cornerMap.leechFoot,
+        looseMaxSag: Math.max(0.14, footLen * 0.065), // Loose-footed shelf camber with brisk two-way boom coupling!
+      });
+    }
+
+    sailRanges.push({
+      sailIndex: sIdx,
+      kind: sail.kind,
+      vertStart: vertBase,
+      vertCount: (cNu + 1) * (cNv + 1),
+      cNu,
+      cNv,
+      vLuffFoot: cornerMap.luffFoot,
+      vLeechFoot: cornerMap.leechFoot,
+      vLeechHead: cornerMap.leechHead,
+      vLuffHead: cornerMap.luffHead,
+      charLength: Math.sqrt(Math.max(0.5, sailArea)),
+      arealDensity: sail.arealDensityKgM2 ?? 0.45,
+    });
   }
 
   const positions = new Float32Array(posArr);
   const indices = new Uint32Array(idxArr);
   const normals = new Float32Array(positions.length);
+  const vertCount = positions.length / 3;
 
-  for (let t = 0; t < indices.length; t += 3) {
-    const i0 = indices[t], i1 = indices[t + 1], i2 = indices[t + 2];
-    const p0 = vec3(positions[i0 * 3], positions[i0 * 3 + 1], positions[i0 * 3 + 2]);
-    const p1 = vec3(positions[i1 * 3], positions[i1 * 3 + 1], positions[i1 * 3 + 2]);
-    const p2 = vec3(positions[i2 * 3], positions[i2 * 3 + 1], positions[i2 * 3 + 2]);
-    const c = v3Cross(v3Sub(p1, p0), v3Sub(p2, p0));
-    for (const id of [i0, i1, i2]) {
-      normals[id * 3] += c.x;
-      normals[id * 3 + 1] += c.y;
-      normals[id * 3 + 2] += c.z;
+  // Flatten colored constraint arrays with exact offsets for parallel WGSL dispatch
+  const cstTris: SailClothCstTri[] = [];
+  const cstColorOffsets: number[] = [0];
+  for (let c = 0; c < 8; c++) {
+    for (const tri of rawCstBuckets[c]) cstTris.push(tri);
+    cstColorOffsets.push(cstTris.length);
+  }
+  const distConstraints: SailClothDistConstraint[] = [];
+  const distColorOffsets: number[] = [0];
+  for (let c = 0; c < 6; c++) {
+    for (const dc of rawDistBuckets[c]) distConstraints.push(dc);
+    distColorOffsets.push(distConstraints.length);
+  }
+
+  // Compute lumped per-vertex surface area, cloth mass, and analytical air added mass
+  const vertArea = new Float32Array(vertCount);
+  for (const tri of cstTris) {
+    const a3 = tri.restArea / 3;
+    vertArea[tri.i0] += a3;
+    vertArea[tri.i1] += a3;
+    vertArea[tri.i2] += a3;
+  }
+
+  const invMass = new Float32Array(vertCount);
+  const addedMass = new Float32Array(vertCount);
+  const isPinned = new Uint8Array(isPinnedArr);
+  const vertSailIdx = new Uint16Array(vertSailArr);
+  const AIR_RHO = 1.225;
+
+  for (let i = 0; i < vertCount; i++) {
+    const sr = sailRanges[vertSailIdx[i]];
+    const area = Math.max(0.02, vertArea[i]);
+    let clothMass = Math.max(0.05, area * sr.arealDensity);
+    // Include realistic hardware / spar-end inertia at rigged clew/peak corners
+    // (boom end + sheet block on main/gaff, gaff peak, jib clew shackle, square clew blocks)
+    if (!isPinned[i]) {
+      const isLarge = sr.charLength > 6.5;
+      if ((sr.kind === 'main' || sr.kind === 'gaff') && i === sr.vLeechFoot) {
+        clothMass += isLarge ? 12.0 : 2.2;
+      } else if (sr.kind === 'gaff' && i === sr.vLeechHead) {
+        clothMass += isLarge ? 8.0 : 1.4;
+      } else if (sr.kind === 'jib' && i === sr.vLeechFoot) {
+        clothMass += isLarge ? 2.5 : 0.5;
+      } else if (sr.kind === 'square' && (i === sr.vLuffFoot || i === sr.vLeechFoot)) {
+        clothMass += 2.8;
+      }
     }
-  }
-  for (let i = 0; i < positions.length; i += 3) {
-    const n = v3Normalize(vec3(normals[i], normals[i + 1], normals[i + 2]));
-    normals[i] = n.x;
-    normals[i + 1] = n.y;
-    normals[i + 2] = n.z;
+    invMass[i] = isPinned[i] ? 0.0 : 1.0 / clothMass;
+    // Thin-membrane analytical normal air added mass: strong stabilization on thin interior cloth
+    // (rock-solid in 35 kt gales) with light added mass on rigged clew/peak hardware for crisp boom swing!
+    const isRigCorner =
+      ((sr.kind === 'main' || sr.kind === 'gaff') && i === sr.vLeechFoot) ||
+      (sr.kind === 'gaff' && i === sr.vLeechHead) ||
+      (sr.kind === 'jib' && i === sr.vLeechFoot);
+    addedMass[i] = (isRigCorner ? 0.14 : 0.55) * AIR_RHO * Math.min(sr.charLength, 6.0) * area;
   }
 
-  return {
+  const clothTopology: SailClothTopology = {
+    vertCount,
+    clothSubdiv: sub,
+    sails: sailRanges,
+    invMass,
+    vertArea,
+    addedMass,
+    isPinned,
+    vertSailIdx,
+    vertU: new Float32Array(vertUArr),
+    vertV: new Float32Array(vertVArr),
+    cstTris,
+    cstColorOffsets,
+    distConstraints,
+    distColorOffsets,
+    cables,
+    sparTracks,
+    capsules: plan.buildCapsules ? plan.buildCapsules(trim) : [],
+  };
+
+  const mesh: BuiltSailMesh = {
     positions,
     normals,
+    velocities: new Float32Array(positions.length),
     indices,
     triToPanel: new Uint32Array(triToPanelArr),
+    uvs: new Float32Array(uvArr),
     panels,
     totalArea,
     rigWindageArea: plan.rigWindageArea,
     rigWindageZ: plan.rigWindageZ,
+    clothSubdiv: sub,
+    clothTopology,
   };
+
+  recomputeSailMeshNormals(mesh);
+  return mesh;
 }
 
 /**
  * Compute optimal realistic sail trim (yard brace, main sheet, jib sheet, belly sign)
  * for any apparent wind angle (AWA in radians: 0 = head-to-wind, +pi/2 = wind from Port (+Y), -pi/2 = wind from Stbd (-Y)).
+ *
+ * Calibrated for peak attached lifting efficiency across close-hauled, reaching, and running!
  */
 export function computeAutoSailTrim(
   awaRad: number,
@@ -653,20 +1458,36 @@ export function computeAutoSailTrim(
   const leeSign = awaRad >= 0 ? -1 : 1; // leeward side sign in Y (+1 = Port, -1 = Stbd)
 
   // Fore-and-aft main & jib sheet easing schedule vs AWA:
-  //   Close-hauled (AWA ~ 25..40 deg): main 6..12 deg, jib 10..15 deg
-  //   Beam reach (AWA ~ 90 deg): main ~38 deg, jib ~40 deg
-  //   Dead run (AWA ~ 180 deg): main ~78 deg, jib ~68 deg
-  const mainMag = Math.max(5, Math.min(78, (absAwaDeg - 20) * 0.52));
-  const jibMag = Math.max(8, Math.min(68, (absAwaDeg - 16) * 0.48));
+  //   Close-hauled (AWA ~ 28..42 deg): main sheeted tight (6..10 deg) so Genoa downwash doesn't backwind the luff;
+  //                                    jib sheeted to 10..15 deg.
+  //   Beam reach (AWA ~ 75..90 deg):   main eased ~48..58 deg, jib ~44..54 deg (attached lift!).
+  //   Broad reach (AWA ~ 130 deg):     main ~72 deg, jib ~62 deg.
+  //   Dead run (AWA ~ 180 deg):        main ~80 deg, jib ~68 deg.
+  const mainMag =
+    absAwaDeg <= 44
+      ? Math.max(5, 5 + (absAwaDeg - 26) * 0.28)
+      : Math.max(10, Math.min(80, 10 + (absAwaDeg - 44) * 0.92));
+  const jibMag =
+    absAwaDeg <= 44
+      ? Math.max(9, 9 + (absAwaDeg - 24) * 0.30)
+      : Math.max(15, Math.min(68, 15 + (absAwaDeg - 44) * 0.78));
 
-  // Square-rig yard bracing schedule (yards can brace up to ~52 deg sharp!):
-  //   Dead run (180 deg): yards square (0 deg)
-  //   Beam reach (90 deg): yards braced ~34 deg (port yardarm forward when wind from port, awaRad > 0)
-  //   Close-hauled (55 deg): yards braced sharp (~52 deg)
-  const braceMag = Math.max(0, Math.min(52, (175 - absAwaDeg) * 0.50));
+  // Authentic square-rig yard bracing schedule (maintains ~18..22 deg AoA on reaching & close-hauled!):
+  //   Dead run (AWA = 180 deg): yards square (0 deg)
+  //   Broad reach (AWA = 135 deg): yards braced ~14 deg
+  //   Beam reach (AWA = 90 deg -> 75 deg at speed): yards braced 24..36 deg (NOT 49 deg stall!)
+  //   Close-hauled (AWA <= 58 deg): yards braced sharp up against lee shrouds (~52 deg)
+  let braceMag: number;
+  if (absAwaDeg <= 115) {
+    // Keep yard angle ~20 deg off apparent wind (yard points at 90 - brace from bow -> AoA = AWA - (90 - brace))
+    braceMag = Math.max(0, Math.min(52, 110 - absAwaDeg));
+  } else {
+    // Smoothly square the yards from 115 deg (brace ~0..18) to 180 deg (0 deg)
+    const t = Math.max(0, Math.min(1, (180 - absAwaDeg) / 65));
+    braceMag = 16 * t * t;
+  }
   const yardBraceDeg = (awaRad >= 0 ? 1 : -1) * braceMag;
 
-  // Fore-and-aft sail belly bows leeward (+leeSign in Y); square sails auto-billow forward (+X)
   const camberSign = leeSign;
   void rigStyle;
 

@@ -7,9 +7,9 @@ This document is the technical blueprint for **WindSim** (`c:\Users\mjmrp\windsi
 ## 1. Core Constraints & Design Decisions
 
 - **Tech Stack:** TypeScript + Vite + Vitest + raw WebGPU (`WGSL`). **Zero external runtime dependencies** (only devDependencies: `vite`, `typescript`, `vitest`, `@webgpu/types`).
-- **Numeric Precision:** `float32` on GPU (`WGSL` compute shaders), paired with CPU reference solvers validated by Vitest analytical/naval benchmarks and live in-app 3-solver CPU-vs-GPU parity checks.
+- **Numeric Precision:** `float32` on GPU (`WGSL` compute shaders), paired with CPU reference solvers validated by Vitest analytical/naval benchmarks and live in-app 4-solver CPU-vs-GPU parity checks.
 - **Vessel Scope:** Arbitrary displacement sailing vessels (from Age-of-Sail square-rigged timber-bar-keel ships to modern fin-keel sloops). Twin-canting hydrofoiling racers are out of scope.
-- **Interactive Performance:** All 4 coupled physics passes run in WebGPU at **~60 FPS (`14–16 ms/frame`)** on desktop GPUs.
+- **Interactive Performance:** All 5 coupled physics passes (Hydrostatics, Kelvin Wake, 3D BEM, 3D UVLM, and 10-substep XPBD Cloth FSI) run in WebGPU at **~53–60 FPS (`16–19.5 ms/frame`)** on desktop GPUs.
 
 ---
 
@@ -29,8 +29,8 @@ Everything in WindSim uses a **right-handed Z-up** frame:
 | **True Wind Dir (`trueWindFromRad`)** | Angle wind blows **FROM** in world XY (`0` = from `+X` headwind, `+90°` = from `+Y` Port beam, `180°` = from `-X` dead run). Wind velocity vector points **TOWARD** `(-cos, -sin, 0)`. |
 | **Apparent Wind Angle (`awaRad`)** | Relative to ship bow: `0` = dead ahead, `+π/2` = from Port, `-π/2` = from Starboard. Computed as `atan2(-dot(aw, portW), -dot(aw, fwdW))`. |
 | **Rudder Angle (`rudderDeg`)** | Positive swings rudder trailing edge toward **Port** (`+Y`), generating starboard lateral force at stern → positive yaw torque → turns bow to **Port** (`A`/`←` increases `rudderDeg`). |
-| **Square-Rig Yard Brace (`yardBraceDeg`)** | Positive braces the **Port** yardarm forward (`+X`) for wind from Port (`awaRad > 0`). Square sails always billow forward (`+X`). |
-| **Fore-and-Aft Sheets (`mainSheetDeg`, `jibSheetDeg`)** | Boom/clew deflection angle from centerline: negative swings boom/clew to **Starboard** (`-Y`) for wind from Port (`awaRad > 0`). |
+| **Square-Rig Yard Brace (`yardBraceDeg`)** | Positive braces the **Port** yardarm forward (`+X`) for wind from Port (`awaRad > 0`). Square sails always billow forward (`+X`); cloth indexing stays continuously Port (`u = 0`) to Starboard (`u = 1`) across tacks. |
+| **Fore-and-Aft Sheet Ease (`mainSheetDeg`, `jibSheetDeg`)** | Internally signed by leeward tack (`leeSign = -1` Starboard for wind from Port, `+1` Port for wind from Starboard). In the HUD, fore-and-aft sliders expose physical unsigned ease: **`Main Sheet (Max Boom)`** (`0°` Center → `80°` Ease) and **`Jib Sheet (Ease)`** (`8°` Tight → `75°` Ease), with ±5° head-to-wind leeward hysteresis when manual. |
 
 ---
 
@@ -46,17 +46,18 @@ Everything in WindSim uses a **right-handed Z-up** frame:
 - `src/geometry/mesh.ts` — `HullMesh` representation (positions, normals, indices, triangle areas, edge manifold topology, dihedral sharp-edge tagging `> 32°`, `smoothNeighbors` 1-ring array with sharp edges masked out), watertight validator (`validateWatertightMesh`), mesh merging (`mergeHullMeshes`, `mergeHullMeshesWithRanges`), and live 3D rudder articulation (`applyRudderDeflection`).
 - `src/geometry/hullPresets.ts` — Mirror-symmetric lofting (`loftClosedRings`), NACA 0012 foil generator (`generateNaca0012FoilMesh`), analytical validation box (`generateBoxMesh`), and the 4 vessel presets (`frigate`, `cutter`, `sloop`, `wigley`) with default `MassItem[]` payloads and `RudderArticulation` metadata.
 - `src/geometry/rigGeometry.ts` — Legacy/helper procedural mast & spar cylinder builders used by the rig system.
-- `src/geometry/sailplan.ts` — Parametric 3D sailplan definitions & articulated spar builders for `frigate` (9 sails, 152 VLM panels), `cutter` (3 sails), and `sloop` (2 sails, 100 VLM panels); `buildSailMesh()` builds double-sided quad meshes with camber/twist/reefing and panel topology (`upstreamPanel`, `isTrailingEdge`, `sailIndex`); `computeAutoSailTrim()` computes realistic trim from `awaRad`.
+- `src/geometry/sailplan.ts` — Parametric 3D sailplan definitions & articulated spar builders for `frigate` (12 sails, `~1,246 m²`, 168 VLM panels, 862 fine cloth vertices), `cutter` (3 sails), and `sloop` (2 sails, 100 VLM panels, 460 fine cloth vertices); `buildSailMesh()` builds a 2:1 nested fine-cloth / coarse-VLM mesh with full `SailClothTopology` (8-color graph-colored CST continuum triangles with intrinsic broadseamed rest metric, 6-color boltrope/batten/bending/unilateral LRA constraints, unilateral running-rigging cables, spar tracks, corner hardware masses, and mast/bowsprit collision capsules); `buildSpars()` dynamically tracks live deformed boom/gaff clew & peak vertices; `computeAutoSailTrim()` computes attached trim from `awaRad`.
 
 ### Physics Solvers (`src/physics/`)
 - `src/physics/mass.ts` — Arbitrary 3D cuboid mass item composition (`computeMassProperties`) via parallel-axis theorem into total mass, `cgLocal`, `inertiaBody`, and `invInertiaBody`.
 - `src/physics/rigidBody.ts` — `RigidBodyState`, `stepRigidBody` (exact symplectic Euler for unit tests), `stepRigidBodyStabilized` (production coupled-solver integrator with opposing-damping overshoot protection, acceleration/speed caps, and finite guards), `remapStateForNewMassProps`, `isFiniteVec3`, `isFiniteRigidBody`.
 - `src/physics/waterSurface.ts` — 4-component Gerstner/linear ambient ocean swell (`evalWaterHeight`, `evalWaterVelocity`).
 - `src/physics/stability.ts` — Quasi-static naval stability analyzer (`computeStabilityCurve`) computing equilibrium sinkage `z`, metacentric height $GM_0$, max righting arm $GZ_{\max}$, vanishing angle (AVS, scanned up to `160°`), and $GZ(\phi)$ curve.
-- `src/physics/hydrostaticsCpu.ts` / `hydrostatics.wgsl` / `hydrostaticsGpu.ts` — Exact waterplane-clipped-triangle 3D hydrostatic pressure & buoyancy centroid integration, ITTC-57 viscous friction (`computeITTC57FrictionCoeff`), form damping, and zero-copy 3-depth-band Kelvin wake pressure gather. Exposes `triMetricsBuffer` (`vec4(subFrac, meanPressurePa, dragMag, 0)` per triangle).
+- `src/physics/hydrostaticsCpu.ts` / `hydrostatics.wgsl` / `hydrostaticsGpu.ts` — Exact waterplane-clipped-triangle 3D hydrostatic pressure & buoyancy centroid integration, ITTC-57 viscous friction (`computeITTC57FrictionCoeff`) decomposed into longitudinal vs. cross-flow bilge-eddy damping, longitudinal vs. cross-flow normal form damping, and zero-copy 3-depth-band Kelvin wake pressure gather. Exposes `triMetricsBuffer` (`vec4(subFrac, meanPressurePa, dragMag, 0)` per triangle).
 - `src/physics/kelvinWakeCpu.ts` / `kelvinWake.wgsl` / `kelvinWakeGpu.ts` — `128×128` 2D spectral deep-water Kelvin wake solver. Scatters hull triangle volume fluxes into 3 depth bands (via clamped `i32` fixed-point atomics on GPU), executes in-workgroup 128-point radix-2 FFTs, steps exact deep-water dispersion ($\omega = \sqrt{g|k|}$), applies ship-centered toroidal sponge absorption, and writes physical depth-attenuated elevations into `etaBandsBuffer` (`vec4(band0, band1, band2, surface)`).
-- `src/physics/panelHydroCpu.ts` / `panelHydro.wgsl` / `panelHydroGpu.ts` — Unified 3D Morino Source–Doublet Panel Method with free-surface mirror image across `z = waterZ`, automatic vertical trailing-edge Kutta wake detection & doublet folding, sharp-edge cross-flow separation drag (for timber bar keels and chines), Trefftz-plane induced-drag floor, and Diagonal-Preconditioned BiCGSTAB (CPU & GPU). Exposes zero-copy `triCpBuffer` (`f32` per mesh triangle).
-- `src/physics/aeroVlmCpu.ts` / `aeroVlm.wgsl` / `aeroVlmGpu.ts` — 3D Vortex-Ring Lattice (Pistolesi 1/4–3/4 chord) with sea-surface mirror image across `z = 0`, power-law wind shear ($\alpha = 0.14$), multi-mast downwind wind shadow, GPU/CPU Preconditioned BiCGSTAB, Kutta–Joukowski force with local induced velocity (exact 3D induced drag), Kirchhoff post-stall & downwind bluff-body separation blend (`Cd_90 = 1.38`), cloth skin friction (`Cf = 0.014`), and mast/spar parasitic windage. Exposes zero-copy `panelCpBuffer` (`f32` per sail panel).
+- `src/physics/panelHydroCpu.ts` / `panelHydro.wgsl` / `panelHydroGpu.ts` — Unified 3D Morino Source–Doublet Panel Method with free-surface mirror image across `z = waterZ`, automatic vertical trailing-edge Kutta wake detection & doublet folding, exact d'Alembert / Trefftz-plane longitudinal potential drag projection, bow-stagnation-guarded sharp-edge cross-flow separation drag (for timber bar keels and chines), and Diagonal-Preconditioned BiCGSTAB (CPU & GPU). Exposes zero-copy `triCpBuffer` (`f32` per mesh triangle).
+- `src/physics/aeroVlmCpu.ts` / `aeroVlm.wgsl` / `aeroVlmGpu.ts` — Unsteady 3D Vortex-Ring Lattice (UVLM) with sea-surface mirror image across `z = 0`, 2:1 nested curved cloth collocation points & damped cloth velocity RHS, convecting Free Vortex Wake (`SailFreeWakeManager`, up to 384 discrete trailing rings + 3D wake ribbons + Wagner lift ramp), power-law wind shear ($\alpha = 0.14$), multi-mast downwind wind shadow, GPU/CPU Preconditioned BiCGSTAB, Kutta–Joukowski force with local induced velocity (exact 3D induced drag), Kirchhoff post-stall & downwind bluff-body separation blend (`Cd_90 = 1.38`), cloth skin friction (`Cf = 0.014`), and mast/spar parasitic windage. Exports zero-copy `panelCpBuffer` (`f32` per sail panel) and per-panel 3D aero forces (`panelForces`) for two-way cloth FSI.
+- `src/physics/sailClothCpu.ts` / `sailCloth.wgsl` / `sailClothGpu.ts` — Paired CPU & WGSL GPU 10-substep XPBD deformable sailcloth solver (`7` storage buffers). Solves 8-color unilateral tension-only CST continuum membrane constraints (intrinsic 3D broadseamed rest metric, zero hardcoded tack camber), 6-color distance constraints (boltropes, battens, 2-hop bending, race-free unilateral LRA tethers), unilateral running-rigging cables (sheets, tacks, topping lifts, peak halyards, vangs) + bilateral booms/gaffs + gaff head tracks, mast/bowsprit collision capsules, Robin added-mass + implicit normal aero-damping stabilization, and zero-atomic 4-quadrant area-weighted normal recomputation.
 
 ### Rendering, UI & Entrypoint (`src/render/`, `src/ui/`, `src/`)
 - `src/render/orbitCamera.ts` — Z-up orbit camera with vessel-length auto-framing.
@@ -76,13 +77,14 @@ Everything in WindSim uses a **right-handed Z-up** frame:
 
 In `GPU Compute (WGSL)` mode (`src/main.ts`), each animation frame runs:
 
-1. **Auto-Trim & Geometry Sync:** If `mode === 'sail'` and `autoTrim`, smoothly slew `yardBraceDeg`, `mainSheetDeg`, `jibSheetDeg` toward `computeAutoSailTrim(awaRad)` and rebuild sail/spar vertex buffers only when trim changes.
+1. **Auto-Trim, Leeward Tack & Geometry Sync:** In `mode === 'sail'`, `autoTrim` slews `yardBraceDeg`, `mainSheetDeg`, and `jibSheetDeg` toward `computeAutoSailTrim(awaRad)`. In manual mode, `camberSign` tracks the active leeward side with ±5° hysteresis around head-to-wind so unsigned `Main Sheet (Max Boom)` and `Jib Sheet (Ease)` sliders always trim the active leeward sheet without windward snaps. When `clothFsiEnabled`, pin targets and dynamic rigging cables update every frame while `reefing` changes rebuild the cloth topology cleanly.
 2. **3D Hull BEM (`panelGPU.solve`)** — 1× per frame:
    - Lightweight CPU pass filters submerged triangles (`MAX_PANELS = 1600`), classifies sharp edges into Kutta trailing edges vs. cross-flow separation edges.
-   - GPU computes `N×N` Morino matrix + Kutta wake folding → GPU Preconditioned BiCGSTAB → surface gradient & Bernoulli pressure → writes **`triCpBuffer`** directly on GPU + reduces world force/torque.
-3. **3D Sail VLM (`aeroGPU.solve`)** — 1× per frame (when `mode === 'sail'`):
-   - Lightweight CPU pass transforms sail vertices (`MAX_PANELS = 256`) and packs vortex-ring coordinates.
-   - GPU computes multi-mast wind shadow + RHS → `N×N` Biot–Savart matrix → GPU Preconditioned BiCGSTAB → Kutta–Joukowski + Kirchhoff stall blend → writes **`panelCpBuffer`** directly on GPU + reduces world force/torque.
+   - GPU computes `N×N` Morino matrix + Kutta wake folding → GPU Preconditioned BiCGSTAB → surface gradient & Bernoulli pressure → exact d'Alembert / Trefftz-plane longitudinal potential-drag projection → writes **`triCpBuffer`** directly on GPU + reduces world force/torque.
+3. **Two-Way Coupled 3D Sail UVLM + XPBD Cloth FSI (`aeroGPU.solve` + `clothGPU.step`)** — 1× per frame (when `mode === 'sail'`):
+   - `buildVlmPanelGeometries()` extracts spanwise-filtered 3/4-chord curved cloth collocation points/normals and damped cloth velocity `vCloth` from the 2:1 fine cloth mesh (`MAX_PANELS = 256`), while `SailFreeWakeManager` convects and sheds up to 384 trailing wake rings.
+   - GPU UVLM computes multi-mast wind shadow + free-wake induced RHS → `N×N` Biot–Savart matrix → GPU Preconditioned BiCGSTAB → Kutta–Joukowski + Kirchhoff stall blend → writes **`panelCpBuffer`** directly on GPU and outputs per-panel 3D forces (`panelForces`).
+   - `distributeAeroForcesToCloth()` maps coarse-panel 3D forces conservatively onto the 2:1 fine cloth vertices (routing the radial lever-arm load path into boom clew / gaff peak / jib clew while conserving 100% of total force); `clothGPU.step()` runs 10 XPBD substeps in a single command encoder (Robin added-mass + scale-separated implicit normal aero-damping, 8-color unilateral CST membrane, 6-color boltrope/batten/LRA constraints, two-way momentum-conserving spar tracks, 2-pass substep-interpolated rigging cables, mast/bowsprit collisions, zero-atomic normals) and updates live deformed sail & dynamic boom/gaff buffers.
 4. **2 Physics Substeps (`substeps = 2` on GPU, `1` on CPU):**
    - **Kelvin Wake (`wakeGPU.step`)**: Scatters hull normal fluxes → 2D FFT → spectral dispersion → inverse FFT → ship-centered sponge → writes **`etaBandsBuffer`** directly on GPU.
    - **Hydrostatics + Wake Gather + ITTC-57 (`hydroGPU.compute`)**: Reads **`etaBandsBuffer`** zero-copy, integrates exact clipped triangles, writes **`triMetricsBuffer`** directly on GPU + reduces world force/torque.
@@ -91,15 +93,43 @@ In `GPU Compute (WGSL)` mode (`src/main.ts`), each animation frame runs:
 
 ---
 
-## 5. Critical Engineering Invariants & Hard-Won Pitfalls
+## 5. Two-Way Coupled Aeroelastic Sail & Calibrated Hull Method (M5)
+
+### 5.1 2:1 Nested Cloth / UVLM Mesh & Continuum XPBD Formulation
+To capture realistic broadseamed camber, luffing, wrinkling, sheet-controlled twist, and dynamic tacking without excessive VLM matrix cost, each sail is built on a **2:1 nested mesh** (`clothSubdiv = 2` in `src/geometry/sailplan.ts`): every coarse UVLM aerodynamic quad spans a `2×2` block of fine cloth quads (9 cloth nodes per aerodynamic panel).
+
+- **Unilateral Tension-Only CST Membrane (8 Graph Colors):** Each fine triangle precomputes its **intrinsic 3D broadseamed rest metric** $D_m^{-1}$ in its designed curved tangent plane. Warp stretch ($C_u = \|\mathbf{f}_1\| - 1 > 0$) and weft stretch ($C_v = \|\mathbf{f}_2\| - 1 > 0$) are strictly **unilateral** (tension-only) so sails compress and wrinkle smoothly when luffing and invert symmetrically across tacks purely under wind load with **zero hardcoded `camberSign`**. Woven bias shear ($C_s = \mathbf{f}_1 \cdot \mathbf{f}_2$) uses softer compliance and disables cleanly when triangles fold ($\|\mathbf{f}\| \le 0.65$). Checkerboard 8-color partitioning makes all CST passes 100% vertex-disjoint and race-free on GPU.
+- **Boltropes, Battens, Bending & Unilateral LRA Tethers (6 Graph Colors):** Colors `0–3` enforce tension-only perimeter boltropes (`compliance = 1.2e-6`), stiff bilateral 2-hop mainsail battens (`3e-5`), and soft unilateral 2-hop canvas crease resistance (`1.6e-3`). Colors `4–5` add strictly unilateral, race-free **Long-Range Attachment (LRA)** tethers from pinned mast/forestay/yard edges (`1.006–1.015×` rest length), eliminating multi-vertex XPBD chain sag and runaway leech twist without impeding luffing or tacking inversion.
+- **Two-Way Spar Tracks & Substep-Interpolated Running Rigging:**
+  - Intermediate cloth nodes along the gaff head (rigidly lashed, `looseMaxSag = 0`) and mainsail foot (loose-foot shelf camber `6.5%` of foot length) project via **momentum-conserving 3-node XPBD** ($w_{\text{eff}} = w_v + (1-t)^2 w_s + t^2 w_e$), applying exact equal-and-opposite Newton's 3rd-law impulse into the boom clew and gaff peak (`endVert`).
+  - Immediately afterward, **2 micro-passes** per substep solve unilateral sheets, tacks, topping lifts, peak halyards, and gaff vangs alongside bilateral rigid booms and gaffs (`compliance = 2e-7..1.5e-6`).
+  - **Asymmetric Winch Slew + Linear Substep Interpolation:** Easing out a sheet (`targetRestLen >= prevRestLen`) releases rope length **immediately** so wind swings the boom out right against the sheet stop; hauling in (`targetRestLen < prevRestLen`) limits haul rate to physical winch speeds (`4.8–7.5 m/s` on sheets, `1.8 m/s` on 4:1-leverage vertical gaff vangs) and interpolates `curRestLen = mix(startLen, restLen, (sub+1)/substeps)` across all 10 substeps to eliminate single-substep teleport jerks and overshoot past `0°`.
+  - **Monotonic Inboard Jib Fairleads & Open Gaff Twist:** Jib/staysail fairleads sit at realistic ~9–10° inboard tracks with a minimum-angle floor so `activeLen` increases strictly monotonically with ease angle; gaff vang rest length uses symmetric `|sheetRad| + twistRad` so there is zero discontinuity at `0°` and realistic open upper-leech twist.
+- **Conservative Load-Path Routing & Scale-Separated Robin FSI Damping:**
+  - `distributeAeroForcesToCloth()` lumps each VLM panel's 3D force onto its 9 cloth nodes via exact bilinear FE weights (`sum = 1.0`), routing a chordwise lever-arm fraction ($0.48\,u_p$, ~24% of sail force) directly into the rigged boom clew / gaff peak / jib clew while subtracting the identical amount locally (100% total force conserved). This mimics acoustic membrane tension transfer (~1,500 m/s in real Dacron/canvas) without 10-substep Gauss-Seidel boom lag.
+  - Because sailcloth mass per unit area is much smaller than the entrained air mass ($m_{\text{air}} \gg m_{\text{cloth}}$), `predictPass` uses anisotropic **Robin air added mass** ($m_n = m_{\text{cloth}} + m_{\text{add}}$) and **implicit normal velocity damping** $v_n^{k+1} = (v_n^k + \frac{\Delta t}{m_n} f_n) / (1 + \frac{\Delta t}{m_n} d_n)$. Thin interior cloth keeps strong flutter damping (`1.65 ρ vApp A`) for rock-solid 35 kn gale stability, while rigged clew/peak hardware uses lighter added mass and sail-area-proportional critical damping so booms swing briskly to taut sheet stops (`~0.5 s` at 16 kn) without cable-stop ringing.
+  - Mast and bowsprit collision capsules project cloth outside solid spars, and `computeNormalsPass` recomputes smooth area-weighted normals via a zero-atomic 4-quadrant structured-grid gather.
+
+### 5.2 Unsteady Free-Wake 3D UVLM Coupling
+- **Curved Cloth Geometry Extraction (`buildVlmPanelGeometries`):** Each coarse VLM panel extracts its 3/4-chord collocation point and normal from the live deformed 2:1 cloth mesh using a spanwise-filtered aft slope blended with the coarse chord (`0.45 cCoarse + 0.55 cAft`) — preserving real camber and twist while suppressing grid-scale checkerboard cloth-VLM flutter.
+- **Convecting Free Vortex Wake (`SailFreeWakeManager`):** Every frame, trailing-edge circulations $\Gamma_{\text{TE}}$ shed discrete wake vortex rings (5 convecting rows + far-wake closure, up to `MAX_WAKE_RINGS = 384`) advected downstream by local wind + boat velocity. Wake-induced downwash enters the VLM RHS directly, capturing jib–main slot interaction, multi-mast wake, the unsteady **Wagner starting-vortex lift ramp**, and live 3D wake ribbons.
+- **Damped Unsteady Cloth Velocity & Square-Sail Reversal:** Cloth velocity enters the VLM RHS damped (`0.25 vCloth`, capped at `0.30 |vRel|`) to avoid 1-frame-lagged explicit negative damping, while square sails automatically reverse chord/wake direction whenever `awaRad < -0.05` so cloth vertices never swap during tacking.
+
+### 5.3 Calibrated Hull Hydrodynamic Resistance
+- **Longitudinal vs. Cross-Flow Viscous/Form Split (`hydrostaticsCpu.ts` / `hydrostatics.wgsl`):** Tangential velocity decomposes into fore-and-aft (`vtFwd`) vs. cross/roll/heave (`vtCross`) so pure ITTC-57 turbulent skin friction acts along `vtFwd` while linear bilge-eddy damping (`cLinTangent`) stays confined to `vtCross` (preserving 100% of roll damping while removing artificial straight-ahead drag). Normal velocity splits identically so `longitudinalFormScale` acts cleanly on streaming drag without softening heave/roll/leeway damping.
+- **Exact d'Alembert / Trefftz-Plane Longitudinal BEM Drag (`panelHydroCpu.ts` / `panelHydroGpu.ts`):** Along the flow axis, coarse-mesh numerical transom pressure integration is projected onto exact Trefftz-plane induced drag (`0.00 kN` potential drag straight ahead at zero leeway across all 4 hulls) while retaining 100% of 3D foil lift, rudder yaw torque, and sharp-edge bar-keel cross-flow separation (with bow-stem stagnation and downstream-transom edge guards).
+
+---
+
+## 6. Critical Engineering Invariants & Hard-Won Pitfalls
 
 **Do not violate these invariants when modifying shaders, meshes, or solvers:**
 
 1. **WebGPU 8-Storage-Buffer Per-Stage Limit:**
    - Default `adapter.requestDevice()` limits `maxStorageBuffersPerShaderStage = 8`.
-   - Every compute shader (`panelHydro.wgsl` = 6 storage buffers, `aeroVlm.wgsl` = 6 storage buffers, `kelvinWake.wgsl` = 8 storage buffers) MUST stay $\le 8$. Both BiCGSTAB shaders achieve this by packing all length-`N` solver vectors into a single contiguous `workVecs` buffer (`V_STRIDE = 1600` for BEM, `256` for VLM).
+   - Every compute shader (`panelHydro.wgsl` = 6 storage buffers, `sailCloth.wgsl` = 7 storage buffers, `aeroVlm.wgsl` = 8 storage buffers, `kelvinWake.wgsl` = 8 storage buffers) MUST stay $\le 8$. Both BiCGSTAB shaders achieve this by packing all length-`N` solver vectors into a single contiguous `workVecs` buffer (`V_STRIDE = 1600` for BEM, `256` for VLM).
 2. **WGSL Reserved Keywords:**
-   - `half` and `filter` are WGSL reserved keywords (§15.2) and silently invalidate shader modules if used as identifiers. Always keep `device.onuncapturederror` and `shaderModule.getCompilationInfo()` wired.
+   - `half`, `filter`, `target`, `active`, etc. are WGSL reserved keywords (§15.2) and silently invalidate shader modules if used as identifiers. Always keep `device.onuncapturederror` and `shaderModule.getCompilationInfo()` wired.
 3. **WGSL Uniformity Around `workgroupBarrier()`:**
    - Never `return;` early based on a `storage` buffer value (like `scalars.iterFlag < -0.5`) before calling `workgroupBarrier()` in reduction kernels (`bicgReduceAlpha`, `bicgReduceOmega`, `bicgReduceRho`). Guard the accumulation loop and final `l == 0u` scalar write instead so all threads reach every barrier uniformly.
 4. **GPU BiCGSTAB Convergence Freeze & `float32` Safety:**
@@ -118,9 +148,9 @@ In `GPU Compute (WGSL)` mode (`src/main.ts`), each animation frame runs:
 
 ---
 
-## 6. Verified Test & Parity Baselines
+## 7. Verified Test & Parity Baselines
 
-### Unit Tests (`npm test` — 7 suites, 23/23 passing)
+### Unit Tests (`npm test` — 9 suites, 34/34 passing: 29 sailing + 5 NWP)
 | Test File | Verified Physics & Regressions |
 | :--- | :--- |
 | `tests/math.test.ts` (2) | Quaternion Euler round-trips, rotation composition, matrix inversion. |
@@ -130,10 +160,15 @@ In `GPU Compute (WGSL)` mode (`src/main.ts`), each animation frame runs:
 | `tests/kelvinWake.test.ts` (3) | 2D FFT round-trip, Kelvin wake energy conservation & radiation, Wigley parabolic hull wave resistance matching 83.4% of exact 1898 Michell analytical integral at $Fr = 0.45$ with zero tuning factors. |
 | `tests/panelHydro.test.ts` (4) | Sphere analytical $C_p$ within 0.4%, finite-span NACA 0012 lifting-line lift slope & induced drag, exact zero `0°` rudder yaw bias (`~10⁻¹³ N·m`) and symmetric `±29.1 kN·m` at `±15°`, Fin-Keel vs. Full-Keel vs. Bar-Keel leeway physics. |
 | `tests/aeroVlm.test.ts` (4) | AR=6 flat wing lifting-line lift & quadratic induced drag, Frigate dead-downwind bluff drag & multi-mast wind shadow, Sloop vs. Cutter vs. Frigate upwind/downwind sailing polars & reefing, 35-knot gale + 75° knockdown + swell 6-DOF finite stability regression test. |
+| `tests/sailClothFsi.test.ts` (6) | Exact d'Alembert zero straight-ahead BEM potential drag & physical ITTC-57 hull resistance; near-inextensible CST membrane strain & taut sheet tension; dynamic boom/jib/sailcloth camber inversion across a tack with zero hardcoded `camberSign`; convecting UVLM free vortex wake ribbons & Wagner lift ramp; 36 m Frigate exceeding 10 knots (`~12 kn` equilibrium) in 35 kn beam wind under full coupled Cloth + UVLM FSI; Cutter 16 kn brisk taut mainsheet/jib-sheet tracking with zero haul-in overshoot. |
+| `tests/nwp.test.ts` (5) | Cubed-sphere global NWP hydrostatic primitive equations, lake-at-rest, Williamson Case 2 rotation, moist trades/ITCZ/CAPE/diurnal cycle, and conservation checks. |
 
-### Live WebGPU Benchmarks (`http://localhost:5173/`, 0 Console / WGSL / WebGPU Errors)
-- **Age-of-Sail Frigate 3-Solver CPU vs. GPU Parity (`60 FPS`, `14.5–16 ms/frame`):**
-  - **Hydrostatics** (`1,788` tris): CPU `1.6 ms` · GPU `1.2 ms` | Force diff **`8.0e-7%`**
-  - **3D Hull BEM** (`1,088` panels): CPU `270 ms` · GPU `6.0 ms` (**45× speedup**) | Force diff **`0.33%`**
-  - **3D Sail VLM** (`152` panels): CPU `24.0 ms` · GPU `5.0 ms` (**4.8× speedup**) | Force diff **`2.0e-4%`**, Torque diff **`3.8e-4%`**
-- **Fin-Keel Sloop Stress Test:** Verified stable with **0 `NaN`/`Infinity`** across `35 kn` TWS + `2.5×` swell + `+30°` rudder + `Heel 25°`, `0 kn` zero-RHS BiCGSTAB early-exit, and `25 kn` close-hauled (`6.9 kn`, `+2.4 kn` upwind VMG, `51.7°` heel) at **60 FPS**.
+### Live WebGPU Benchmarks (0 Console / WGSL / WebGPU Errors)
+- **Age-of-Sail Frigate 4-Solver CPU vs. GPU Parity (`53 FPS`, `18.9 ms/frame` for 862 cloth verts + 168 UVLM panels + 1,090 BEM panels + 1,788 hydro tris + Kelvin wake):**
+  - **Hydrostatics** (`1,788` tris): CPU `2.8 ms` · GPU `3.5 ms` | Force diff **`3.3e-6%`**
+  - **3D Hull BEM** (`1,084` panels): CPU `258 ms` · GPU `6.2 ms` (**42× speedup**) | Force diff **`1.3e-1%`**
+  - **3D Sail UVLM** (`168` panels): CPU `40.5 ms` · GPU `5.4 ms` (**7.5× speedup**) | Force diff **`2.9e-3%`**, Torque diff **`4.6e-3%`**
+  - **XPBD Cloth FSI** (`862` verts, 10 substeps): CPU `15.6 ms` · GPU `5.6 ms` (**2.8× speedup**) | Pos diff **`1.5e-2%`**
+- **Traditional Full-Keel Cutter 4-Solver Parity & Manual Sheet Control (16 kn Beam Wind):**
+  - **Hydrostatics** (`1,580` tris): Force diff **`5.3e-6%`** · **3D BEM** (`609` panels): **`2.3e-1%`** · **3D UVLM** (`75` panels): **`7.7e-3%` / `2.5e-3%`** · **XPBD Cloth** (`363` verts): **`8.1e-2%`**
+- **Fin-Keel Sloop Coupled FSI + `Aero+Hydro Cp` (`55 FPS`, `19.5 ms/frame`):** Smooth billowing sails with live `Aero Cp`, underwater NACA fin/bulb `Hydro Cp`, taut running rigging, and convecting 3D UVLM wake ribbons with zero `NaN`/`Infinity`.

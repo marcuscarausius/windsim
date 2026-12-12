@@ -1,5 +1,6 @@
-// GPU 3D Vortex-Ring Lattice (VLM) + Post-Stall/Downwind Bluff-Body Separation + Wind Shadow
-// Strictly uses 6 storage buffers (<= WebGPU universal 8-buffer per-stage limit).
+// GPU Two-Way Coupled 3D Unsteady Vortex-Ring Lattice (UVLM) + Free Vortex Wake
+// + Post-Stall/Downwind Bluff-Body Separation + Wind Shadow + Per-Panel Cloth FSI Forces.
+// Strictly uses 8 storage buffers (<= WebGPU universal 8-buffer per-stage limit).
 
 const INV_4PI: f32 = 0.07957747154594767;
 const PI: f32 = 3.14159265358979323846;
@@ -21,11 +22,11 @@ struct AeroUniforms {
   flags: vec4<f32>,
   // xyz = posCG, w = rhoAir
   cgRho: vec4<f32>,
-  // x = qRef, y = 0, z = 0, w = 0
+  // x = qRef, y = wakeRingCount, z = 0, w = 0
   misc: vec4<f32>,
 };
 
-// Packed sail panel geometry (160 bytes = 10 vec4)
+// Packed sail panel geometry (176 bytes = 11 vec4)
 struct SailPanelGPU {
   colloc_area: vec4<f32>,     // xyz = 3/4-chord collocation point, w = area
   boundMid_sail: vec4<f32>,   // xyz = 1/4-chord bound midpoint, w = sailIndex (f32)
@@ -36,8 +37,16 @@ struct SailPanelGPU {
   r3_pad: vec4<f32>,
   normal_pad: vec4<f32>,      // xyz = unit panel normal
   chordDir_pad: vec4<f32>,    // xyz = unit chord vector (luff -> leech)
-  vAppColloc_pad: vec4<f32>,  // xyz = apparent wind at collocation point
-  vAppBound_pad: vec4<f32>,   // xyz = apparent wind at bound midpoint
+  vAppColloc_pad: vec4<f32>,  // xyz = apparent wind at collocation point (includes cloth velocity!)
+  vAppBound_pad: vec4<f32>,   // xyz = apparent wind at bound midpoint (includes cloth velocity!)
+};
+
+// Convecting UVLM Free Vortex Wake Ring (64 bytes = 4 vec4)
+struct WakeRingGPU {
+  r0_gamma: vec4<f32>, // xyz = r0, w = gamma
+  r1_core: vec4<f32>,  // xyz = r1, w = core radius
+  r2_sail: vec4<f32>,  // xyz = r2, w = sailIndex
+  r3_pad: vec4<f32>,   // xyz = r3, w = 0
 };
 
 struct BiCGScalars {
@@ -63,8 +72,10 @@ struct AeroWGReduce {
 @group(0) @binding(4) var<storage, read_write> scalars: BiCGScalars;
 @group(0) @binding(5) var<storage, read_write> panelCp: array<f32>;
 @group(0) @binding(6) var<storage, read_write> wgOut: array<AeroWGReduce>;
+@group(0) @binding(7) var<storage, read_write> panelForces: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> wakeRings: array<WakeRingGPU>;
 
-fn biotSavartSegment(obs: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>) -> vec3<f32> {
+fn biotSavartSegmentCore(obs: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, minCore: f32) -> vec3<f32> {
   let r0 = p2 - p1;
   let l0Sq = dot(r0, r0);
   if (l0Sq < 1e-10) { return vec3<f32>(0.0); }
@@ -77,21 +88,57 @@ fn biotSavartSegment(obs: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>) -> vec3<f32> 
 
   let c = cross(r1, r2);
   let cSq = dot(c, c);
-  let coreSq = 0.04 * 0.04 * l0Sq + 1e-5;
+  let coreSq = (0.04 * 0.04 + minCore * minCore) * l0Sq + 1e-5;
   let dotTerm = dot(r0, r1) / l1 - dot(r0, r2) / l2;
   let sc = (INV_4PI * dotTerm) / (cSq + coreSq);
   return c * sc;
 }
 
+fn biotSavartSegment(obs: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>) -> vec3<f32> {
+  return biotSavartSegmentCore(obs, p1, p2, 0.0);
+}
+
+fn biotSavartRingCore(obs: vec3<f32>, r0: vec3<f32>, r1: vec3<f32>, r2: vec3<f32>, r3: vec3<f32>, minCore: f32) -> vec3<f32> {
+  return biotSavartSegmentCore(obs, r0, r1, minCore)
+       + biotSavartSegmentCore(obs, r1, r2, minCore)
+       + biotSavartSegmentCore(obs, r2, r3, minCore)
+       + biotSavartSegmentCore(obs, r3, r0, minCore);
+}
+
 fn biotSavartRing(obs: vec3<f32>, r0: vec3<f32>, r1: vec3<f32>, r2: vec3<f32>, r3: vec3<f32>) -> vec3<f32> {
-  return biotSavartSegment(obs, r0, r1)
-       + biotSavartSegment(obs, r1, r2)
-       + biotSavartSegment(obs, r2, r3)
-       + biotSavartSegment(obs, r3, r0);
+  return biotSavartRingCore(obs, r0, r1, r2, r3, 0.0);
 }
 
 fn mirrorZ(v: vec3<f32>) -> vec3<f32> {
   return vec3<f32>(v.x, v.y, -v.z);
+}
+
+fn evalWakeInduced(obs: vec3<f32>, maxMag: f32) -> vec3<f32> {
+  let wakeCount = u32(u.misc.y + 0.5);
+  if (wakeCount == 0u) { return vec3<f32>(0.0); }
+  let useMir = u.flags.y > 0.5;
+  var acc = vec3<f32>(0.0);
+  for (var w: u32 = 0u; w < wakeCount; w = w + 1u) {
+    let wr = wakeRings[w];
+    let gam = wr.r0_gamma.w;
+    let core = wr.r1_core.w;
+    acc = acc + biotSavartRingCore(obs, wr.r0_gamma.xyz, wr.r1_core.xyz, wr.r2_sail.xyz, wr.r3_pad.xyz, core) * gam;
+    if (useMir) {
+      acc = acc + biotSavartRingCore(
+        obs,
+        mirrorZ(wr.r3_pad.xyz),
+        mirrorZ(wr.r2_sail.xyz),
+        mirrorZ(wr.r1_core.xyz),
+        mirrorZ(wr.r0_gamma.xyz),
+        core,
+      ) * gam;
+    }
+  }
+  let mag = length(acc);
+  if (mag > maxMag && mag > 1e-6) {
+    acc = acc * (maxMag / mag);
+  }
+  return acc;
 }
 
 fn computeAttachedFrac(sinAbsAlpha: f32, cosAlpha: f32) -> f32 {
@@ -105,7 +152,7 @@ fn computeAttachedFrac(sinAbsAlpha: f32, cosAlpha: f32) -> f32 {
 }
 
 // ============================================================================
-// Pass 1: Multi-mast downwind wind-shadow factor + RHS b_i = -dot(vApp * sf, n)
+// Pass 1: Multi-mast wind-shadow + UVLM free-wake induced RHS b_i = -dot(vApp*sf + vWake, n)
 // ============================================================================
 @compute @workgroup_size(64)
 fn computeShadowAndRhs(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -149,7 +196,8 @@ fn computeShadowAndRhs(@builtin(global_invocation_id) gid: vec3<u32>) {
   let airFrac = select(1.0, clamp((pi.colloc_area.z - 0.05) / 0.35, 0.0, 1.0), u.flags.y > 0.5);
   workVecs[S_SHADOW + i] = sf * airFrac;
   let effV = pi.vAppColloc_pad.xyz * (sf * airFrac);
-  workVecs[S_RHS + i] = -dot(effV, pi.normal_pad.xyz);
+  let vWakeC = evalWakeInduced(pi.colloc_area.xyz, length(effV) * 0.75);
+  workVecs[S_RHS + i] = -dot(effV + vWakeC, pi.normal_pad.xyz);
 }
 
 // ============================================================================
@@ -443,7 +491,7 @@ fn bicgReduceRho(@builtin(local_invocation_id) lid: vec3<u32>) {
 }
 
 // ============================================================================
-// Pass 4: Kutta-Joukowski + Post-Stall/Downwind Separation + Zero-Copy panelCp
+// Pass 4: Kutta-Joukowski (with UVLM free-wake downwash) + Kirchhoff Stall + panelCp + panelForces
 // ============================================================================
 var<workgroup> smemForceAtt: array<vec4<f32>, 64>;
 var<workgroup> smemTorqueTot: array<vec4<f32>, 64>;
@@ -505,6 +553,9 @@ fn computeSailForces(
       }
     }
 
+    // Add induced velocity from convecting UVLM free wake rings!
+    vInd = vInd + evalWakeInduced(bMid, vAppMag * 0.75);
+
     let vIndMag = length(vInd);
     let maxInd = vAppMag * 0.9;
     if (vIndMag > maxInd && vIndMag > 1e-6) {
@@ -537,6 +588,8 @@ fn computeSailForces(
     } else {
       panelCp[i] = 0.0;
     }
+
+    panelForces[i] = vec4<f32>(fPanel, vAppMag);
 
     attArea = fAtt * area;
     totArea = area;
