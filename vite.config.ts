@@ -11,6 +11,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: resolve(__dirname, 'index.html'),
+        designer: resolve(__dirname, 'designer.html'),
         weather: resolve(__dirname, 'weather.html'),
       },
     },

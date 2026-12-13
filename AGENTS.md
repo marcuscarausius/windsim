@@ -2,9 +2,10 @@
 
 This repository (`c:\Users\mjmrp\windsim`) contains **WindSim**, a GPU-accelerated sailing and global weather simulation prototype built with **TypeScript + Vite + Vitest + raw WebGPU (`WGSL`)** and **zero external runtime dependencies**.
 
-It currently houses two standalone interactive WebGPU demos sharing math utilities and build/test tooling:
-1. **Sailboat Naval Physics & Sailing Prototype (`index.html`, `src/main.ts`)** — 6-DOF rigid body, clipped-triangle 3D hydrostatics, 2D spectral Kelvin wake, 3D Morino BEM hull hydrodynamics, and two-way coupled deformable XPBD sail cloth + unsteady Free-Wake 3D UVLM sail aerodynamics. Full reference: **[ARCHITECTURE.md](./ARCHITECTURE.md)**.
-2. **Global NWP Weather Simulation Demo (`weather.html`, `src/weather/weatherMain.ts`)** — 12-level Hybrid $\sigma$–$p$ Hydrostatic Primitive Equations on an equiangular cubed sphere (`C48`/`C64`/`C96`) with interactive layer-by-layer water-vapor & cloud 2-stream radiation, Charnock/WISHE implicit PBL, exact-LCL entraining-plume deep & trade-inversion-capped shallow convection (native CAPE/CIN), 24-hour diurnal cycle, interactive slab ocean/land bucket, GPU wind streamlines, emergent tropical cyclones/ITCZ breakdown vortices, and seamless 3D globe rendering. Full reference: **[WEATHER_NWP.md](./WEATHER_NWP.md)**.
+It currently houses three standalone interactive WebGPU apps sharing math utilities, core solvers, and build/test tooling:
+1. **Sailboat Naval Physics & Sailing Prototype (`index.html`, `src/main.ts`)** — 6-DOF rigid body, clipped-triangle 3D hydrostatics, 2D spectral Kelvin wake, 3D Morino BEM hull hydrodynamics, and two-way coupled deformable XPBD sail cloth + unsteady Free-Wake 3D UVLM sail aerodynamics across 4 naval presets. Full reference: **[ARCHITECTURE.md](./ARCHITECTURE.md)** & **[SAILBOAT_NUMERICS.md](./SAILBOAT_NUMERICS.md)**.
+2. **WindSim Shipyard — Interactive Boat Designer & Sea Trials (`designer.html`, `src/designer/designerMain.ts`)** — KSP-inspired two-mode Design ↔ Sea Trials workbench with 3 parametric hull families (`classic`, `wigley`, `hardChine`), monohull/catamaran/trimaran layouts, guaranteed-non-intersecting keels & multi-rudders, arbitrary `(x, y)` masts & bowsprit, 8 data-driven sail archetypes (`square`, `main`, `gaff`, `jib`, `lateen`, `sprit`, `junk`, `spinnaker`), user-defined multi-channel trim groups, geometry-derived mass/ballast/windage, adaptive GPU mesh budget allocation, live Naval Architecture Inspector, and JSON blueprint export/import. Full reference: **[SHIP_DESIGNER.md](./SHIP_DESIGNER.md)** & **[SAILBOAT_ASSUMPTIONS.md](./SAILBOAT_ASSUMPTIONS.md)**.
+3. **Global NWP Weather Simulation Demo (`weather.html`, `src/weather/weatherMain.ts`)** — 12-level Hybrid $\sigma$–$p$ Hydrostatic Primitive Equations on an equiangular cubed sphere (`C48`/`C64`/`C96`) with interactive layer-by-layer water-vapor & cloud 2-stream radiation, Charnock/WISHE implicit PBL, exact-LCL entraining-plume deep & trade-inversion-capped shallow convection (native CAPE/CIN), 24-hour diurnal cycle, interactive slab ocean/land bucket, GPU wind streamlines, emergent tropical cyclones/ITCZ breakdown vortices, and seamless 3D globe rendering. Full reference: **[WEATHER_NWP.md](./WEATHER_NWP.md)**.
 
 ---
 
@@ -14,22 +15,24 @@ It currently houses two standalone interactive WebGPU demos sharing math utiliti
 
 ```powershell
 npm run dev     # Start Vite dev server:
-                #   Sailboat sim: http://localhost:5173/index.html
-                #   Global NWP:   http://localhost:5173/weather.html
-npm test        # Run all 9 Vitest suites (34 tests: 29 sailing + 5 NWP)
+                #   Sailboat sim:     http://localhost:5173/index.html
+                #   Shipyard builder: http://localhost:5173/designer.html
+                #   Global NWP:       http://localhost:5173/weather.html
+npm test        # Run all 10 Vitest suites (39 tests: 29 sailing + 5 designer + 5 NWP)
 npm run build   # Strict tsc --noEmit + multi-page Vite production build
 npm run deploy  # Build dist/ and publish to GitHub Pages (gh-pages branch)
 ```
 
 Live GitHub Pages site (served from `gh-pages` branch):
-- Sailboat sim: `https://marcuscarausius.github.io/windsim/`
-- Global NWP:   `https://marcuscarausius.github.io/windsim/weather.html`
+- Sailboat sim:     `https://marcuscarausius.github.io/windsim/`
+- Shipyard builder: `https://marcuscarausius.github.io/windsim/designer.html`
+- Global NWP:       `https://marcuscarausius.github.io/windsim/weather.html`
 
 ---
 
 ## Core Constraints & Non-Negotiable Engineering Invariants
 
-Read **[ARCHITECTURE.md](./ARCHITECTURE.md)** (Sailboat) and **[WEATHER_NWP.md](./WEATHER_NWP.md)** (Global NWP) before editing solvers or shaders. Never violate these invariants:
+Read **[ARCHITECTURE.md](./ARCHITECTURE.md)** (Sailboat), **[SHIP_DESIGNER.md](./SHIP_DESIGNER.md)** (Shipyard), and **[WEATHER_NWP.md](./WEATHER_NWP.md)** (Global NWP) before editing solvers, builders, or shaders. Never violate these invariants:
 
 ### Shared WebGPU / WGSL Invariants
 1. **Zero Runtime Dependencies:** Keep `dependencies` empty in `package.json` (only dev tooling like `vite`, `typescript`, `vitest`, `@webgpu/types`).
@@ -50,10 +53,15 @@ Read **[ARCHITECTURE.md](./ARCHITECTURE.md)** (Sailboat) and **[WEATHER_NWP.md](
 8. **Marine Charnock/WISHE & Land Thermal Roughness:** Keep ocean Charnock roughness near `2.6e-6 * v^2` (capped at `0.0024 m`) with marine $C_k / C_D > 1$ for WISHE tropical-cyclone intensification, and keep land thermal roughness $z_{0h} = 0.1\,z_{0m}$ paired with `cLand = 7.5e5 J/(m²·K)` for crisp 24-hour diurnal land heating on the `~139 m` surface layer.
 9. **Windows WebGPU TDR Batch Budget:** Keep `MAX_BATCH_PHYS <= 16` in `nwpGpu.ts` and per-frame fast-forward chunks `<= 12` (`C64`) / `<= 6` (`C96`) in `weatherMain.ts` so 12-level submits stay well below Windows' 2-second GPU TDR timeout.
 
+### Shipyard Designer Invariants (`src/designer/`, `src/geometry/sailplan.ts`)
+1. **Guaranteed Watertight Non-Intersecting Parts:** Every hull family (`classic`, `wigley`, `hardChine`) must keep non-zero stem/stern thickness (`>= 0.018 m`), reuse `loftClosedRings()` mirrored diagonals, place multihull crossbeams strictly outside hull skins, and mount detached keels/spade rudders at `minBottomZ - 0.04 m` so Morino BEM never gets an interior panel centroid.
+2. **GPU Race-Free LRA Tethers:** In `buildSailMesh()`, distance colors `4` and `5` must always put a strictly pinned vertex (`invMass == 0`) at `i0` and never repeat the same free vertex `i1` within the same color.
+3. **Adaptive GPU Budget Compliance:** Any blueprint compiled by `hullBuilder.ts` + `rigBuilder.ts` must stay within `4096` hull tris, `256` UVLM panels, `1280` cloth verts, `384` wake rings, `16384` packed cloth `vec4`s, and `<= 32` rig capsules.
+
 ---
 
 ## Verification Standard Before Finishing Changes
 
 1. Run `npm run build` (`tsc --noEmit && vite build`) — must pass with 0 errors.
-2. Run `npm test` — all 28+ unit tests across both Sailboat and NWP suites must pass.
-3. For GPU/visual/shader changes, verify live in a WebGPU browser (`http://localhost:5173/weather.html` and/or `index.html`) with **0 console/WebGPU/WGSL errors** and confirm **CPU vs. GPU parity** remains tight (`< 1e-3%` on `ps`, `< 5e-3%` on `v` in NWP).
+2. Run `npm test` — all 39+ unit tests across Sailboat, Shipyard Designer, and NWP suites must pass.
+3. For GPU/visual/shader changes, verify live in a WebGPU browser (`http://localhost:5173/designer.html`, `index.html`, and/or `weather.html`) with **0 console/WebGPU/WGSL errors** and confirm **CPU vs. GPU parity** remains tight (`< 1e-3%` on `ps`, `< 5e-3%` on `v` in NWP; `< 1e-2%` on Hydro/UVLM/Cloth in Sailboat/Shipyard).

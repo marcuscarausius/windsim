@@ -12,14 +12,16 @@ Requires Node.js and a WebGPU-capable browser (Chrome/Edge 113+ on Windows/macOS
 
 **Live GitHub Pages Demos:**
 - Sailboat Physics Prototype: https://marcuscarausius.github.io/windsim/
+- Shipyard Boat Designer & Sea Trials: https://marcuscarausius.github.io/windsim/designer.html
 - Global NWP Weather Simulation: https://marcuscarausius.github.io/windsim/weather.html
 
 ```bash
 npm install
 npm run dev       # Start Vite dev server:
-                  #   Sailboat sim: http://localhost:5173/index.html
-                  #   Global NWP:   http://localhost:5173/weather.html
-npm test          # Run all 34 Vitest physics & numerical unit tests
+                  #   Sailboat sim:     http://localhost:5173/index.html
+                  #   Shipyard builder: http://localhost:5173/designer.html
+                  #   Global NWP:       http://localhost:5173/weather.html
+npm test          # Run all 39 Vitest physics, designer & NWP unit tests
 npm run build     # Type-check (tsc --noEmit) and multi-page production build
 npm run deploy    # Build dist/ and publish directly to the gh-pages branch
 ```
@@ -37,6 +39,7 @@ npm run deploy    # Build dist/ and publish directly to the gh-pages branch
 | **M3** | **3D Hull Panel Hydrodynamics (BEM)** | Unified 3D Morino Source–Doublet Boundary Element Method with free-surface mirror image, exact d'Alembert / Trefftz-plane potential longitudinal drag, automatic Kutta trailing-edge wake shedding, sharp-edge cross-flow separation (timber bar keel / chines), GPU-side Preconditioned BiCGSTAB, articulated 3D NACA rudders, `Hydro Cp` heatmap & 3D Kutta wake ribbons. |
 | **M4** | **3D Sailplan, Articulated Spars & VLM** | Parametric 3D sailplans & articulated spars (Frigate 12-sail square rig, Gaff Cutter, Bermudan Sloop), 3D Vortex-Ring Lattice (VLM) with waterplane mirror, altitude wind shear, Kutta–Joukowski 3D induced drag, Kirchhoff post-stall/downwind bluff-body blend, multi-mast wind shadow, zero-copy coupled `Aero+Hydro Cp` rendering & sailing HUD. |
 | **M5** | **Deformable Cloth Sails & Two-Way UVLM FSI** | 2:1 nested fine-cloth / coarse-UVLM aeroelastic FSI on CPU & WGSL GPU: 10-substep XPBD solver with 8-color unilateral tension-only CST continuum membrane constraints (intrinsic 3D broadseamed rest metric, zero hardcoded tack camber), 6-color boltrope/batten/LRA constraints, two-way momentum-conserving spar tracks, 2-pass unilateral running-rigging cables (instant ease-out, substep-interpolated winch haul-in, monotonic inboard jib fairleads, smooth open gaff twist), conservative radial clew/peak load-path force coupling, live dynamically-tracked booms/gaffs, mast/bowsprit collision capsules, scale-separated Robin added-mass & implicit normal aero-damping, unsteady convecting Free Vortex Wake (UVLM) with Wagner lift ramp and 3D wake ribbons, and 4-solver CPU-vs-GPU parity verification. |
+| **M6** | **WindSim Shipyard — Boat Designer & Sea Trials (`designer.html`)** | Interactive KSP-inspired two-mode Design Mode (stationary studio VAB, no physics) ↔ Sea Trials Mode (full 5-solver live physics): 3 parametric hull families (`Classic Displacement`, `Parabolic Slender / Wigley`, `Hard-Chine Barge / Sharpie`), Monohull / Catamaran / Trimaran layouts, guaranteed-non-intersecting keels & twin rudders, arbitrary 3D `(x, y)` masts & bowsprit, 8 data-driven sail archetypes (`Square`, `Bermudan Main`, `Gaff`, `Jib/Staysail`, `Lateen`, `Spritsail`, `Chinese Junk`, `Asymmetric Spinnaker`), arbitrary named per-group trim channels with per-group Auto/Manual controls, geometry-derived mass/ballast/windage, adaptive GPU mesh budget allocation, live Naval Architecture Inspector ($GM_0$, $GZ(\phi)$, CE vs. CLR lead, GPU budgets), 7 starter templates, and JSON blueprint save/load. |
 | **Global NWP** | **Global NWP Weather Simulation (`weather.html`)** | 12-level Hybrid $\sigma$–$p$ Hydrostatic Primitive Equations on an equiangular cubed sphere (`C48`/`C64`/`C96`) in WebGPU (`WGSL`) + CPU reference, 3D tangent-plane velocities with geodesic parallel transport, Rhie–Chow + TVD fluxes, interactive layer-by-layer water-vapor & high/mid/low cloud 2-stream radiation, Charnock/WISHE implicit Thomas PBL, exact-LCL entraining-plume deep & trade-inversion-capped shallow convection with native CAPE/CIN & thunderstorm parametrization, emergent sharp ITCZ & tropical cyclones / ITCZ-breakdown vortices, 24-hour diurnal cycle, year-scaled slab ocean + land bucket (`0%–100%` ocean, two-stage landmass preview), seamless 3D planet globe & `20k–160k` (default `90k`) curved GPU wind streamlines. |
 
 ---
@@ -63,16 +66,19 @@ npm run deploy    # Build dist/ and publish directly to the gh-pages branch
 
 ---
 
-## Suggested Next Directions (Milestone 6+)
+## Suggested Next Directions (Milestone 7+)
 
-1. **Parametric Vessel Designer & Automated GPU VPP Polar Plotter:** Live UI for sculpting custom hulls/keels/multi-mast rigs (Square, Gaff, Bermudan, Lateen, Junk) with JSON save/load and automated wind-angle sweeps generating live polar speed/VMG diagrams.
-2. **Spectral Ocean Seakeeping & Gameplay Mechanics:** Multi-directional GPU JONSWAP FFT ocean, wind gusts/shifts, helm compass & autopilot, compartment flooding, cannon broadside 6-DOF recoil, and shiftable cargo loads.
-3. **Coupling Global NWP Weather & Sailboat Physics:** Feed real-time surface winds, pressure fields, and sea states from `weather.html` into local sailboat navigation scenarios.
+1. **Decoupled Spars, Control Lines & Academic Hull Parametrizations (`designer.html`):** Separate masts, yards, booms, gaffs, and fine sail-shape control lines (outhaul, cunningham, boom vang, downhaul, custom deck cleats); add NURBS/Lackenby hull parametrizations, asymmetric proas (`±160°` stability), and automated GPU VPP polar curves.
+2. **Remaining KSP Physics Generalizations ([SAILBOAT_ASSUMPTIONS.md](./SAILBOAT_ASSUMPTIONS.md)):** Per-sail square reversal (`A15`), dry-hull windage (`A10`), bluff-body drag gating (`A7`), knocked-down sail water drag (`A16`), approximate hydrodynamic added mass (`A9`), and structural mast/rigging stress failure (`A20`).
+3. **Spectral Ocean Seakeeping & Global NWP Coupling:** Multi-directional GPU JONSWAP FFT ocean, wind gusts/shifts, compartment downflooding (`A2`), and feeding real-time surface winds & sea states from `weather.html` into local sailing scenarios.
 
 ---
 
 ## Documentation Index
 
-- **[AGENTS.md](./AGENTS.md)** — Agent onboarding & workspace guidelines: build/test commands, shared WebGPU/WGSL constraints, non-negotiable numerical invariants, and verification checklist.
+- **[AGENTS.md](./AGENTS.md)** — Agent onboarding & workspace guidelines: build/test commands, shared WebGPU/WGSL constraints, non-negotiable numerical & Shipyard invariants, and verification checklist.
+- **[ARCHITECTURE.md](./ARCHITECTURE.md)** — Engineering reference for the Sailboat Physics & Sailing Prototype (`index.html`, `src/physics/`, `src/geometry/`, `src/render/`).
+- **[SHIP_DESIGNER.md](./SHIP_DESIGNER.md)** — Complete architecture, `VesselBlueprint` schema, parametric hull/rig builders, 8 sail archetypes, trim groups, and GPU budget guide for WindSim Shipyard (`designer.html`, `src/designer/`).
+- **[SAILBOAT_NUMERICS.md](./SAILBOAT_NUMERICS.md)** — Mathematical formulations, discretizations, and verification methodology for all 5 coupled sailboat physics solvers.
+- **[SAILBOAT_ASSUMPTIONS.md](./SAILBOAT_ASSUMPTIONS.md)** — Audit of 22 baked-in assumptions (`A1`–`A22`) with root causes, difficulty ratings, and live Shipyard generalization status.
 - **[WEATHER_NWP.md](./WEATHER_NWP.md)** — Complete numerical-methods, atmospheric-physics, GPU buffer layout, and codebase guide for the Global NWP Weather Simulation (`weather.html`, `src/weather/`).
-- **[ARCHITECTURE.md](./ARCHITECTURE.md)** — Complete engineering reference for the Sailboat Physics & Sailing Prototype (`index.html`, `src/physics/`, `src/geometry/`).

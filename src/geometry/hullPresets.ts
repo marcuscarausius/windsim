@@ -129,7 +129,7 @@ export function generateBoxMesh(
  * Every ring has `M` vertices ordered counter-clockwise when looking toward -X (from bow toward stern),
  * so connecting ring `i` (aft) to ring `i+1` (forward) produces outward-facing CCW triangles.
  */
-function loftClosedRings(rings: Vec3[][]): HullMesh {
+export function loftClosedRings(rings: Vec3[][]): HullMesh {
   const numRings = rings.length;
   const ringLen = rings[0].length;
   const positions: number[] = [];

@@ -3,8 +3,9 @@
 This document is the technical blueprint for **WindSim** (`c:\Users\mjmrp\windsim`). It captures every architectural decision, coordinate convention, solver detail, GPU buffer layout, hard-won WebGPU/WGSL invariant, and verified test/parity baseline so a new developer or agent session can resume cleanly.
 
 > **Companion Sailboat Reference Docs:**
+> - **[SHIP_DESIGNER.md](./SHIP_DESIGNER.md)** — Architecture, `VesselBlueprint` JSON schema, parametric hull/multihull builders, 8-sail-type rig compiler, multi-channel trim groups, adaptive GPU budget allocator, and Design ↔ Sea Trials UX (`designer.html`, `src/designer/`).
 > - **[SAILBOAT_NUMERICS.md](./SAILBOAT_NUMERICS.md)** — Detailed mathematical & algorithmic design of all 5 coupled naval/aeroelastic solvers, TS/WGSL implementation mapping, and verification/validation methodology.
-> - **[SAILBOAT_ASSUMPTIONS.md](./SAILBOAT_ASSUMPTIONS.md)** — Exhaustive audit of baked-in geometric, physical, control, and GPU assumptions, classified by root cause and engineering difficulty to generalize for a KSP-style ship designer.
+> - **[SAILBOAT_ASSUMPTIONS.md](./SAILBOAT_ASSUMPTIONS.md)** — Exhaustive audit of baked-in geometric, physical, control, and GPU assumptions, classified by root cause, implementation status, and engineering difficulty to generalize for a KSP-style ship designer.
 > - **[WEATHER_NWP.md](./WEATHER_NWP.md)** — Numerical methods and architecture reference for the Global NWP Weather Simulation (`weather.html`, `src/weather/`).
 
 ---
@@ -48,10 +49,18 @@ Everything in WindSim uses a **right-handed Z-up** frame:
 - `src/math/fft2d.ts` — In-place radix-2 1D & 2D FFT (`fft2d`, `fft1d`) on interleaved `Float32Array` complex grids for the CPU Kelvin wake solver.
 
 ### Geometry & Sailplans (`src/geometry/`)
-- `src/geometry/mesh.ts` — `HullMesh` representation (positions, normals, indices, triangle areas, edge manifold topology, dihedral sharp-edge tagging `> 42°` default, `smoothNeighbors` 1-ring array with sharp edges masked out), watertight validator (`validateWatertightMesh`), mesh merging (`mergeHullMeshes`, `mergeHullMeshesWithRanges`), and live 3D rudder articulation (`applyRudderDeflection`).
-- `src/geometry/hullPresets.ts` — Mirror-symmetric lofting (`loftClosedRings`), NACA 0012 foil generator (`generateNaca0012FoilMesh`), analytical validation box (`generateBoxMesh`), and the 4 vessel presets (`frigate`, `cutter`, `sloop`, `wigley`) with default `MassItem[]` payloads and `RudderArticulation` metadata.
+- `src/geometry/mesh.ts` — `HullMesh` representation (positions, normals, indices, triangle areas, edge manifold topology, dihedral sharp-edge tagging `> 42°` default, `smoothNeighbors` 1-ring array with sharp edges masked out), watertight validator (`validateWatertightMesh`), mesh merging (`mergeHullMeshes`, `mergeHullMeshesWithRanges`), and live 3D single/multi-rudder articulation (`applyRudderDeflection`, `applyRuddersDeflection`, optional `hingeY`).
+- `src/geometry/hullPresets.ts` — Exported mirror-symmetric lofting (`loftClosedRings`), NACA 0012 foil generator (`generateNaca0012FoilMesh`), analytical validation box (`generateBoxMesh`), and the 4 vessel presets (`frigate`, `cutter`, `sloop`, `wigley`) with default `MassItem[]` payloads and `RudderArticulation` metadata.
 - `src/geometry/rigGeometry.ts` — Legacy/helper procedural mast & spar cylinder builders used by the rig system.
-- `src/geometry/sailplan.ts` — Parametric 3D sailplan definitions & articulated spar builders for `frigate` (12 sails — 9 square + 1 gaff spanker + 2 jibs, `~1,218 m²`, 168 VLM panels, 862 fine cloth vertices), `cutter` (3 sails, `~84.2 m²`, 75 VLM panels, 363 fine cloth vertices), and `sloop` (2 sails, `~90.4 m²`, 100 VLM panels, 460 fine cloth vertices); `buildSailMesh()` builds a 2:1 nested fine-cloth / coarse-VLM mesh with full `SailClothTopology` (8-color graph-colored CST continuum triangles with intrinsic broadseamed rest metric, 6-color boltrope/batten/bending/unilateral LRA constraints, unilateral running-rigging cables, spar tracks, corner hardware masses, and mast/bowsprit collision capsules); `buildSpars()` dynamically tracks live deformed boom/gaff clew & peak vertices; `computeAutoSailTrim()` computes attached trim from `awaRad`.
+- `src/geometry/sailplan.ts` — Parametric 3D sailplan definitions & articulated spar builders for the 4 presets (`frigate`, `cutter`, `sloop`, `none`) plus generalized data-driven `SailAttachmentSpec` (supporting 8 sail kinds: `square`, `main`, `jib`, `gaff`, `lateen`, `sprit`, `junk`, `spinnaker`), arbitrary 3D `(x, y)` rig pivots (`rotAroundAxisZ`), exported `appendTaperedSpar()`, and optional named per-group trim channels (`groupAnglesDeg`, `groupReefFrac`); `buildSailMesh()` builds a 2:1 nested fine-cloth / coarse-VLM mesh with full `SailClothTopology` (8-color graph-colored CST continuum triangles with intrinsic broadseamed rest metric, 6-color boltrope/batten/bending/race-free unilateral LRA constraints, unilateral running-rigging cables, arbitrary edge spar tracks, corner hardware masses, and mast/bowsprit collision capsules); `buildSpars()` dynamically tracks live deformed boom/gaff/sprit corners; `computeAutoSailTrim()` computes attached trim from `awaRad`.
+
+### Shipyard Vessel Designer (`src/designer/`, `designer.html`)
+See **[SHIP_DESIGNER.md](./SHIP_DESIGNER.md)** for full details:
+- `src/designer/vesselBlueprint.ts` — Serializable `VesselBlueprint` (`version: 1`) JSON schema & hull material specs.
+- `src/designer/hullBuilder.ts` — Parametric hull builders (`classic`, `wigley`, `hardChine`), multihull layouts (`monohull`, `catamaran`, `trimaran`), guaranteed-non-intersecting keel/rudder placement, design waterline volume & CLR estimator, and geometry-derived mass/ballast builder.
+- `src/designer/rigBuilder.ts` — Composable arbitrary-mast & bowsprit builder, 8-archetype sail compiler, adaptive GPU mesh budget allocator, geometry-derived rig mass/windage & CE calculation, and generalized multi-group Auto-Trim.
+- `src/designer/starterTemplates.ts` — 7 starter vessel blueprints (Sloop, Twin-Mast Brig, Lateen Caravel, Chinese Junk Schooner, Spritsail Barge, Twin-Mast Catamaran, Blank Hull).
+- `src/designer/designerUi.ts` / `src/designer/designer.css` / `src/designer/designerMain.ts` — Interactive two-mode Design Mode (studio VAB, 3-step hull → rig → trim/mass workbench, live Naval Inspector) ↔ Sea Trials Mode (full 5-solver physics with dynamic per-group trim sliders & 4-solver parity check).
 
 ### Physics Solvers (`src/physics/`)
 - `src/physics/mass.ts` — Arbitrary 3D cuboid mass item composition (`computeMassProperties`) via parallel-axis theorem into total mass, `cgLocal`, `inertiaBody`, and `invInertiaBody`.
@@ -72,8 +81,8 @@ Everything in WindSim uses a **right-handed Z-up** frame:
   3. `vsSail` / `fsSail` — Double-sided cloth shader (back-face normal flip via `@builtin(front_facing)`) supporting Natural stitched canvas (`vizMode != 3`) and Aero $\Delta C_p$ (`vizMode == 3`).
   4. `vsWater` / `fsWater` — Ship-centered displaced ocean grid combining ambient 4-wave swell + zero-copy `wakeEtaBands.w` Kelvin wake elevation + Fresnel sky reflection / optional wake heatmap.
   5. `vsLines` / `fsLines` — 3D vector & debug lines (CG/CB axes, buoyancy/hydro/aero forces, True Wind sky-blue, Apparent Wind gold, Sail Force emerald-green, 3D Kutta wake ribbons, mass boxes, sharp edges).
-- `src/render/webgpuRenderer.ts` — Raw WebGPU context/device setup (`device.onuncapturederror` + `getCompilationInfo()` error reporting), 4× MSAA + `depth24plus`, dynamic vertex buffer updates for articulated rudder and trimmed sails/spars.
-- `src/ui/hud.ts` — Two-column glassmorphic HUD (vessel presets, sailing/towing/helm controls, 4-solver parity panel, visualization toggles, sea state, telemetry grid, live Canvas 2D $GZ(\phi)$ curve with dynamic heel marker, interactive mass/ballast/cargo editor).
+- `src/render/webgpuRenderer.ts` — Raw WebGPU context/device setup (`device.onuncapturederror` + `getCompilationInfo()` error reporting), 4× MSAA + `depth24plus`, dynamic vertex buffer updates for articulated rudders and trimmed sails/spars, and optional Design Mode hooks (`hideWater`, `customLines`, `clearColor`, `cameraFollowHull`, `showRiggingLines`).
+- `src/ui/hud.ts` — Two-column glassmorphic HUD for `index.html` (vessel presets, Shipyard Designer navigation link, sailing/towing/helm controls, 4-solver parity panel, visualization toggles, sea state, telemetry grid, live Canvas 2D $GZ(\phi)$ curve with dynamic heel marker, interactive mass/ballast/cargo editor).
 - `src/main.ts` — Application bootstrap, fixed-cap simulation loop (`frame()`), auto-trim slew, rudder keyboard handler, 4-solver parity runner, and finite-state guards.
 
 ---
@@ -155,7 +164,7 @@ To capture realistic broadseamed camber, luffing, wrinkling, sheet-controlled tw
 
 ## 7. Verified Test & Parity Baselines
 
-### Unit Tests (`npm test` — 9 suites, 34/34 passing: 29 sailing + 5 NWP)
+### Unit Tests (`npm test` — 10 suites, 39/39 passing: 29 sailing + 5 designer + 5 NWP)
 | Test File | Verified Physics & Regressions |
 | :--- | :--- |
 | `tests/math.test.ts` (2) | Quaternion Euler round-trips, rotation composition, matrix inversion. |
@@ -166,6 +175,7 @@ To capture realistic broadseamed camber, luffing, wrinkling, sheet-controlled tw
 | `tests/panelHydro.test.ts` (4) | Sphere analytical $C_p = 1 - \frac{9}{4}\sin^2\theta$ & near-zero d'Alembert force, finite-span NACA 0012 lifting-line lift slope & induced drag, near-zero `0°` rudder yaw bias and symmetric opposite yaw torque at `±15°`, Fin-Keel vs. Full-Keel vs. Bar-Keel leeway physics. |
 | `tests/aeroVlm.test.ts` (4) | AR=6 flat wing lifting-line lift & quadratic induced drag, Frigate dead-downwind bluff drag & multi-mast wind shadow, Sloop vs. Cutter vs. Frigate upwind/downwind sailing polars & reefing, 35-knot gale + 75° knockdown + swell 6-DOF finite stability regression test. |
 | `tests/sailClothFsi.test.ts` (6) | Exact d'Alembert zero straight-ahead BEM potential drag & physical ITTC-57 hull resistance; near-inextensible CST membrane strain & taut sheet tension; dynamic boom/jib/sailcloth camber inversion across a tack with zero hardcoded `camberSign`; convecting UVLM free vortex wake ribbons & Wagner lift ramp; 36 m Frigate exceeding 10 knots (`~12 kn` equilibrium) in 35 kn beam wind under full coupled Cloth + UVLM FSI; Cutter 16 kn brisk taut mainsheet/jib-sheet tracking with zero haul-in overshoot. |
+| `tests/designer.test.ts` (5) | Shipyard watertightness & positive seaworthy stability ($GM_0 > 0.8\text{ m}$, AVS $> 85^\circ$) across all 7 starter templates and 3 hull families × 3 multihull layouts; symmetric twin catamaran rudder BEM yaw torque (`A3`+`A4`); coupled UVLM + XPBD Cloth FSI stability across all 8 sail archetypes (`A12`); independent multi-group yard bracing yaw torque (`A18`); 16+ sail adaptive GPU budget allocation (`A21`) and geometry-derived mast mass stability penalty (`A19`). |
 | `tests/nwp.test.ts` (5) | Cubed-sphere global NWP hydrostatic primitive equations, lake-at-rest, Williamson Case 2 rotation, moist trades/ITCZ/CAPE/diurnal cycle, and conservation checks. |
 
 ### Live WebGPU Benchmarks (0 Console / WGSL / WebGPU Errors)
@@ -176,4 +186,9 @@ To capture realistic broadseamed camber, luffing, wrinkling, sheet-controlled tw
   - **XPBD Cloth FSI** (`862` verts, 10 substeps): CPU `15.6 ms` · GPU `5.6 ms` (**2.8× speedup**) | Pos diff **`1.5e-2%`**
 - **Traditional Full-Keel Cutter 4-Solver Parity & Manual Sheet Control (16 kn Beam Wind):**
   - **Hydrostatics** (`1,580` tris): Force diff **`5.3e-6%`** · **3D BEM** (`609` panels): **`2.3e-1%`** · **3D UVLM** (`75` panels): **`7.7e-3%` / `2.5e-3%`** · **XPBD Cloth** (`363` verts): **`8.1e-2%`**
+- **Shipyard Twin-Mast Brig (`designer.html`, `53–56 FPS`, 4-Solver Parity on Custom Vessel):**
+  - **Hydrostatics** (`1,480` tris): CPU `2.6 ms` · GPU `1.8 ms` | Force diff **`5.9e-6%`**
+  - **3D Hull BEM** (`957` panels): CPU `209 ms` · GPU `27.1 ms` | Force diff **`3.9e-1%`**
+  - **3D Sail UVLM** (`160` panels): CPU `41.1 ms` · GPU `4.9 ms` | Force diff **`2.4e-3%`**
+  - **XPBD Cloth FSI** (`770` verts): CPU `15.6 ms` · GPU `4.8 ms` | Pos diff **`1.5e-2%`**
 - **Fin-Keel Sloop Coupled FSI + `Aero+Hydro Cp` (`55 FPS`, `19.5 ms/frame`):** Smooth billowing sails with live `Aero Cp`, underwater NACA fin/bulb `Hydro Cp`, taut running rigging, and convecting 3D UVLM wake ribbons with zero `NaN`/`Infinity`.

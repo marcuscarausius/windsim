@@ -1,0 +1,179 @@
+# WindSim Shipyard — Interactive Sailboat Designer & Sea Trials Guide
+
+This document is the architectural, data-model, and extension reference for **WindSim Shipyard** (`designer.html`, `src/designer/`), WindSim's interactive "Kerbal Space Program for the Age of Sail" vessel builder and sea-trials workbench.
+
+> **Companion Sailboat Docs:**
+> - **[ARCHITECTURE.md](./ARCHITECTURE.md)** — Core sailboat simulation architecture, coordinate conventions, shared WebGPU renderer, and test/parity baselines (`index.html`, `src/geometry/`, `src/physics/`, `src/render/`).
+> - **[SAILBOAT_NUMERICS.md](./SAILBOAT_NUMERICS.md)** — Mathematical formulations and discretizations of the 5 coupled WebGPU/CPU physics solvers.
+> - **[SAILBOAT_ASSUMPTIONS.md](./SAILBOAT_ASSUMPTIONS.md)** — Audit of baked-in assumptions (`A1`–`A22`), tracking which `[DSE]` limitations have been lifted by Shipyard and which remain for future milestones.
+
+---
+
+## 1. Design Goals & Two-Mode UX Flow
+
+WindSim Shipyard separates **vessel authoring** from **live physics sea trials** while reusing the exact same 5-solver WebGPU/CPU simulation engine (`Hydrostatics`, `KelvinWake`, `PanelHydro BEM`, `AeroVlm UVLM`, `SailCloth XPBD`) without modifying any core WGSL compute shaders.
+
+```mermaid
+flowchart LR
+    subgraph Design["Design Mode (Shipyard — No Physics)"]
+        S1["Step 1: Hull & Keel\n(3 Hull Families · Mono/Cat/Tri)"] --> S2["Step 2: Masts & Sails\n(Arbitrary Masts · 8 Sail Types)"]
+        S2 --> S3["Step 3: Trim & Mass\n(Named Trim Channels · Auto/Manual Ballast)"]
+        S1 -.-> Inspect["Live Naval Inspector\nGM0, GZ(phi), CE vs CLR, GPU Budgets"]
+        S2 -.-> Inspect
+        S3 -.-> Inspect
+    end
+    Design -->|"Launch Sea Trials ▶"| Test["Sea Trials Mode\n(Live 5-Solver WebGPU/CPU Physics\n+ Dynamic Multi-Channel Trim HUD)"]
+    Test -->|"◀ Return to Designer"| Design
+```
+
+### Key UX & Lifecycle Properties
+1. **Initial State (`mode = 'design'`):** Opens centered on a stationary vessel (`blank_hull` by default, with 6 additional rigged starter templates available) in Step 1 (`Hull & Keel`). No physics stepping occurs; the ocean waterplane is hidden (`hideWater: true`) and replaced by a studio waterline metric grid (`z = 0`), hull axis arrows, `CG`/`CB`/`CE`/`CLR` balance markers, and active mast/sail selection highlights.
+2. **Coalesced Live Rebuilds:** Rapid slider drags set a single dirty-level flag (`pendingDesignDirty: 'hull' | 'rig' | 'mass'`) that flushes once per `requestAnimationFrame`:
+   - `'hull'`: rebuilds watertight hull + appendages → re-uploads to `hydroGPU` & `wakeGPU` → rebuilds rig/sails & mass → recomputes calm-water stability & waterline metrics → rebinds `renderer.setVesselMeshes(...)`.
+   - `'rig'`: rebuilds masts/sails/spars & rig mass → updates `renderer.updateRigAndSailMeshes(...)` → recomputes stability & waterline metrics.
+   - `'mass'`: recomputes `MassProperties`, `StabilitySummary`, and equilibrium sinkage `z` → dispatches `hydroGPU.dispatchMetricsOnly(...)`.
+3. **Zero-Churn GPU Lifecycle Across Design ↔ Test:** All 5 GPU solver objects (`KelvinWakeGPU`, `HydrostaticsGPU`, `PanelHydroGPU`, `AeroVlmGPU`, `SailClothGPU`) are instantiated once in `bootstrapDesigner()` and reused cleanly across mode switches (`uploadMesh`, `setConfig`, `uploadMeshTopology`, `reset()`), gated by `frameInFlight` so `mapAsync` readbacks can never race or abort.
+
+---
+
+## 2. Module Map (`src/designer/` & Shared Core Hooks)
+
+| File | Responsibility |
+| :--- | :--- |
+| [designer.html](designer.html) | Multi-page Vite entry point mounting `#gpu-canvas`, `#hud-root`, and `src/designer/designerMain.ts`. |
+| [src/designer/vesselBlueprint.ts](src/designer/vesselBlueprint.ts) | Serializable `VesselBlueprint` (`version: 1`) JSON schema, material density specs (`HULL_MATERIAL_SPECS`), sail labels, and deep-clone helper. |
+| [src/designer/hullBuilder.ts](src/designer/hullBuilder.ts) | Parametric hull generators (`classic`, `wigley`, `hardChine`), multihull assembly (`monohull`, `catamaran`, `trimaran`), guaranteed-non-intersecting keel/rudder placement, Gauss-divergence design waterline volume & CLR estimator, and geometry-derived mass/ballast compiler (`buildBlueprintMassItems`). |
+| [src/designer/rigBuilder.ts](src/designer/rigBuilder.ts) | Arbitrary 3D mast & bowsprit resolver, 8-archetype data-driven sail compiler, adaptive GPU mesh budget allocator, geometry-derived rig mass/windage, area-weighted 3D Center of Effort (`ceLocal`), generalized multi-group Auto-Trim (`computeBlueprintAutoTrim`), and smart part factories (`createDefaultMastForHull`, `createDefaultSailForMast`). |
+| [src/designer/starterTemplates.ts](src/designer/starterTemplates.ts) | 7 ready-to-sail or blank starter blueprints showcasing all hull families, multihull layouts, sail archetypes, and multi-channel trim groups. |
+| [src/designer/designerUi.ts](src/designer/designerUi.ts) | Dual-mode UI controller: top mode bar (vessel name, `Launch Sea Trials ▶` / `◀ Return to Designer`, cross-page links), Design Mode 3-step workbench & Naval Architecture Inspector, and Sea Trials Mode dynamic multi-group trim HUD & telemetry. |
+| [src/designer/designerMain.ts](src/designer/designerMain.ts) | Application entry point, Design Mode studio overlay builder (`buildDesignOverlayLines`), coalesced rebuild loop, `enterTestMode()` / `enterDesignMode()` transitions, and 5-solver Sea Trials physics + 4-solver parity runner. |
+| [src/designer/designer.css](src/designer/designer.css) | Dedicated top-band layout (`padding-top: 62px` so the mode bar never overlaps side panels), stepper tabs, item cards, budget bars, and trim-group boxes. |
+| [tests/designer.test.ts](tests/designer.test.ts) | 5 Vitest integration suites covering watertightness/stability across all templates & hull matrices, twin catamaran rudder BEM yaw torque, coupled UVLM + XPBD Cloth FSI for all 8 sail types, independent multi-group bracing, GPU budget allocation, and honest rig-mass stability scaling. |
+
+### Shared Core Generalizations Added for Shipyard
+All core WGSL shaders (`hydrostatics.wgsl`, `kelvinWake.wgsl`, `panelHydro.wgsl`, `aeroVlm.wgsl`, `sailCloth.wgsl`) remain **unchanged**. Targeted `[DSE]` generalizations were added cleanly to shared geometry/CPU topology helpers (100% backward-compatible with `index.html` and all 34 original tests):
+- **[src/geometry/mesh.ts](src/geometry/mesh.ts):** Optional `hingeY?: number` on `RudderArticulation` and `applyRuddersDeflection()` for multi-rudder articulation (`A3`).
+- **[src/geometry/hullPresets.ts](src/geometry/hullPresets.ts):** Exported `loftClosedRings()` so custom hull families reuse exact port–starboard mirrored quad triangulation diagonals.
+- **[src/geometry/sailplan.ts](src/geometry/sailplan.ts):** Extended `SailKind` to 8 types, added optional `SailAttachmentSpec` (`pinnedEdges`, `pinnedCorners`, `sparTracks`, `lraMode`, `loadRouteMode`, `riggedCorners`, `reversibleEdges`, `bellyMode`, `stretchCompliance`), added `groupAnglesDeg` / `groupReefFrac` to `SailTrimState` (`A12`, `A18`), and exported `rotAroundAxisZ()` + `appendTaperedSpar()` (`A13`).
+- **[src/physics/sailClothCpu.ts](src/physics/sailClothCpu.ts):** Generalized `computePinTargets()` to bilinear corner interpolation (exact for any pinned edge or corner) and switched `distributeAeroForcesToCloth()` to read data-driven `sr.loadRouteMode` and `sr.riggedCornerMask`.
+- **[src/render/webgpuRenderer.ts](src/render/webgpuRenderer.ts):** Added optional `RenderOptions` fields (`hideWater`, `showRiggingLines`, `clearColor`, `customLines`, `cameraFollowHull`) for clean studio rendering without adding a new shader pipeline.
+
+---
+
+## 3. `VesselBlueprint` Schema (`version: 1`)
+
+Every custom vessel is fully captured by a single JSON-serializable `VesselBlueprint` object ([src/designer/vesselBlueprint.ts](src/designer/vesselBlueprint.ts)) with export/import (`*.windsim.json`):
+
+```ts
+interface VesselBlueprint {
+  version: 1;
+  name: string;
+  description: string;
+  hull: HullDesignParams;          // family, layout, material, dimensions, family-specific shape params, multihull spacing
+  keel: KeelDesignParams;          // 'none' | 'bar' | 'fin' | 'twinFin' + chords, depth, bulb, twin spacing
+  rudder: RudderDesignParams;      // 'transom' | 'spade' | 'none' + chord, depth, xFrac, thickness
+  bowsprit: BowspritBlueprint;     // enabled, length, steeve angleDeg, radius
+  masts: MastBlueprint[];          // arbitrary array: id, name, xFrac, yOffset, height, rakeDeg, baseRadius, spreaders
+  trimGroups: TrimGroupBlueprint[];// arbitrary named channels: id, name, controlKind ('brace' | 'sheet')
+  sails: CustomSailBlueprint[];    // arbitrary array referencing mastId & trimGroupId across all 8 sail kinds
+  mass: BallastAndMassBlueprint;   // autoBallast, ballastKg, ballastXFrac, customItems: MassItem[]
+}
+```
+
+---
+
+## 4. Parametric Hull, Multihull & Mass Architecture (`hullBuilder.ts`)
+
+### 4.1 Supported Hull Families & Extensibility Pattern
+Each hull family implements a `SingleHullEval` (`halfBeamAt(x)`, `sheerZAt(x)`, `bottomZAt(x)`) and generates closed CCW cross-section rings lofted via `loftClosedRings()`:
+1. **`classic` — Classic Parametric Displacement Hull:** Generalized wineglass/U-bilge/hard-chine monohull or demihull with configurable `maxBeamPos`, `bowFullness`, `transomFraction`, `wineglass`, `tumblehome` (negative = flare, positive = warship inward tumblehome), `rocker`, `chineHardness`, and optional integrated timber bar/full keel.
+2. **`wigley` — Generalized Parabolic / Analytical Slender Hull:** Half-beam $\propto (1 - |2u - 1|^{p_x})(1 - |z/T|^{p_z})$ with configurable longitudinal (`longitudinalExp`) and vertical (`verticalExp`) exponents plus optional bow/stern sheer.
+3. **`hardChine` — Sharpie / Barge / Flat-Bottomed Hull:** Flat or shallow-V bottom (`bottomWidthFrac`, `deadriseDeg`) meeting crisp planar flared sides with configurable `bowTaper` (pointed sharpie to blunt scow/barge), `transomFraction`, and `rocker`.
+
+**How to add future academic hull parametrizations (e.g., NURBS/B-Spline, Lackenby $C_P$/LCB shift, Series 60, Delft Systematic Yacht Series):**
+1. Add the new discriminant to `HullFamily` and its optional/default parameters to `HullDesignParams` in [vesselBlueprint.ts](src/designer/vesselBlueprint.ts).
+2. Add its analytic evaluator branch in `makeSingleHullEvaluator()` and its ring generator branch in `generateSingleParametricHull()` in [hullBuilder.ts](src/designer/hullBuilder.ts), preserving strictly positive stem/stern half-width (`>= 0.018 m`) so end caps stay non-degenerate and `loftClosedRings()` preserves mirrored diagonals.
+3. Add its parameter slider block in `appendHullStepContent()` in [designerUi.ts](src/designer/designerUi.ts) and include the new family in the watertight matrix test in [tests/designer.test.ts](tests/designer.test.ts).
+
+### 4.2 Guaranteed Watertight, Non-Intersecting Assembly (`A1`, `A3`, `A4`)
+- **Multihulls:** Catamaran demihulls sit at $y = \pm S/2$ with watertight box crossbeams placed strictly between inner gunwales (`spanY = spacing - beam - 0.14`) above `z = 0.88 * freeboard`, plus a raised centerline spine pod for clean centerline mast stepping. Trimarans place slender parabolic outrigger amas at $y = \pm S_{\text{ama}}$ with strictly non-overlapping port/starboard crossbeams.
+- **Appendage Clearance:** Detached `fin` / `twinFin` keels and `spade` rudders sample `minBottomZOver(xMin, xMax)` along the actual hull bottom profile and set `zTop = minBottomZ - 0.04` (transom rudders sit at `xLE = -length/2 - 0.06`), guaranteeing zero sub-mesh self-intersection for Morino BEM regardless of user draft/rocker edits.
+- **Twin Rudders:** On catamarans, `rudder.type !== 'none'` generates twin rudders at `hingeY = ±spacing/2`, both articulated cleanly via `applyRuddersDeflection()`.
+
+### 4.3 Design Waterline Metrics & Geometry-Derived Mass (`A19`)
+- `computeDesignWaterlineMetrics()` clips every hull/appendage triangle against $z \le 0$ and integrates exact submerged volume via Gauss's divergence theorem ($\nabla = \iint_{S_{\text{wet}}} z\,n_z\,dA$) alongside side-projected lateral area to estimate `approxClrX`.
+- `buildBlueprintMassItems()` derives:
+  1. **Hull Shell Mass:** `surfaceArea * shellKgPerM2 * (L/12)^0.35`, with structural CG positioned slightly below the hollow enclosed centroid (`min(centroid.z, 0.22 * (freeboard - draft))`) to reflect heavy lower floors/keelson vs. light upper topsides.
+  2. **Rig Mass:** Cylinder volume of every placed mast, bowsprit, yard, boom, gaff, sprit, and spreader × `sparDensityKgM3` (+ standing rigging multiplier) + sail canvas mass at each sail's exact 3D centroid.
+  3. **Ballast:** When `autoBallast` is enabled, targets `98%` of design waterline displacement (`designSubmergedVolume * 1025`) with a monohull minimum floor (`22%`), placed automatically in the keel bulb or bilge pocket (`ballastCenterZ`).
+
+---
+
+## 5. Composable Rig, 8 Sail Archetypes & Trim Groups (`rigBuilder.ts`)
+
+### 5.1 Data-Driven Mapping of All 8 Sail Archetypes (`A12`)
+
+Every sail compiles into a structured `(nu × nv)` quad patch (`2:1` nested cloth mesh) with explicit `SailAttachmentSpec`, running rigging cables, and dynamic spars:
+
+| Sail Kind | Pinned Vertices | LRA Mode | Spar Tracks | Running Rigging Cables | Dynamic Rendered Spars | VLM Reversible? |
+| :--- | :--- | :--- | :--- | :--- | :--- | :---: |
+| **`square`** | `head` edge | `fromHead` | None | Port & Stbd tack/sheet blocks | Braced upper yard | Yes |
+| **`main`** (Bermudan) | `luff` edge | `fromLuff` | `foot` (loose shelf) | Rigid boom, topping lift, mainsheet | Live-tracked boom | No |
+| **`gaff`** | `luff` edge | `fromLuff` | `head` (rigid) + `foot` (loose) | Rigid boom, topping lift, mainsheet, rigid gaff, peak halyard, gaff vang | Live-tracked boom + gaff | No |
+| **`jib`** / Staysail | `luff` edge | `fromLuff` | None | Dual Port/Stbd inboard fairlead sheets | None (stay-hung) | No |
+| **`lateen`** | `luff` edge (diagonal yard) | `fromLuff` | None | Aft traveler sheet, light clew lift | Pivoting diagonal lateen yard | No |
+| **`sprit`** | `luff` edge | `fromLuff` | Optional `foot` (if boomed) | Rigid diagonal sprit (snotter→peak), peak halyard, vang, sheet (+ optional boom/lift) | Live-tracked diagonal sprit (+ optional boom) | No |
+| **`junk`** (Chinese) | `head` edge + `luffFoot` corner | `fromHead` | `foot` (tight boom track) | Rigid balanced boom, topping lift, sheet + 3–6 stiff full battens | Balanced upper yard + live-tracked boom | No |
+| **`spinnaker`** | `luffHead` + `luffFoot` corners only | `fromPinnedCorners` | None | Dual Port/Stbd outboard sheets | None (free-flying chute) | No |
+
+> **GPU Race-Freedom Invariant for LRA Tethers:** In `sailCloth.wgsl`, distance colors `4` and `5` execute in parallel without atomics. Every constraint in color `4` and color `5` must have a strictly pinned vertex (`invMass == 0`) as `i0` and a **unique** free vertex as `i1` within that color. All three `lraMode` topologies (`fromHead`, `fromLuff`, `fromPinnedCorners`) strictly preserve this invariant.
+
+### 5.2 Arbitrary Named Trim Channels (`A18`)
+- Each `CustomSailBlueprint` references a `trimGroupId` matching a `TrimGroupBlueprint` (`controlKind: 'brace' | 'sheet'`).
+- `evalCorners(trim)` and `evalRigging(trim)` read `trim.groupAnglesDeg?.[groupId]` (and optional `groupReefFrac?.[groupId]`), falling back gracefully to legacy global channels if absent.
+- In Sea Trials Mode, `designerUi.ts` dynamically generates one control card per active trim group with its own **Auto** checkbox and live slider, allowing independent fore/main/mizzen yard bracing (boxhauling), independent port/starboard biplane trimming, or mixed auto + manual control.
+- `computeBlueprintAutoTrim()` computes optimal per-group target angles from `awaRad` (distinguishing square brace groups, headsail groups, spinnaker-only groups, and main/lateen/junk/sprit groups).
+
+### 5.3 Adaptive GPU Mesh Budget Allocator (`A21`)
+To ensure player-built vessels never silently truncate GPU buffers in the untouched compute shaders, `hullBuilder.ts` and `allocateSailGridBudget()` in `rigBuilder.ts` enforce:
+
+| Resource | Hard GPU Solver Ceiling | Shipyard Allocator Target | Where Enforced |
+| :--- | :---: | :---: | :--- |
+| Hull total tris | `4,096` (`PanelHydroGPU.maxMeshTris`) | `900–2,100` (adaptive `stations`/`profileSteps` by layout) | `hullBuilder.ts` |
+| Submerged BEM panels | `1,600` (`PanelHydroGPU.MAX_PANELS`) | `< 1,450` | `hullBuilder.ts` |
+| Coarse UVLM sail panels | `256` (`AeroVlmGPU.MAX_PANELS`) | `<= 240` | `allocateSailGridBudget()` |
+| Fine XPBD cloth verts (`2:1`) | `1,280` (`SailClothGPU.MAX_VERTS`) | `<= 1,220` | `allocateSailGridBudget()` |
+| Free-wake rings (`5 × TE`) | `384` (`MAX_WAKE_RINGS`) | `<= 360` (`<= 72` TE panels) | `allocateSailGridBudget()` |
+| Cloth packed constraint `vec4`s | `16,384` (`SailClothGPU.MAX_PACKED_VEC4`) | `<= 15,200` | `allocateSailGridBudget()` |
+| Running rigging cables | `64` (`SailClothGPU`) | Warned in Inspector if `> 64` | `buildRigFromBlueprint()` |
+| Rig collision capsules | `32` (`SailClothGPU`) | Clamped `<= 32` | `buildCapsules()` |
+
+---
+
+## 6. Starter Templates & Verified Baselines
+
+Seven starter templates live in [src/designer/starterTemplates.ts](src/designer/starterTemplates.ts):
+1. **`sloop_modern`** — Fin-Keel Bermudan Sloop (composite hull, NACA fin + lead bulb, spade rudder, Bermudan main + 115% Genoa).
+2. **`brig_independent_yards`** — Age-of-Sail Twin-Mast Brig (oak warship hull, bar keel, transom rudder, independent `Fore Yards` & `Main Yards` brace channels + gaff spanker + bowsprit jib + port/starboard broadsides).
+3. **`caravel_lateen`** — Mediterranean Lateen Caravel (wineglass hull, twin diagonal lateen yards).
+4. **`junk_schooner`** — Chinese Junk Schooner (hard-chine hull, twin full-battened balanced Chinese Junk sails).
+5. **`dutch_spritsail_barge`** — Thames / Dutch Spritsail Barge (flat-bottomed hard-chine hull, twin bilge keels, loose-footed diagonal spritsail + bowsprit jib).
+6. **`biplane_catamaran`** — Twin-Mast Ocean Catamaran (twin parabolic demihulls, crossbeams, twin daggerboards, twin synchronized rudders, off-center port/stbd biplane masts & independent sheet channels).
+7. **`blank_hull`** — Clean customizable bare hull (default startup state on `designer.html`).
+
+### Verified Live WebGPU Parity Baseline (Twin-Mast Brig, `53–56 FPS`, 0 Console/WGSL Errors)
+- **Hydrostatics** (`1,480` tris): CPU `2.6 ms` · GPU `1.8 ms` | Force diff **`5.9e-6%`**
+- **3D Hull BEM** (`957` active panels): CPU `209 ms` · GPU `27.1 ms` | Force diff **`3.9e-1%`**
+- **3D Sail UVLM** (`160` panels): CPU `41.1 ms` · GPU `4.9 ms` | Force diff **`2.4e-3%`**
+- **XPBD Cloth FSI** (`770` verts, 10 substeps): CPU `15.6 ms` · GPU `4.8 ms` | Pos diff **`1.5e-2%`**
+
+---
+
+## 7. Roadmap for Future Shipyard Development
+
+Near-term architectural extensions designed to slot cleanly into `VesselBlueprint` and the existing builders:
+1. **Independent Spars & Expanded Sail Control Lines:** Decouple yards, booms, gaffs, and sprits into first-class attachable spar parts, and map fine shape controls onto existing XPBD parameters: **outhaul** (modulating foot `looseMaxSag` and foot tension), **cunningham / halyard tension** (modulating luff boltrope rest length / draft position), **boom vang** (dedicated unilateral mast-base-to-boom-mid cable controlling twist independently of mainsheet), **downhaul / brails** (per-group `groupReefFrac` furling), and **custom deck cleat fairlead placement**.
+2. **Additional Academic Hull Parametrizations:** Add NURBS/B-Spline control-point hulls, Lackenby $C_P$/LCB affine distortion of base hulls, and asymmetric Pacific proa / outrigger layouts (`hullBuilder.ts` + `±160°` symmetric stability sweep for `A11`).
+3. **Interactive 3D Viewport Picking & Gizmos:** Raycast clicks in Design Mode onto masts, sails, and deck hardpoints to select/drag parts directly in 3D alongside the numeric sliders.
+4. **Remaining Physics Generalizations (from [SAILBOAT_ASSUMPTIONS.md](./SAILBOAT_ASSUMPTIONS.md)):** Per-sail square-edge reversal (`A15`, unlocking true counter-braced boxhauling aerodynamics), dry-hull windage (`A10`), bluff-body drag gating (`A7`), knocked-down sail water drag (`A16`), approximate hydrodynamic added mass (`A9`), and KSP-style mast/rigging stress meters & demasting (`A20`).
+5. **Automated VPP Polar Generator:** Background wind-angle sweep (`35°..180°`) inside Shipyard to preview predicted boat speed and VMG polar curves before launching Sea Trials.

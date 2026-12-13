@@ -16,6 +16,14 @@ import renderWgsl from './shaders.wgsl?raw';
 
 export type HullVizMode = 0 | 1 | 2 | 3; // 0 = Natural, 1 = Pressure, 2 = Wet + Wire, 3 = Hydro Cp (3D BEM)
 
+export interface DebugLineSegment {
+  a: Vec3;
+  b: Vec3;
+  r: number;
+  g: number;
+  bl: number;
+}
+
 export interface RenderOptions {
   vizMode: HullVizMode;
   waterAlpha: number;
@@ -26,6 +34,16 @@ export interface RenderOptions {
   wakeHeatmap: boolean;
   wakeEnabled: boolean;
   maxPressureScalePa: number;
+  /** Hide ocean waterplane (used in Shipyard Design Mode) */
+  hideWater?: boolean;
+  /** Toggle physical running rigging lines (defaults to true) */
+  showRiggingLines?: boolean;
+  /** Optional custom background clear color (defaults to ocean dark navy) */
+  clearColor?: { r: number; g: number; b: number; a: number };
+  /** Optional extra 3D debug/overlay line segments in world coordinates (grid, CE/CLR markers, selection highlights) */
+  customLines?: readonly DebugLineSegment[];
+  /** Whether camera follows hull origin XY (defaults to true) */
+  cameraFollowHull?: boolean;
 }
 
 // SceneUniforms: 2 mat4 (32) + 5 vec4 (20) + 4*2 vec4 waves (32) = 84 floats = 336 bytes
@@ -671,7 +689,7 @@ export class WebGPURenderer {
     }
 
     // Draw physical running rigging ropes (sheets, tacks, topping lifts, peak halyards, vangs!)
-    if (this.currentSailMesh?.clothTopology) {
+    if ((opts.showRiggingLines ?? true) && this.currentSailMesh?.clothTopology) {
       const pos = this.currentSailMesh.positions;
       for (const cable of this.currentSailMesh.clothTopology.cables) {
         if (cable.bilateral) continue; // Rigid booms & gaffs are already rendered as 3D timber/carbon spars
@@ -764,6 +782,12 @@ export class WebGPURenderer {
       }
     }
 
+    if (opts.customLines) {
+      for (const seg of opts.customLines) {
+        this.pushLine(seg.a, seg.b, seg.r, seg.g, seg.bl);
+      }
+    }
+
     if (this.lineVertCount > 0) {
       this.device.queue.writeBuffer(
         this.lineVertexBuffer,
@@ -792,7 +816,9 @@ export class WebGPURenderer {
     if (!this.hullVertexBuffer || !this.sceneBindGroup) return;
 
     const hullOrigin = getHullOriginWorld(state, massProps);
-    camera.followTarget = vec3(hullOrigin.x, hullOrigin.y, 0);
+    if (opts.cameraFollowHull ?? true) {
+      camera.followTarget = vec3(hullOrigin.x, hullOrigin.y, 0);
+    }
 
     const aspect = this.width / this.height;
     const { viewProj, eye } = camera.getViewProj(aspect);
@@ -834,12 +860,13 @@ export class WebGPURenderer {
     this.buildDebugLines(state, massProps, massItems, hydro, panelHydro, aero, wind, opts, vesselLength);
 
     const encoder = this.device.createCommandEncoder({ label: 'Frame Render' });
+    const clearCol = opts.clearColor ?? { r: 0.06, g: 0.11, b: 0.18, a: 1.0 };
     const pass = encoder.beginRenderPass({
       colorAttachments: [
         {
           view: this.msaaTexture!.createView(),
           resolveTarget: this.context.getCurrentTexture().createView(),
-          clearValue: { r: 0.06, g: 0.11, b: 0.18, a: 1.0 },
+          clearValue: clearCol,
           loadOp: 'clear',
           storeOp: 'discard',
         },
@@ -871,10 +898,18 @@ export class WebGPURenderer {
       pass.draw(this.sailVertexCount);
     }
 
-    pass.setPipeline(this.waterPipeline);
-    pass.setVertexBuffer(0, this.waterVertexBuffer);
-    pass.setIndexBuffer(this.waterIndexBuffer, 'uint32');
-    pass.drawIndexed(this.waterIndexCount);
+    if (!opts.hideWater) {
+      pass.setPipeline(this.waterPipeline);
+      pass.setVertexBuffer(0, this.waterVertexBuffer);
+      pass.setIndexBuffer(this.waterIndexBuffer, 'uint32');
+      pass.drawIndexed(this.waterIndexCount);
+    }
+
+    if (opts.customLines) {
+      for (const seg of opts.customLines) {
+        this.pushLine(seg.a, seg.b, seg.r, seg.g, seg.bl);
+      }
+    }
 
     if (this.lineVertCount > 0) {
       pass.setPipeline(this.linePipeline);

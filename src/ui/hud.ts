@@ -173,7 +173,10 @@ export class HudController {
     left.innerHTML = `
       <div class="title-row">
         <h1>WINDSIM</h1>
-        <span class="badge">M5 · Cloth FSI + UVLM</span>
+        <div style="display:flex;gap:5px;align-items:center">
+          <a href="./designer.html" class="badge" style="text-decoration:none;cursor:pointer">Shipyard Designer →</a>
+          <span class="badge">M5 · Cloth FSI</span>
+        </div>
       </div>
     `;
 

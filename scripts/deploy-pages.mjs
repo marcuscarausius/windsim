@@ -15,8 +15,12 @@ import { join, resolve } from 'node:path';
 const rootDir = resolve(process.cwd());
 const distDir = join(rootDir, 'dist');
 
-if (!existsSync(join(distDir, 'index.html')) || !existsSync(join(distDir, 'weather.html'))) {
-  console.error('dist/index.html or dist/weather.html missing. Run `npm run build` first.');
+if (
+  !existsSync(join(distDir, 'index.html')) ||
+  !existsSync(join(distDir, 'designer.html')) ||
+  !existsSync(join(distDir, 'weather.html'))
+) {
+  console.error('dist/index.html, dist/designer.html, or dist/weather.html missing. Run `npm run build` first.');
   process.exit(1);
 }
 

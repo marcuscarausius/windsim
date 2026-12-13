@@ -7,7 +7,7 @@ import {
   recomputeSailMeshNormals,
 } from '../geometry/sailplan';
 import { quatConjugate, quatRotateVec3 } from '../math/quat';
-import { Vec3, v3Lerp, vec3 } from '../math/vec3';
+import { v3Lerp, vec3 } from '../math/vec3';
 import { AIR_DENSITY } from './aeroVlmCpu';
 import { GRAVITY, RigidBodyState } from './rigidBody';
 
@@ -106,16 +106,14 @@ export function computePinTargets(
   for (let i = 0; i < topo.vertCount; i++) {
     if (!topo.isPinned[i]) continue;
     const sIdx = topo.vertSailIdx[i];
-    const sail = plan.sails[sIdx];
     const c = cornerCache[sIdx];
-    let p: Vec3;
-    if (sail.kind === 'square') {
-      // Pinned along upper braced yard (v = 1, u in [0..1] from port yardarm to stbd yardarm)
-      p = v3Lerp(c.luffHead, c.leechHead, topo.vertU[i]);
-    } else {
-      // Pinned along mast or forestay (u = 0, v in [0..1] from tack to head)
-      p = v3Lerp(c.luffFoot, c.luffHead, topo.vertV[i]);
-    }
+    const u = topo.vertU[i];
+    const v = topo.vertV[i];
+    // General bilinear corner interpolation: exact for any pinned edge (luff u=0, head v=1, foot v=0, leech u=1)
+    // and any individual pinned corner (spinnaker/junk tack & head) without kind-specific branching!
+    const pFoot = v3Lerp(c.luffFoot, c.leechFoot, u);
+    const pHead = v3Lerp(c.luffHead, c.leechHead, u);
+    const p = v3Lerp(pFoot, pHead, v);
     outTargets[i * 4 + 0] = p.x;
     outTargets[i * 4 + 1] = p.y;
     outTargets[i * 4 + 2] = p.z;
@@ -229,17 +227,17 @@ export function distributeAeroForcesToCloth(
       // letting interior cloth retain strong flutter damping up to 35 kt!
       const sr = topo.sails[p.sailIndex];
       let localScale = 1.0;
-      if (sr && sr.kind !== 'square') {
+      if (sr && sr.loadRouteMode !== 'none') {
         const uCent = p.vCenter >= 0 ? topo.vertU[p.vCenter] : 0.5 * (topo.vertU[p.v00] + topo.vertU[p.v10]);
         const vCent = p.vCenter >= 0 ? topo.vertV[p.vCenter] : 0.5 * (topo.vertV[p.v00] + topo.vertV[p.v01]);
         const cornerShare = 0.48 * uCent; // 0 at luff, up to 48% near leech (~24% of total sail force)
         localScale = 1.0 - cornerShare;
-        if (sr.kind === 'gaff') {
+        if (sr.loadRouteMode === 'clewAndPeak') {
           const peakFrac = vCent * vCent;
           addNode(sr.vLeechFoot, fl.x, fl.y, fl.z, vMag, cornerShare * (1.0 - peakFrac));
           addNode(sr.vLeechHead, fl.x, fl.y, fl.z, vMag, cornerShare * peakFrac);
         } else {
-          // Bermudan main or jib: transmit clew load path directly to boom clew / jib clew
+          // Bermudan main, jib, lateen, junk, or spinnaker: transmit clew load path directly to clew hardware
           addNode(sr.vLeechFoot, fl.x, fl.y, fl.z, vMag, cornerShare);
         }
       }
@@ -277,10 +275,11 @@ export function distributeAeroForcesToCloth(
     const area = Math.max(0.02, topo.vertArea[i]);
     const sr = topo.sails[topo.vertSailIdx[i]];
     const isRigCorner =
-      sr &&
-      (((sr.kind === 'main' || sr.kind === 'gaff') && i === sr.vLeechFoot) ||
-        (sr.kind === 'gaff' && i === sr.vLeechHead) ||
-        (sr.kind === 'jib' && i === sr.vLeechFoot));
+      !!sr &&
+      ((i === sr.vLuffFoot && (sr.riggedCornerMask & 1) !== 0) ||
+        (i === sr.vLeechFoot && (sr.riggedCornerMask & 2) !== 0) ||
+        (i === sr.vLeechHead && (sr.riggedCornerMask & 4) !== 0) ||
+        (i === sr.vLuffHead && (sr.riggedCornerMask & 8) !== 0));
     // Strong Robin normal damping on thin interior cloth (kills 35 kt flutter cleanly!),
     // paired with sail-area-proportional critical damping on rigged clew/peak hardware so
     // booms & jibs swing immediately to taut sheet stops at 16 kt without ringing at 35 kt!

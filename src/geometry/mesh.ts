@@ -54,6 +54,8 @@ export interface RudderArticulation {
   hingeX: number;
   /** Rudder hinge post Z reference coordinate (m) */
   hingeZ: number;
+  /** Optional rudder hinge post Y coordinate (m, defaults to 0 for centerline rudders; ±spacing/2 for twin rudders) */
+  hingeY?: number;
 }
 
 export interface MeshValidationResult {
@@ -244,11 +246,48 @@ export function recomputeVertexNormals(
 }
 
 /**
- * Articulate the rudder sub-mesh vertices around its vertical hinge axis (x = hingeX, y = 0)
+ * Articulate one or more rudder sub-meshes around their respective vertical hinge axes (hingeX, hingeY, z)
  * by rudderAngleRad:
  *   positive rudderAngleRad = trailing edge swings to PORT (+Y), generating starboard-pointing
  *   rudder sideforce (-Y) at the stern -> turns bow to PORT (+Yaw)!
- *   (Matches standard sailboat helm/turn sign: positive helm = turn to port.)
+ */
+export function applyRuddersDeflection(
+  basePositions: Float32Array,
+  mesh: HullMesh,
+  rudders: readonly RudderArticulation[],
+  rudderAngleRad: number,
+): void {
+  mesh.positions.set(basePositions);
+  if (rudders.length === 0 || Math.abs(rudderAngleRad) < 1e-6) {
+    recomputeVertexNormals(mesh.positions, mesh.indices, mesh.normals);
+    return;
+  }
+
+  // Trailing edge lies at x < hingeX (dx < 0). Rotating around +Z by theta = -rudderAngleRad
+  // swings trailing edge to PORT (+Y) when rudderAngleRad > 0 -> bow turns PORT (+Yaw).
+  const theta = -rudderAngleRad;
+  const c = Math.cos(theta);
+  const s = Math.sin(theta);
+
+  for (const rudder of rudders) {
+    const hy = rudder.hingeY ?? 0;
+    for (let v = rudder.vertStart; v < rudder.vertEnd; v++) {
+      const bx = basePositions[v * 3 + 0];
+      const by = basePositions[v * 3 + 1];
+      const bz = basePositions[v * 3 + 2];
+      const dx = bx - rudder.hingeX;
+      const dy = by - hy;
+      mesh.positions[v * 3 + 0] = rudder.hingeX + dx * c - dy * s;
+      mesh.positions[v * 3 + 1] = hy + dx * s + dy * c;
+      mesh.positions[v * 3 + 2] = bz;
+    }
+  }
+
+  recomputeVertexNormals(mesh.positions, mesh.indices, mesh.normals);
+}
+
+/**
+ * Articulate a single rudder sub-mesh around its vertical hinge axis.
  */
 export function applyRudderDeflection(
   basePositions: Float32Array,
@@ -256,35 +295,7 @@ export function applyRudderDeflection(
   rudder: RudderArticulation | undefined,
   rudderAngleRad: number,
 ): void {
-  mesh.positions.set(basePositions);
-  if (!rudder || Math.abs(rudderAngleRad) < 1e-6) {
-    recomputeVertexNormals(mesh.positions, mesh.indices, mesh.normals);
-    return;
-  }
-
-  // Trailing edge lies at x < hingeX (dx < 0). Rotating around +Z by -angle swings (-1, 0) -> (-cos, +sin):
-  // wait: let's verify! Rotate (dx, dy) around +Z by theta:
-  //   dx' = dx*cos - dy*sin
-  //   dy' = dx*sin + dy*cos
-  // For dx < 0, dy = 0: dy' = dx * sin(theta).
-  // So for trailing edge to swing to PORT (+Y) when rudderAngleRad > 0, we rotate by theta = -rudderAngleRad!
-  // Let's check: dx = -1, theta = -0.3 -> dy' = (-1) * (-0.295) = +0.295 (+Y, PORT)!
-  // Water hitting port side of rudder pushes rudder to STARBOARD (-Y) -> stern pushes starboard -> bow turns PORT (+Yaw)!
-  const theta = -rudderAngleRad;
-  const c = Math.cos(theta);
-  const s = Math.sin(theta);
-
-  for (let v = rudder.vertStart; v < rudder.vertEnd; v++) {
-    const bx = basePositions[v * 3 + 0];
-    const by = basePositions[v * 3 + 1];
-    const bz = basePositions[v * 3 + 2];
-    const dx = bx - rudder.hingeX;
-    mesh.positions[v * 3 + 0] = rudder.hingeX + dx * c - by * s;
-    mesh.positions[v * 3 + 1] = dx * s + by * c;
-    mesh.positions[v * 3 + 2] = bz;
-  }
-
-  recomputeVertexNormals(mesh.positions, mesh.indices, mesh.normals);
+  applyRuddersDeflection(basePositions, mesh, rudder ? [rudder] : [], rudderAngleRad);
 }
 
 /**

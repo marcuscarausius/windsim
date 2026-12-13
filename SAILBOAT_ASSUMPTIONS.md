@@ -1,6 +1,6 @@
 # WindSim Sailboat Simulation — Baked-In Assumptions & Ship-Designer Generalization Audit
 
-This document complements [ARCHITECTURE.md](./ARCHITECTURE.md) and [SAILBOAT_NUMERICS.md](./SAILBOAT_NUMERICS.md) by cataloguing every assumption currently baked into WindSim's sailboat simulation, assessing what breaks when a player constructs unconventional or "Kerbal Space Program"-style sailing craft, and classifying **why** each assumption exists and **how hard** it is to remove.
+This document complements [ARCHITECTURE.md](./ARCHITECTURE.md), [SAILBOAT_NUMERICS.md](./SAILBOAT_NUMERICS.md), and [SHIP_DESIGNER.md](./SHIP_DESIGNER.md) by cataloguing every assumption originally baked into WindSim's `index.html` sailboat simulation, assessing what breaks when a player constructs unconventional or "Kerbal Space Program"-style sailing craft, classifying **why** each assumption exists and **how hard** it is to remove, and tracking implementation status as Shipyard generalizes them.
 
 ---
 
@@ -25,30 +25,30 @@ Every baked-in assumption is evaluated along **two axes**:
 
 ## Executive Summary Matrix
 
-| ID | Assumption | Domain | Root Cause | Difficulty | Blocks Which "KSP" Experiments? |
-| :---: | :--- | :--- | :---: | :---: | :--- |
-| **A1** | Watertight closed-manifold & zero self-intersection | Hull / BEM / Hydro | `[AFD] + [DSE]` | **Medium** *(sockets)* / **High** *(free CSG)* | Freely overlapping parts/keels/pontoons |
-| **A2** | Sealed solid hulls (no open cockpits or downflooding) | Hull / Hydro | `[AFD] + [DSE]` | **Medium** *(compartments)* / **High** *(true open)* | Swamping low-freeboard boats, knockdowns taking on water |
-| **A3** | Single centerline vertical rudder (`y = 0`, `+Z` axis) | Appendages | `[DSE]` | **Trivial / Low** | Twin catamaran rudders, bow rudders, angled steering oars, leeboards |
-| **A4** | Single mirror-symmetric canoe hull generator | Hull Geometry | `[DSE]` | **Low** | Catamarans, trimarans, asymmetric proas, rafts, bizarre hull shapes |
-| **A5** | BEM Kutta wakes restricted to near-vertical edges & horizontal wakes | Hull BEM | `[AFD] + [DSE]` | **Low–Med** *(submerged foils)* / **High** *(surface-piercing)* | Winged keels, T-foils, horizontal stabilizers, canted hydrofoils |
-| **A6** | Rigid-lid flat `z = 0` BEM & linear wake (no planing/ventilation/cavitation) | Hydro / BEM / Wake | `[AFD] + [CBT]` | **Medium** *(empirical planing)* / **Fundamental** *(true free surface)* | High-speed planing skiffs, surface-piercing foilers, breaking waves |
-| **A7** | Streamlined `+X` axis bias in drag, d'Alembert clamp & global `L_WL` | Hydro / BEM | `[AFD] + [DSE]` | **Medium** | Blunt barges/bricks, sideways rafts, bi-directional shunting proas |
-| **A8** | Fixed `128×128` Kelvin wake grid sized only to `vesselLength` | Kelvin Wake | `[CBT] + [DSE]` | **Low** *(adaptive box)* / **High** *(multi-res/256+)* | Super-wide catamarans/outriggers (`B > L`), needle-thin demihulls |
-| **A9** | Omission of hydrodynamic added mass/inertia on 6-DOF rigid body | Rigid Body | `[CBT] + [AFD]` | **Medium** | Ultralight balsa rafts, featherweight racing multihulls (bouncy heave/roll) |
-| **A10** | Zero aerodynamic windage on dry hull & superstructure | Aero / Hull | `[DSE]` | **Low** | High-freeboard galleon sterncastles, floating towers, bare-pole drift |
-| **A11** | Starboard-only (`0°..160°`), zero-pitch stability sweep | Stability UI | `[DSE]` | **Low** | Asymmetric Pacific proas, unbalanced cargo/outrigger stability |
-| **A12** | Four hardcoded sail archetypes (`square`, `main`, `jib`, `gaff`) | Sailplan / Cloth | `[DSE]` | **Medium** | Lateen, crab-claw, Chinese junk, spritsail, spinnaker/kite rigs |
-| **A13** | Centerline `y = 0` rig pivots & heuristic fairlead anchors | Sailplan / Rig | `[DSE]` | **Low** | Biplane catamaran masts (`y = ±4 m`), offset masts, custom deck cleats |
-| **A14** | Thin structured `(nu × nv)` quad-grid sails only | UVLM / Cloth | `[AFD] + [CBT]` | **Medium** *(magnus/degen)* / **High** *(unstructured/thick)* | Flettner rotors, thick rigid 3D wingsails, perforated/cutout sails |
-| **A15** | Global ship-wide square-sail reversal (`awaRad < -0.05`) | Aero UVLM | `[DSE]` | **Low** | Skewed/angled square sails, counter-braced boxhauling, weird biplanes |
-| **A16** | Fixed meter-scale wind shadow & no water drag on knocked-down sails | Aero UVLM | `[DSE] + [CBT]` | **Low** | Tiny 3 m dinghies, 80 m mega-ships, realistic capsize roll arrest |
-| **A17** | One-way inertial coupling from cloth to hull (no rigging reaction impulses) | Cloth / Rigid Body | `[AFD] + [CBT]` | **Medium–High** | Heavy swinging boom gybe-slams imparting direct momentum kicks to hull |
-| **A18** | Three global sail trim channels & conventional auto-trim schedule | Controls / Trim | `[DSE]` | **Low–Medium** | Independent fore/mizzen bracing, rudderless sail-steering, weird trims |
-| **A19** | Detached hand-authored mass, inertia & scalar rig windage | Mass / Rig | `[DSE]` | **Low** | Honest penalty for giant masts, heavy iron keels, or oversized hulls |
-| **A20** | Unbreakable masts, rigging, cloth & hull (no structural failure) | Structural | `[DSE]` | **Low–Med** *(snap/furl)* / **High** *(free debris)* | Over-canvased demasting, parted sheets, KSP-style failure feedback |
-| **A21** | Static GPU buffer caps & quadratic $O(N^2)$ BEM/UVLM scaling | GPU / Compute | `[CBT] + [DSE]` | **Low** *(adaptive budget)* / **High** *(FMM / >2k panels)* | 30-sail mega-rigs, high-poly multi-appendage Frankenstein hulls |
-| **A22** | Single rigid-body vessel frame (no articulated hulls or flexible beams) | Rigid Body | `[CBT] + [DSE]` | **Medium–High** | Articulated/hinged multi-segment rafts, flexing outrigger beams, towing |
+| ID | Assumption | Domain | Root Cause | Difficulty | Shipyard Status | Blocks Which "KSP" Experiments? |
+| :---: | :--- | :--- | :---: | :---: | :---: | :--- |
+| **A1** | Watertight closed-manifold & zero self-intersection | Hull / BEM / Hydro | `[AFD] + [DSE]` | **Medium** *(sockets)* / **High** *(free CSG)* | **Solved (Parametric)** | Freely overlapping parts/keels/pontoons (Shipyard guarantees non-intersecting hulls, crossbeams & appendages) |
+| **A2** | Sealed solid hulls (no open cockpits or downflooding) | Hull / Hydro | `[AFD] + [DSE]` | **Medium** *(compartments)* / **High** *(true open)* | Open | Swamping low-freeboard boats, knockdowns taking on water |
+| **A3** | Single centerline vertical rudder (`y = 0`, `+Z` axis) | Appendages | `[DSE]` | **Trivial / Low** | **Partial (Multi-Rudder)** | Twin catamaran rudders unlocked (`hingeY`, `applyRuddersDeflection`); angled oars/leeboards remain |
+| **A4** | Single mirror-symmetric canoe hull generator | Hull Geometry | `[DSE]` | **Low** | **Solved (Mono/Cat/Tri)** | 3 parametric hull families + Catamaran/Trimaran unlocked; asymmetric proas remain |
+| **A5** | BEM Kutta wakes restricted to near-vertical edges & horizontal wakes | Hull BEM | `[AFD] + [DSE]` | **Low–Med** *(submerged foils)* / **High** *(surface-piercing)* | Open | Winged keels, T-foils, horizontal stabilizers, canted hydrofoils |
+| **A6** | Rigid-lid flat `z = 0` BEM & linear wake (no planing/ventilation/cavitation) | Hydro / BEM / Wake | `[AFD] + [CBT]` | **Medium** *(empirical planing)* / **Fundamental** *(true free surface)* | Open | High-speed planing skiffs, surface-piercing foilers, breaking waves |
+| **A7** | Streamlined `+X` axis bias in drag, d'Alembert clamp & global `L_WL` | Hydro / BEM | `[AFD] + [DSE]` | **Medium** | Open | Blunt barges/bricks, sideways rafts, bi-directional shunting proas |
+| **A8** | Fixed `128×128` Kelvin wake grid sized only to `vesselLength` | Kelvin Wake | `[CBT] + [DSE]` | **Low** *(adaptive box)* / **High** *(multi-res/256+)* | **Partial (`max(L, B)`)** | Shipyard sizes wake box to `max(L, overallBeam)`; 256×256/multi-res remains |
+| **A9** | Omission of hydrodynamic added mass/inertia on 6-DOF rigid body | Rigid Body | `[CBT] + [AFD]` | **Medium** | Open | Ultralight balsa rafts, featherweight racing multihulls (bouncy heave/roll) |
+| **A10** | Zero aerodynamic windage on dry hull & superstructure | Aero / Hull | `[DSE]` | **Low** | Open | High-freeboard galleon sterncastles, floating towers, bare-pole drift |
+| **A11** | Starboard-only (`0°..160°`), zero-pitch stability sweep | Stability UI | `[DSE]` | **Low** | Open | Asymmetric Pacific proas, unbalanced cargo/outrigger stability |
+| **A12** | Four hardcoded sail archetypes (`square`, `main`, `jib`, `gaff`) | Sailplan / Cloth | `[DSE]` | **Medium** | **Solved (`SailAttachmentSpec`)** | Data-driven attachments + 8 archetypes (Square, Bermudan, Gaff, Jib, Lateen, Sprit, Chinese Junk, Spinnaker) |
+| **A13** | Centerline `y = 0` rig pivots & heuristic fairlead anchors | Sailplan / Rig | `[DSE]` | **Low** | **Solved (3D Pivots)** | Off-center `(x, y)` biplane/catamaran masts & `rotAroundAxisZ` unlocked; custom deck cleats remain |
+| **A14** | Thin structured `(nu × nv)` quad-grid sails only | UVLM / Cloth | `[AFD] + [CBT]` | **Medium** *(magnus/degen)* / **High** *(unstructured/thick)* | Open | Flettner rotors, thick rigid 3D wingsails, perforated/cutout sails |
+| **A15** | Global ship-wide square-sail reversal (`awaRad < -0.05`) | Aero UVLM | `[DSE]` | **Low** | Open | Skewed/angled square sails, counter-braced boxhauling, weird biplanes |
+| **A16** | Fixed meter-scale wind shadow & no water drag on knocked-down sails | Aero UVLM | `[DSE] + [CBT]` | **Low** | Open | Tiny 3 m dinghies, 80 m mega-ships, realistic capsize roll arrest |
+| **A17** | One-way inertial coupling from cloth to hull (no rigging reaction impulses) | Cloth / Rigid Body | `[AFD] + [CBT]` | **Medium–High** | Open | Heavy swinging boom gybe-slams imparting direct momentum kicks to hull |
+| **A18** | Three global sail trim channels & conventional auto-trim schedule | Controls / Trim | `[DSE]` | **Low–Medium** | **Solved (Trim Groups)** | Arbitrary named `brace`/`sheet` trim channels + per-group Auto/Manual in Shipyard |
+| **A19** | Detached hand-authored mass, inertia & scalar rig windage | Mass / Rig | `[DSE]` | **Low** | **Solved (Shipyard)** | Hull shell, spar/canvas mass & CG, and rig windage auto-derived from geometry |
+| **A20** | Unbreakable masts, rigging, cloth & hull (no structural failure) | Structural | `[DSE]` | **Low–Med** *(snap/furl)* / **High** *(free debris)* | Open | Over-canvased demasting, parted sheets, KSP-style failure feedback |
+| **A21** | Static GPU buffer caps & quadratic $O(N^2)$ BEM/UVLM scaling | GPU / Compute | `[CBT] + [DSE]` | **Low** *(adaptive budget)* / **High** *(FMM / >2k panels)* | **Solved (Allocator)** | Adaptive hull/sail resolution allocator enforces all GPU ceilings cleanly |
+| **A22** | Single rigid-body vessel frame (no articulated hulls or flexible beams) | Rigid Body | `[CBT] + [DSE]` | **Medium–High** | Open | Articulated/hinged multi-segment rafts, flexing outrigger beams, towing |
 
 ---
 
@@ -254,11 +254,11 @@ Every baked-in assumption is evaluated along **two axes**:
 
 The most encouraging takeaway from this audit is that **almost everything needed for a wildly fun, physically honest "KSP for the Age of Sail" lives in the `[DSE]` (Low / Medium) tier**—the 5 first-principles solvers already do the hard physics!
 
-### Phase 1 — High-Leverage `[DSE]` Generalizations (Unlocks 80% of KSP Creativity)
-1. **Composable Vessel Blueprint Schema:** Multi-hull placement (monohull, cat, tri, asymmetric proa, barge/raft), arbitrary array of articulated appendages (`A3`, `A4`), arbitrary `(x, y, z)` mast/spar hardpoints (`A13`), and guaranteed-watertight non-intersecting socketed part assembly (`A1`).
-2. **Automatic Geometry-Derived Mass, Inertia & Windage (`A10`, `A19`):** Shell + volume inertia from hull/keel/bulb meshes, spar mass + windage from placed masts/yards, and dry-hull aerodynamic windage so every wild design pays real physics consequences.
-3. **Data-Driven Sail Attachments & Per-Group Trim (`A12`, `A15`, `A18`):** Generalize `SailKind` into pinned-edge/corner + spar-track + cable primitives (unlocking lateen, crab-claw, junk, spritsail, spinnaker, and biplane rigs), per-sail tack flipping, and assignable trim groups + local AoA auto-trim.
-4. **Adaptive Panel/Vertex Budget Allocator + Symmetric Stability (`A8`, `A11`, `A21`):** Auto-scale `(stations, nu, nv)` to stay inside bumped GPU budgets cleanly, scale Kelvin wake domain to `max(L, B)`, and sweep `±160°` stability curves.
+### Phase 1 — High-Leverage `[DSE]` Generalizations (Largely Shipped in `designer.html` — see [SHIP_DESIGNER.md](./SHIP_DESIGNER.md)!)
+1. **Composable Vessel Blueprint Schema (`✅ Shipped`):** Multi-hull placement (monohull, catamaran, trimaran), multi-rudder articulation (`A3`, `A4`), arbitrary `(x, y, z)` mast/spar hardpoints (`A13`), and guaranteed-watertight non-intersecting parametric part assembly (`A1`). *(Remaining: asymmetric proas, custom deck cleats, angled steering oars/leeboards.)*
+2. **Automatic Geometry-Derived Mass, Inertia & Windage (`✅ Mass & Rig Shipped` / `A10 Open`):** Hull shell mass, spar/canvas mass & CG, and rig windage derive directly from geometry in Shipyard (`A19`); dry-hull aerodynamic windage (`A10`) remains open.
+3. **Data-Driven Sail Attachments & Per-Group Trim (`✅ Shipped` / `A15 Open`):** Generalized `SailAttachmentSpec` (unlocking Square, Bermudan, Gaff, Jib/Staysail, Lateen, Spritsail, Chinese Junk, and Spinnaker rigs — `A12`) and user-assignable multi-channel trim groups + per-group Auto-Trim (`A18`). Per-sail square-edge reversal (`A15`) remains open.
+4. **Adaptive Panel/Vertex Budget Allocator & Wake Domain (`✅ Allocator & Wake Box Shipped` / `A11 Open`):** Shipyard auto-scales hull stations and sail `(nu, nv)` cleanly inside GPU limits (`A21`) and sizes the Kelvin wake box to `max(L, overallBeam)` (`A8`). Symmetric `±160°` stability sweep (`A11`) remains open.
 
 ### Phase 2 — Targeted Numerical Upgrades (Handling Extreme / Silly Builds Gracefully)
 5. **Bluff-Body Drag & Knocked-Down Sail Water Drag (`A7`, `A16`):** Steepness-gated longitudinal form drag for blunt barges/sideways craft, chord-scaled wind shadow, and seawater drag on submerged sails during capsizes.
