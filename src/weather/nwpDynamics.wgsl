@@ -301,47 +301,111 @@ fn computeGradients(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // =========================================================================
 // Pass B: Flux divergence, vertical advection, Coriolis, sponge & SSP-RK3
+// Coalesced 2D workgroup (k = 0..11 contiguous along X, 8 columns along Y):
+//  - Eliminates stride-12 uncoalesced statePool/gradBuf warp loads
+//  - Eliminates 157-float per-thread local array register spilling
+//  - Loads 2D edgeGeom/rN and computes upwind acos(dotNM) once per column
 // =========================================================================
-@compute @workgroup_size(64)
-fn computeFluxAndStage(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let c = gid.x;
-  if (c >= u.numCells) {
-    return;
+const FLUX_COLS_PER_WG: u32 = 8u;
+
+var<workgroup> shEdge0: array<array<vec4<f32>, 4>, 8>;
+var<workgroup> shEdge1: array<array<vec4<f32>, 4>, 8>;
+var<workgroup> shEdge2: array<array<vec4<f32>, 4>, 8>;
+var<workgroup> shEdge3: array<array<vec4<f32>, 4>, 8>;
+var<workgroup> shRn: array<array<vec4<f32>, 4>, 8>;
+var<workgroup> shNrm: array<array<vec4<f32>, 4>, 8>;
+var<workgroup> shDivM: array<array<f32, 12>, 8>;
+var<workgroup> shVThIn: array<array<vec4<f32>, 12>, 8>;
+var<workgroup> shQIn: array<array<f32, 12>, 8>;
+
+@compute @workgroup_size(12, 8, 1)
+fn computeFluxAndStage(
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(workgroup_id) wgid: vec3<u32>,
+) {
+  let k = lid.x;
+  let localCol = lid.y;
+  let c = wgid.x * FLUX_COLS_PER_WG + localCol;
+  let valid = c < u.numCells;
+
+  var rC = vec3<f32>(0.0);
+  var invArea: f32 = 0.0;
+  var s2Base = vec4<f32>(0.0);
+  var ps0: f32 = 0.0;
+  var psIn: f32 = 0.0;
+
+  var idx3d: u32 = 0u;
+  var vC = vec3<f32>(0.0);
+  var thC: f32 = 0.0;
+  var qC: f32 = 0.0;
+  var phiC: f32 = 0.0;
+
+  // Phase 0: Cache 2D edge geometry (threads k=0..3) and 12-level inSlot column state
+  if (valid) {
+    let cBase = c * 8u;
+    rC = cellGeom[cBase].xyz;
+    invArea = cellGeom[cBase + 2u].w;
+
+    s2Base = surfPool[surfOffset(u.baseSlot, c)];
+    let s2In = surfPool[surfOffset(u.inSlot, c)];
+    ps0 = s2Base.x;
+    psIn = s2In.x;
+
+    idx3d = c * NUM_LEVELS + k;
+    let inSIdx = state3dOffset(u.inSlot, c, k);
+    let vThC = statePool[inSIdx];
+    let qDC = statePool[inSIdx + 1u];
+    vC = vThC.xyz;
+    thC = vThC.w;
+    qC = qDC.x;
+    phiC = qDC.y;
+    shVThIn[localCol][k] = vThC;
+    shQIn[localCol][k] = qC;
+
+    if (k < 4u) {
+      let eBase = (c * 4u + k) * 4u;
+      let e0 = edgeGeom[eBase + 0u];
+      let e1 = edgeGeom[eBase + 1u];
+      let e2 = edgeGeom[eBase + 2u];
+      let e3 = edgeGeom[eBase + 3u];
+      shEdge0[localCol][k] = e0;
+      shEdge1[localCol][k] = e1;
+      shEdge2[localCol][k] = e2;
+      shEdge3[localCol][k] = e3;
+
+      let nb = u32(e2.w + 0.5);
+      let rN = cellGeom[nb * 8u].xyz;
+      shRn[localCol][k] = vec4<f32>(rN, 0.0);
+
+      let mVec = e1.xyz;
+      let dotNM = clamp(dot(rN, mVec), -1.0, 1.0);
+      let distNM = u.radiusM * acos(dotNM);
+      var nrm = mVec - dotNM * rN;
+      let nrmLen = length(nrm);
+      if (nrmLen > 1e-12) {
+        nrm = nrm * (distNM / nrmLen);
+      } else {
+        nrm = vec3<f32>(0.0);
+      }
+      shNrm[localCol][k] = vec4<f32>(nrm, 0.0);
+    }
   }
 
-  let cBase = c * 8u;
-  let rC = cellGeom[cBase].xyz;
-  let invArea = cellGeom[cBase + 2u].w;
-
-  let s2Base = surfPool[surfOffset(u.baseSlot, c)];
-  let s2In = surfPool[surfOffset(u.inSlot, c)];
-  let ps0 = s2Base.x;
-  let psIn = s2In.x;
+  workgroupBarrier();
 
   let dt = u.dt;
   let tauRC = 0.28 * dt;
   let spongeRate = 1.0 / (2.5 * 86400.0);
 
-  var divM: array<f32, 12>;
-  var divTh: array<f32, 12>;
-  var divQ: array<f32, 12>;
-  var divV: array<vec3<f32>, 12>;
-  var vertFluxM: array<f32, 13>;
+  var pgfC = vec3<f32>(0.0);
+  var dpC: f32 = 0.0;
+  var divTh_k: f32 = 0.0;
+  var divQ_k: f32 = 0.0;
+  var divV_k = vec3<f32>(0.0);
 
-  var sumDivM: f32 = 0.0;
-
-  for (var k: u32 = 0u; k < NUM_LEVELS; k = k + 1u) {
-    let idx3d = c * NUM_LEVELS + k;
-    let sIdx = state3dOffset(u.inSlot, c, k);
+  // Phase 1: Horizontal flux divergence (coalesced across k = 0..11)
+  if (valid) {
     let gBase = idx3d * 6u;
-
-    let vThC = statePool[sIdx];
-    let qDC = statePool[sIdx + 1u];
-    let vC = vThC.xyz;
-    let thC = vThC.w;
-    let qC = qDC.x;
-    let phiC = qDC.y;
-
     let g0 = gradBuf[gBase + 0u];
     let g1 = gradBuf[gBase + 1u];
     let g2 = gradBuf[gBase + 2u];
@@ -349,12 +413,12 @@ fn computeFluxAndStage(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g4 = gradBuf[gBase + 4u].xyz;
     let g5 = gradBuf[gBase + 5u].xyz;
 
-    let pgfC = g0.xyz;
+    pgfC = g0.xyz;
     let tvPC = g0.w;
     let gThC = g1.xyz;
     let pMidC = g1.w;
     let gQC = g2.xyz;
-    let dpC = g2.w;
+    dpC = g2.w;
     let lnPC = log(pMidC);
 
     var fM: f32 = 0.0;
@@ -363,11 +427,10 @@ fn computeFluxAndStage(@builtin(global_invocation_id) gid: vec3<u32>) {
     var fV = vec3<f32>(0.0);
 
     for (var d: u32 = 0u; d < 4u; d = d + 1u) {
-      let eBase = (c * 4u + d) * 4u;
-      let e0 = edgeGeom[eBase + 0u];
-      let e1 = edgeGeom[eBase + 1u];
-      let e2 = edgeGeom[eBase + 2u];
-      let e3 = edgeGeom[eBase + 3u];
+      let e0 = shEdge0[localCol][d];
+      let e1 = shEdge1[localCol][d];
+      let e2 = shEdge2[localCol][d];
+      let e3 = shEdge3[localCol][d];
 
       let nVec = e0.xyz;
       let edgeLen = e0.w;
@@ -377,8 +440,8 @@ fn computeFluxAndStage(@builtin(global_invocation_id) gid: vec3<u32>) {
       let nb = u32(e2.w + 0.5);
       let drm = e3.xyz;
       let cosNO = e3.w;
+      let rN = shRn[localCol][d].xyz;
 
-      let rN = cellGeom[nb * 8u].xyz;
       let nbIdx3d = nb * NUM_LEVELS + k;
       let nbSIdx = state3dOffset(u.inSlot, nb, k);
       let nbGBase = nbIdx3d * 6u;
@@ -423,16 +486,7 @@ fn computeFluxAndStage(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
         vUm = parallelTransport(rV, rC, mVec);
       } else {
-        let dotNM = clamp(dot(rN, mVec), -1.0, 1.0);
-        let distNM = u.radiusM * acos(dotNM);
-        var nrm = mVec - dotNM * rN;
-        let nrmLen = length(nrm);
-        if (nrmLen > 1e-12) {
-          nrm = nrm * (distNM / nrmLen);
-        } else {
-          nrm = vec3<f32>(0.0);
-        }
-
+        let nrm = shNrm[localCol][d].xyz;
         let nbG3 = gradBuf[nbGBase + 3u].xyz;
         let nbG4 = gradBuf[nbGBase + 4u].xyz;
         let nbG5 = gradBuf[nbGBase + 5u].xyz;
@@ -454,95 +508,85 @@ fn computeFluxAndStage(@builtin(global_invocation_id) gid: vec3<u32>) {
       fV = fV + fluxM * vUc;
     }
 
-    divM[k] = fM * invArea;
-    divTh[k] = fTh * invArea;
-    divQ[k] = fQ * invArea;
-    divV[k] = fV * invArea;
-    sumDivM = sumDivM + divM[k];
+    shDivM[localCol][k] = fM * invArea;
+    divTh_k = fTh * invArea;
+    divQ_k = fQ * invArea;
+    divV_k = fV * invArea;
   }
 
-  let dPsDt = -sumDivM;
-  vertFluxM[0u] = 0.0;
-  vertFluxM[12u] = 0.0;
-  var cumDiv: f32 = 0.0;
-  for (var k: u32 = 0u; k < 11u; k = k + 1u) {
-    cumDiv = cumDiv + divM[k];
-    vertFluxM[k + 1u] = -hybridB(k + 1u) * dPsDt - cumDiv;
-  }
+  workgroupBarrier();
 
-  let psEuler = psIn + dt * dPsDt;
-  var psNew: f32;
-  if (u.stage == 0u) {
-    psNew = psEuler;
-  } else if (u.stage == 1u) {
-    psNew = ps0 + 0.25 * (psEuler - ps0);
-  } else {
-    psNew = ps0 + (2.0 / 3.0) * (psEuler - ps0);
-  }
-  psNew = clamp(psNew, 40000.0, 115000.0);
+  // Phase 2: Exact vertical continuity prefix sum, upwind vertical advection & SSP-RK3 update
+  if (valid) {
+    var sumDivM: f32 = 0.0;
+    var cumTop: f32 = 0.0;
+    var cumBot: f32 = 0.0;
+    for (var j: u32 = 0u; j < NUM_LEVELS; j = j + 1u) {
+      let dm = shDivM[localCol][j];
+      sumDivM = sumDivM + dm;
+      if (j < k) {
+        cumTop = cumTop + dm;
+      }
+      if (j <= k) {
+        cumBot = cumBot + dm;
+      }
+    }
 
-  surfPool[surfOffset(u.outSlot, c)] = vec4<f32>(psNew, s2Base.y, s2Base.z, s2Base.w);
+    let dPsDt = -sumDivM;
+    let mTop = select(0.0, -hybridB(k) * dPsDt - cumTop, k > 0u);
+    let mBot = select(0.0, -hybridB(k + 1u) * dPsDt - cumBot, k < K_SFC);
 
-  // Read column in-state into register arrays before writing outSlot (safe when baseSlot == outSlot)
-  var vInArr: array<vec3<f32>, 12>;
-  var thInArr: array<f32, 12>;
-  var qInArr: array<f32, 12>;
-  var phiInArr: array<f32, 12>;
-  for (var k: u32 = 0u; k < NUM_LEVELS; k = k + 1u) {
-    let sIdx = state3dOffset(u.inSlot, c, k);
-    let vt = statePool[sIdx];
-    let qd = statePool[sIdx + 1u];
-    vInArr[k] = vt.xyz;
-    thInArr[k] = vt.w;
-    qInArr[k] = qd.x;
-    phiInArr[k] = qd.y;
-  }
+    let psEuler = psIn + dt * dPsDt;
+    var psNew: f32;
+    if (u.stage == 0u) {
+      psNew = psEuler;
+    } else if (u.stage == 1u) {
+      psNew = ps0 + 0.25 * (psEuler - ps0);
+    } else {
+      psNew = ps0 + (2.0 / 3.0) * (psEuler - ps0);
+    }
+    psNew = clamp(psNew, 40000.0, 115000.0);
 
-  for (var k: u32 = 0u; k < NUM_LEVELS; k = k + 1u) {
-    let idx3d = c * NUM_LEVELS + k;
-    let gBase = idx3d * 6u;
-    let baseSIdx = state3dOffset(u.baseSlot, c, k);
-    let outSIdx = state3dOffset(u.outSlot, c, k);
+    if (k == 0u) {
+      surfPool[surfOffset(u.outSlot, c)] = vec4<f32>(psNew, s2Base.y, s2Base.z, s2Base.w);
+    }
 
     let dA = hybridA(k + 1u) - hybridA(k);
     let dB = hybridB(k + 1u) - hybridB(k);
     let dp0 = dA * P_REF + dB * ps0;
-    let dpIn = gradBuf[gBase + 2u].w;
+    let dpIn = dpC;
     let dpNew = dA * P_REF + dB * psNew;
-
-    let vIn = vInArr[k];
-    let thIn = thInArr[k];
-    let qIn = qInArr[k];
 
     var vFluxTh: f32 = 0.0;
     var vFluxQ: f32 = 0.0;
     var vFluxV = vec3<f32>(0.0);
 
-    let mTop = vertFluxM[k];
     if (k > 0u) {
       let upK = select(k, k - 1u, mTop >= 0.0);
-      vFluxTh = vFluxTh - mTop * thInArr[upK];
-      vFluxQ = vFluxQ - mTop * qInArr[upK];
-      vFluxV = vFluxV - mTop * vInArr[upK];
+      let upVt = shVThIn[localCol][upK];
+      vFluxTh = vFluxTh - mTop * upVt.w;
+      vFluxQ = vFluxQ - mTop * shQIn[localCol][upK];
+      vFluxV = vFluxV - mTop * upVt.xyz;
     }
-    let mBot = vertFluxM[k + 1u];
     if (k < K_SFC) {
       let upK = select(k + 1u, k, mBot >= 0.0);
-      vFluxTh = vFluxTh + mBot * thInArr[upK];
-      vFluxQ = vFluxQ + mBot * qInArr[upK];
-      vFluxV = vFluxV + mBot * vInArr[upK];
+      let upVt = shVThIn[localCol][upK];
+      vFluxTh = vFluxTh + mBot * upVt.w;
+      vFluxQ = vFluxQ + mBot * shQIn[localCol][upK];
+      vFluxV = vFluxV + mBot * upVt.xyz;
     }
 
-    let pgf = gradBuf[gBase + 0u].xyz;
-    var acc = pgf + vec3<f32>(2.0 * u.omegaRot * vIn.y, -2.0 * u.omegaRot * vIn.x, 0.0);
+    var acc = pgfC + vec3<f32>(2.0 * u.omegaRot * vC.y, -2.0 * u.omegaRot * vC.x, 0.0);
     if (k == 0u) {
-      acc = acc - spongeRate * vIn;
+      acc = acc - spongeRate * vC;
     }
 
-    let eulMv = dpIn * vIn + dt * (-divV[k] - vFluxV + dpIn * acc);
-    let eulMth = dpIn * thIn + dt * (-divTh[k] - vFluxTh);
-    let eulMq = dpIn * qIn + dt * (-divQ[k] - vFluxQ);
+    let eulMv = dpIn * vC + dt * (-divV_k - vFluxV + dpIn * acc);
+    let eulMth = dpIn * thC + dt * (-divTh_k - vFluxTh);
+    let eulMq = dpIn * qC + dt * (-divQ_k - vFluxQ);
 
+    let baseSIdx = state3dOffset(u.baseSlot, c, k);
+    let outSIdx = state3dOffset(u.outSlot, c, k);
     let baseVTh = statePool[baseSIdx];
     let baseQD = statePool[baseSIdx + 1u];
 
@@ -578,7 +622,7 @@ fn computeFluxAndStage(@builtin(global_invocation_id) gid: vec3<u32>) {
     let omega = 0.5 * (mTop + mBot) + bMid * dPsDt;
 
     statePool[outSIdx] = vec4<f32>(vNew, clamp(newMth * invDp, 160.0, 750.0));
-    statePool[outSIdx + 1u] = vec4<f32>(clamp(newMq * invDp, 0.0, 0.06), phiInArr[k], omega, baseQD.w);
+    statePool[outSIdx + 1u] = vec4<f32>(clamp(newMq * invDp, 0.0, 0.06), phiC, omega, baseQD.w);
   }
 }
 

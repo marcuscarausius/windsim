@@ -380,6 +380,8 @@ async function bootstrap(): Promise<void> {
     }
 
     // Queue an automatic 6-day spin-up so baroclinic lows, ITCZ & trades emerge right away!
+    adaptiveMaxSteps = resolution >= 96 ? 6 : 12;
+    lastAdaptMs = performance.now();
     const stepsPerDay = Math.round(86400 / gpuSolver.dtDyn);
     pendingJumpSteps = stepsPerDay * 6;
     totalJumpSteps = pendingJumpSteps;
@@ -464,7 +466,7 @@ async function bootstrap(): Promise<void> {
     profilingActive = true;
     const liveFpsSnap = fpsSmooth;
     const liveStSnap = stepsPerSecSmooth;
-    const batchCap = resolution >= 96 ? 6 : 12;
+    const batchCap = Math.max(6, adaptiveMaxSteps);
 
     try {
       const nwpProf = await solver.profileSteps(batchCap, 6);
@@ -488,7 +490,7 @@ async function bootstrap(): Promise<void> {
         `GPU Profile C${nwpProf.gridN}×12 (${nwpProf.numCells.toLocaleString()} cols)`,
         `Adapter: ${renderer.adapterDesc}`,
         `Timers: ${nwpProf.usedTimestampQuery ? 'timestamp-query (HW GPU)' : 'queue wall-clock fallback'}`,
-        `Live: ${liveFpsSnap.toFixed(0)} FPS · ${liveStSnap.toFixed(0)} st/s (cap ${batchCap}/fr)`,
+        `Live: ${liveFpsSnap.toFixed(0)} FPS · ${liveStSnap.toFixed(0)} st/s (cap ${adaptiveMaxSteps}/fr)`,
         `Batch(${batchCap} st): ${(nwpProf.singlePassMsPerStep * batchCap).toFixed(2)} ms (${nwpProf.singlePassMsPerStep.toFixed(2)} ms/st)`,
         `Compute ceiling: ${nwpProf.singlePassMaxStepsPerSec.toFixed(0)} st/s`,
         `Compute+Render est: ${estCombinedStSec.toFixed(0)} st/s (${frameBudgetEstMs.toFixed(1)} ms/fr)`,
@@ -593,23 +595,30 @@ async function bootstrap(): Promise<void> {
   // Main animation loop
   let prevFrameMs = performance.now();
   let fpsSmooth = 60.0;
+  let frameMsSmooth = 16.7;
+  let adaptiveMaxSteps = resolution >= 96 ? 6 : 12;
+  let lastAdaptMs = prevFrameMs;
   let stepAccum = 0.0;
   let stepsDoneWindow = 0;
   let stepsWindowStartMs = prevFrameMs;
   let stepsPerSecSmooth = 0;
 
   function frame(nowMs: number): void {
-    const dtFrame = Math.min(0.05, Math.max(0.001, (nowMs - prevFrameMs) * 0.001));
+    const rawFrameMs = Math.min(500, Math.max(1, nowMs - prevFrameMs));
+    const dtFrame = Math.min(0.05, rawFrameMs * 0.001);
     prevFrameMs = nowMs;
-    fpsSmooth = fpsSmooth * 0.9 + (1.0 / dtFrame) * 0.1;
+    fpsSmooth = fpsSmooth * 0.9 + (1000.0 / rawFrameMs) * 0.1;
+    frameMsSmooth = frameMsSmooth * 0.85 + rawFrameMs * 0.15;
 
     if (gpuSolver && !profilingActive) {
       const tEnc0 = performance.now();
+      const hardMaxSteps = resolution >= 96 ? 24 : 36; // stays <= 48 steps/submit (TDR-safe)
       let stepsThisFrame = 0;
+      let capHit = false;
       if (pendingJumpSteps > 0) {
-        // Chunked fast-forward so UI & 3D planet animate smoothly without risking GPU TDR!
-        const chunk = resolution >= 96 ? 6 : 12;
-        stepsThisFrame = Math.min(chunk, pendingJumpSteps);
+        // Adaptive chunked fast-forward: scales up on fast GPUs, stays responsive & TDR-safe on slow GPUs
+        stepsThisFrame = Math.min(adaptiveMaxSteps, pendingJumpSteps);
+        capHit = stepsThisFrame >= adaptiveMaxSteps;
         pendingJumpSteps -= stepsThisFrame;
         if (pendingJumpSteps === 0) {
           hud.setJumpStatus('');
@@ -620,10 +629,22 @@ async function bootstrap(): Promise<void> {
       } else if (!paused) {
         const targetSimSec = speedHrsPerSec * 3600.0 * dtFrame;
         stepAccum += targetSimSec / gpuSolver.dtDyn;
-        const maxStepsPerFrame = resolution >= 96 ? 6 : 12;
-        stepsThisFrame = Math.min(maxStepsPerFrame, Math.floor(stepAccum));
+        const wanted = Math.floor(stepAccum);
+        stepsThisFrame = Math.min(adaptiveMaxSteps, wanted);
+        capHit = wanted >= adaptiveMaxSteps;
         stepAccum -= stepsThisFrame;
-        if (stepAccum > maxStepsPerFrame) stepAccum = 0;
+        if (stepAccum > adaptiveMaxSteps) stepAccum = 0;
+      }
+
+      // Adapt per-frame step budget every ~150 ms targeting ~33 ms/frame (~30 FPS) when demand saturates the cap
+      if (nowMs - lastAdaptMs >= 150) {
+        if (capHit && frameMsSmooth < 26.0 && adaptiveMaxSteps < hardMaxSteps) {
+          adaptiveMaxSteps++;
+          lastAdaptMs = nowMs;
+        } else if (stepsThisFrame > 1 && frameMsSmooth > 44.0 && adaptiveMaxSteps > 1) {
+          adaptiveMaxSteps--;
+          lastAdaptMs = nowMs;
+        }
       }
 
       if (stepsThisFrame > 0) {

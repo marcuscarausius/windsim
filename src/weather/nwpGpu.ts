@@ -121,6 +121,7 @@ export class NwpGpuSolver {
   private readonly physBindGroup: GPUBindGroup;
 
   private readonly wgCols: number;
+  private readonly wgFluxCols: number;
   private readonly wg3D: number;
   private readonly stateSlotBytes: number;
   private readonly surfSlotBytes: number;
@@ -153,6 +154,7 @@ export class NwpGpuSolver {
     const numCells = grid.numCells;
     const num3D = numCells * NUM_LEVELS;
     this.wgCols = Math.ceil(numCells / 64);
+    this.wgFluxCols = Math.ceil(numCells / 8); // matches @workgroup_size(12, 8, 1) in computeFluxAndStage
     this.wg3D = Math.ceil(num3D / 64);
 
     this.stateSlotBytes = num3D * STATE3D_FLOATS * 4;
@@ -608,7 +610,7 @@ export class NwpGpuSolver {
         pass.dispatchWorkgroups(this.wg3D);
 
         pass.setPipeline(this.pFlux);
-        pass.dispatchWorkgroups(this.wgCols);
+        pass.dispatchWorkgroups(this.wgFluxCols);
       }
 
       // Conservative biharmonic hyperdiffusion
@@ -928,7 +930,7 @@ export class NwpGpuSolver {
             const bg = this.dynBindGroups[st];
             dispatchTimed('computeHydrostatic', bg, this.pHydro, this.wgCols);
             dispatchTimed('computeGradients', bg, this.pGrad, this.wg3D);
-            dispatchTimed('computeFluxAndStage', bg, this.pFlux, this.wgCols);
+            dispatchTimed('computeFluxAndStage', bg, this.pFlux, this.wgFluxCols);
           }
           if (this.enableHyperdiff) {
             const bg0 = this.dynBindGroups[0];
