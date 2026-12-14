@@ -56,11 +56,11 @@ Everything in WindSim uses a **right-handed Z-up** frame:
 
 ### Shipyard Vessel Designer (`src/designer/`, `designer.html`)
 See **[SHIP_DESIGNER.md](./SHIP_DESIGNER.md)** for full details:
-- `src/designer/vesselBlueprint.ts` — Serializable `VesselBlueprint` (`version: 1`) JSON schema & hull material specs.
+- `src/designer/vesselBlueprint.ts` — Serializable `VesselBlueprint` (`version: 1`) JSON schema, `StayBlueprint` standing-rigging schema, composable rigging fields (`luffMount`, `sailCut`, `headSpar`, `clewLead`), & hull material specs.
 - `src/designer/hullBuilder.ts` — Parametric hull builders (`classic`, `wigley`, `hardChine`), multihull layouts (`monohull`, `catamaran`, `trimaran`), guaranteed-non-intersecting keel/rudder placement, design waterline volume & CLR estimator, and geometry-derived mass/ballast builder.
-- `src/designer/rigBuilder.ts` — Composable arbitrary-mast & bowsprit builder, 8-archetype sail compiler, adaptive GPU mesh budget allocator, geometry-derived rig mass/windage & CE calculation, and generalized multi-group Auto-Trim.
-- `src/designer/starterTemplates.ts` — 7 starter vessel blueprints (Sloop, Twin-Mast Brig, Lateen Caravel, Chinese Junk Schooner, Spritsail Barge, Twin-Mast Catamaran, Blank Hull).
-- `src/designer/designerUi.ts` / `src/designer/designer.css` / `src/designer/designerMain.ts` — Interactive two-mode Design Mode (studio VAB, 3-step hull → rig → trim/mass workbench, live Naval Inspector) ↔ Sea Trials Mode (full 5-solver physics with dynamic per-group trim sliders & 4-solver parity check).
+- `src/designer/rigBuilder.ts` — Composable arbitrary-mast, bowsprit & standing-stay builder, unified composable fore-and-aft + 8-archetype sail compiler, adaptive GPU mesh budget allocator, geometry-derived rig mass/windage & CE calculation, and generalized multi-group Auto-Trim.
+- `src/designer/starterTemplates.ts` — 8 starter vessel blueprints (Sloop, Cherubini 48 Staysail Schooner, Twin-Mast Brig, Lateen Caravel, Chinese Junk Schooner, Spritsail Barge, Twin-Mast Catamaran, Blank Hull).
+- `src/designer/designerUi.ts` / `src/designer/designer.css` / `src/designer/designerMain.ts` — Interactive two-mode Design Mode (studio VAB, 3-step hull → masts/stays/sails → trim/mass workbench, live Naval Inspector) ↔ Sea Trials Mode (full 5-solver physics with dynamic per-group trim sliders & 4-solver parity check).
 
 ### Physics Solvers (`src/physics/`)
 - `src/physics/mass.ts` — Arbitrary 3D cuboid mass item composition (`computeMassProperties`) via parallel-axis theorem into total mass, `cgLocal`, `inertiaBody`, and `invInertiaBody`.
@@ -164,7 +164,7 @@ To capture realistic broadseamed camber, luffing, wrinkling, sheet-controlled tw
 
 ## 7. Verified Test & Parity Baselines
 
-### Unit Tests (`npm test` — 10 suites, 41/41 passing: 29 sailing + 7 designer + 5 NWP)
+### Unit Tests (`npm test` — 10 suites, 42/42 passing: 29 sailing + 8 designer + 5 NWP)
 | Test File | Verified Physics & Regressions |
 | :--- | :--- |
 | `tests/math.test.ts` (2) | Quaternion Euler round-trips, rotation composition, matrix inversion. |
@@ -175,7 +175,7 @@ To capture realistic broadseamed camber, luffing, wrinkling, sheet-controlled tw
 | `tests/panelHydro.test.ts` (4) | Sphere analytical $C_p = 1 - \frac{9}{4}\sin^2\theta$ & near-zero d'Alembert force, finite-span NACA 0012 lifting-line lift slope & induced drag, near-zero `0°` rudder yaw bias and symmetric opposite yaw torque at `±15°`, Fin-Keel vs. Full-Keel vs. Bar-Keel leeway physics. |
 | `tests/aeroVlm.test.ts` (4) | AR=6 flat wing lifting-line lift & quadratic induced drag, Frigate dead-downwind bluff drag & multi-mast wind shadow, Sloop vs. Cutter vs. Frigate upwind/downwind sailing polars & reefing, 35-knot gale + 75° knockdown + swell 6-DOF finite stability regression test. |
 | `tests/sailClothFsi.test.ts` (6) | Exact d'Alembert zero straight-ahead BEM potential drag & physical ITTC-57 hull resistance; near-inextensible CST membrane strain & taut sheet tension; dynamic boom/jib/sailcloth camber inversion across a tack with zero hardcoded `camberSign`; convecting UVLM free vortex wake ribbons & Wagner lift ramp; 36 m Frigate exceeding 10 knots (`~12 kn` equilibrium) in 35 kn beam wind under full coupled Cloth + UVLM FSI; Cutter 16 kn brisk taut mainsheet/jib-sheet tracking with zero haul-in overshoot. |
-| `tests/designer.test.ts` (7) | Shipyard watertightness & positive seaworthy stability ($GM_0 > 0.8\text{ m}$, AVS $> 85^\circ$) across all 7 starter templates and 3 hull families × 3 multihull layouts; symmetric twin catamaran rudder BEM yaw torque (`A3`+`A4`); coupled UVLM + XPBD Cloth FSI stability across all 8 sail archetypes (`A12`); independent multi-group yard bracing yaw torque (`A18`); 16+ sail adaptive GPU budget allocation (`A21`) and geometry-derived mast mass stability penalty (`A19`); `0°` tack continuity on port and starboard tacks across jib/spinnaker/lateen/junk/gaff/sprit; exact slanted-forestay / raked-mast leech isometry, designed upper twist (`twistDeg`), yaw-invariant Boom Vang / Kicker boom drop & twist reduction, and Jib Fairlead Car twist control. |
+| `tests/designer.test.ts` (8) | Shipyard watertightness & positive seaworthy stability ($GM_0 > 0.8\text{ m}$, AVS $> 85^\circ$) across all 8 starter templates and 3 hull families × 3 multihull layouts; symmetric twin catamaran rudder BEM yaw torque (`A3`+`A4`); coupled UVLM + XPBD Cloth FSI stability across all 8 sail archetypes (`A12`); independent multi-group yard bracing yaw torque (`A18`); 16+ sail adaptive GPU budget allocation (`A21`) and geometry-derived mast mass stability penalty (`A19`); `0°` tack continuity on port and starboard tacks across jib/spinnaker/lateen/junk/gaff/sprit; exact slanted-forestay / raked-mast leech isometry, designed upper twist (`twistDeg`), yaw-invariant Boom Vang / Kicker boom drop & twist reduction, and Jib Fairlead Car twist control; Cherubini 48 Staysail Schooner composable rigs (`boomed_staysail`, `highClew` `topmast_staysail`, and sparless `fisherman_staysail` with flying peak halyard & mast-block sheet). |
 | `tests/nwp.test.ts` (5) | Cubed-sphere global NWP hydrostatic primitive equations, lake-at-rest, Williamson Case 2 rotation, moist trades/ITCZ/CAPE/diurnal cycle, and conservation checks. |
 
 ### Live WebGPU Benchmarks (0 Console / WGSL / WebGPU Errors)

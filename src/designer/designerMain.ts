@@ -86,6 +86,7 @@ function buildDesignOverlayLines(
   opts: DesignViewOptions,
   selectedMastId: string | null,
   selectedSailId: string | null,
+  selectedStayId: string | null,
 ): DebugLineSegment[] {
   const lines: DebugLineSegment[] = [];
   const origin = getHullOriginWorld(state, massProps);
@@ -167,6 +168,14 @@ function buildDesignOverlayLines(
     }
   }
 
+  // 5. Selected Stay highlight (bright cyan wire)
+  if (selectedStayId) {
+    const st = rig.stayEndpoints.get(selectedStayId);
+    if (st) {
+      push(v3Add(origin, st.p0), v3Add(origin, st.p1), 0.22, 0.92, 1.0);
+    }
+  }
+
   return lines;
 }
 
@@ -210,6 +219,7 @@ async function bootstrapDesigner(): Promise<void> {
   };
   let selectedMastId: string | null = null;
   let selectedSailId: string | null = null;
+  let selectedStayId: string | null = null;
 
   // Build initial hull & rig assembly
   let hullAssembly: BuiltHullAssembly = buildHullAssemblyFromBlueprint(blueprint);
@@ -588,6 +598,7 @@ async function bootstrapDesigner(): Promise<void> {
         blueprint = createStarterBlueprint(tplId);
         selectedMastId = blueprint.masts[0]?.id ?? null;
         selectedSailId = blueprint.sails[0]?.id ?? null;
+        selectedStayId = blueprint.stays?.[0]?.id ?? null;
         ui.setBlueprint(blueprint, tplId, tplId !== 'blank_hull');
         rebuildDesignScene('hull', true);
       },
@@ -595,6 +606,7 @@ async function bootstrapDesigner(): Promise<void> {
         blueprint = cloneBlueprint(imported);
         selectedMastId = blueprint.masts[0]?.id ?? null;
         selectedSailId = blueprint.sails[0]?.id ?? null;
+        selectedStayId = blueprint.stays?.[0]?.id ?? null;
         ui.setBlueprint(blueprint, undefined, true);
         rebuildDesignScene('hull', true);
       },
@@ -620,6 +632,7 @@ async function bootstrapDesigner(): Promise<void> {
       onSelectionChanged: (sel) => {
         selectedMastId = sel.mastId;
         selectedSailId = sel.sailId;
+        selectedStayId = sel.stayId ?? null;
       },
       onDesignViewOptionsChanged: (opts) => {
         const trimChanged =
@@ -863,6 +876,7 @@ async function bootstrapDesigner(): Promise<void> {
           designViewOpts,
           selectedMastId,
           selectedSailId,
+          selectedStayId,
         );
 
         const designRenderOpts: RenderOptions = {

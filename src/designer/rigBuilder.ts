@@ -23,6 +23,12 @@ import {
   CustomSailBlueprint,
   HULL_MATERIAL_SPECS,
   MastBlueprint,
+  SailClewLead,
+  SailCut,
+  SailHeadSpar,
+  SailLuffMount,
+  StayBlueprint,
+  StayEndpoint,
   TrimGroupBlueprint,
   VesselBlueprint,
 } from './vesselBlueprint';
@@ -56,6 +62,8 @@ export interface CompiledRigResult {
   budget: SimBudgetReport;
   /** Resolved 3D geometry of each mast (for Design Mode selection highlighting & UI hints) */
   mastEndpoints: Map<string, { base: Vec3; top: Vec3; radius: number }>;
+  /** Resolved 3D endpoints of each explicit standing stay (for Design Mode selection highlighting) */
+  stayEndpoints: Map<string, { p0: Vec3; p1: Vec3; name: string }>;
   /** Resolved 3D corners of each sail at initialTrim (for Design Mode selection highlighting) */
   sailPreviewCorners: Map<
     string,
@@ -165,6 +173,61 @@ function readGroupJibCarFrac(trim: SailTrimState, groupId: string): number {
 function isLeewardPort(sheetDeg: number, trim: SailTrimState): boolean {
   if (Math.abs(sheetDeg) > 1e-4) return sheetDeg > 0;
   return trim.camberSign >= 0;
+}
+
+export function resolveSailLuffMount(s: CustomSailBlueprint): SailLuffMount {
+  if (s.luffMount) return s.luffMount;
+  if (s.kind === 'spinnaker') return 'flying';
+  if (s.kind === 'jib') return 'stay';
+  return 'mast';
+}
+
+export function resolveSailCut(s: CustomSailBlueprint): SailCut {
+  if (s.sailCut) return s.sailCut;
+  if (s.kind === 'gaff' || s.kind === 'sprit') return 'quad';
+  return 'triangle';
+}
+
+export function resolveSailHeadSpar(s: CustomSailBlueprint): SailHeadSpar {
+  if (s.headSpar) return s.headSpar;
+  if (s.kind === 'gaff') return 'gaff';
+  if (s.kind === 'sprit') return 'sprit';
+  return 'none';
+}
+
+export function resolveSailClewLead(s: CustomSailBlueprint): SailClewLead {
+  if (s.clewLead) return s.clewLead;
+  if (s.hasBoom) return 'traveler';
+  if (s.kind === 'jib' || s.kind === 'spinnaker') return 'deckFairleads';
+  return 'traveler';
+}
+
+function resolveStayEndpoint(
+  ep: StayEndpoint,
+  mastMap: Map<string, ResolvedMastGeom>,
+  mastList: ResolvedMastGeom[],
+  bowsprit: { enabled: boolean; base: Vec3; tip: Vec3; mid: Vec3 },
+  sampler: HullSurfaceSampler,
+): Vec3 {
+  if (ep.kind === 'bowspritTip' && bowsprit.enabled) {
+    return vec3(bowsprit.tip.x - 0.15, 0, bowsprit.tip.z + 0.12);
+  }
+  if (ep.kind === 'bowspritMid' && bowsprit.enabled) {
+    return vec3(bowsprit.mid.x, 0, bowsprit.mid.z + 0.12);
+  }
+  if (ep.kind === 'deck') {
+    const dx = clamp(ep.xFrac, -0.48, 0.48) * sampler.length;
+    const dy = clamp(ep.yOffset ?? 0, -sampler.overallBeam * 0.45, sampler.overallBeam * 0.45);
+    return vec3(dx, dy, sampler.deckZAt(dx, dy) + 0.16);
+  }
+  if (ep.kind === 'mast') {
+    const m = mastMap.get(ep.mastId) ?? mastList[0];
+    if (m) {
+      return m.pointAtFrac(clamp(ep.zFrac, 0.02, 0.99));
+    }
+  }
+  const bowX = sampler.length * 0.48;
+  return vec3(bowX, 0, sampler.deckZAt(bowX, 0) + 0.25);
 }
 
 function buildBattenFracs(count: number): number[] | undefined {
@@ -285,6 +348,14 @@ export function buildRigFromBlueprint(
   }
   const bowsprit = resolveBowspritGeom(bp, sampler);
 
+  // Resolve explicit standing stays (forestays, inter-mast stays, triatic stays)
+  const stayMap = new Map<string, { p0: Vec3; p1: Vec3; name: string }>();
+  for (const st of bp.stays ?? []) {
+    const p0 = resolveStayEndpoint(st.from, mastMap, mastList, bowsprit, sampler);
+    const p1 = resolveStayEndpoint(st.to, mastMap, mastList, bowsprit, sampler);
+    stayMap.set(st.id, { p0, p1, name: st.name });
+  }
+
   // Filter sails whose parent mast exists (fallback to first mast if available)
   const validSails: Array<{ bp: CustomSailBlueprint; mast: ResolvedMastGeom }> = [];
   for (const s of bp.sails) {
@@ -297,25 +368,33 @@ export function buildRigFromBlueprint(
   const draftInfos = validSails.map(({ bp: s, mast }) => {
     const zF = clamp(s.zFootFrac, 0.03, 0.88);
     const zH = clamp(Math.max(zF + 0.12, s.zHeadFrac), 0.18, 0.99);
-    const span = Math.max(0.8, (zH - zF) * mast.bp.height);
+    const luffMount = resolveSailLuffMount(s);
+    const sailCut = resolveSailCut(s);
+    let span = Math.max(0.8, (zH - zF) * mast.bp.height);
+    if (luffMount !== 'mast' && s.stayId && stayMap.has(s.stayId)) {
+      const st = stayMap.get(s.stayId)!;
+      const sf = clamp(s.stayFootFrac ?? 0.02, 0, 0.78);
+      const sh = clamp(Math.max(sf + 0.14, s.stayHeadFrac ?? 0.96), 0.18, 1.0);
+      span = Math.max(0.8, v3Len(v3Sub(v3Lerp(st.p0, st.p1, sh), v3Lerp(st.p0, st.p1, sf))));
+    }
     let area = 10;
     let aspect = 1.2;
     if (s.kind === 'square') {
       const avgW = 0.5 * (Math.max(1, s.footLength) + Math.max(1, s.headLength));
       area = avgW * span;
       aspect = span / Math.max(0.5, avgW);
-    } else if (s.kind === 'main' || s.kind === 'jib' || s.kind === 'spinnaker') {
-      area = 0.52 * Math.max(1, s.footLength) * span;
-      aspect = span / Math.max(0.5, s.footLength);
+    } else if (sailCut === 'quad' || s.kind === 'junk') {
+      const avgC = 0.5 * (Math.max(1, s.footLength) + Math.max(0.8, s.headLength));
+      area = avgC * span * 1.15;
+      aspect = span / Math.max(0.5, avgC);
     } else if (s.kind === 'lateen') {
       const yardLen = Math.max(2, s.footLength);
       area = 0.36 * yardLen * yardLen * Math.sin((clamp(s.peakAngleDeg, 20, 60) * Math.PI) / 180);
       aspect = 1.1;
     } else {
-      // gaff, sprit, junk
-      const avgC = 0.5 * (Math.max(1, s.footLength) + Math.max(0.8, s.headLength));
-      area = avgC * span * 1.15;
-      aspect = span / Math.max(0.5, avgC);
+      // triangle or highClew
+      area = 0.52 * Math.max(1, s.footLength) * span;
+      aspect = span / Math.max(0.5, s.footLength);
     }
     return { sail: s, approxArea: Math.max(1.5, area), aspect };
   });
@@ -434,241 +513,156 @@ export function buildRigFromBlueprint(
           };
         },
       });
-    } else if (s.kind === 'main') {
-      const pTackMast = mast.pointAtFrac(zF);
-      const pHeadMast = mast.pointAtFrac(zH);
-      const xClear = mast.radiusAtFrac(zF) + 0.07;
-      const tack = vec3(pTackMast.x - xClear, mastY, pTackMast.z);
-      const head = vec3(pHeadMast.x - (mast.radiusAtFrac(zH) + 0.05), mastY, pHeadMast.z);
-      const footLen = Math.max(1.0, s.footLength);
-      const clewBase = vec3(tack.x - footLen, mastY, tack.z + 0.08);
-      const travX = clamp(clewBase.x - 0.25, -sampler.length * 0.48, sampler.length * 0.45);
-      const travZ = Math.max(0.4, sampler.deckZAt(travX, mastY));
+    } else if (
+      s.kind === 'main' ||
+      s.kind === 'gaff' ||
+      s.kind === 'jib' ||
+      s.kind === 'sprit' ||
+      s.kind === 'spinnaker'
+    ) {
+      // Unified Composable Fore-and-Aft Sail Compiler (Option 3):
+      // Orthogonally composes Luff Mount (mast | stay | flying) x Sail Cut (triangle | highClew | quad)
+      // x Attached Spars (optional boom, optional gaff/sprit or flying peak halyard) x Clew Lead (traveler | deckFairleads | mastBlock).
+      const luffMount = resolveSailLuffMount(s);
+      const sailCut = resolveSailCut(s);
+      const headSpar = sailCut === 'quad' ? resolveSailHeadSpar(s) : 'none';
+      const clewLead = resolveSailClewLead(s);
 
-      const evalCorners = (trim: SailTrimState) => {
-        const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, 'main');
-        const reef = readGroupReef(trim, s.trimGroupId);
-        const theta = -(sheetDeg * Math.PI) / 180;
-        const reefScale = 1 - 0.62 * reef;
-        const headPos = v3Lerp(tack, head, reefScale);
-        const clewReef = v3Lerp(tack, clewBase, 0.25 + 0.75 * reefScale);
-        const luffAxis = v3Normalize(v3Sub(headPos, tack));
-        const phi = luffRotAngleForAzimuth(v3Sub(clewReef, tack), luffAxis, theta);
-        const clewRot = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
-        const peakBase = v3Add(headPos, vec3((clewReef.x - tack.x) * 0.06, 0, 0));
-        const peakRot = rotAroundAxis3D(peakBase, tack, luffAxis, phi);
-        return { luffFoot: tack, leechFoot: clewRot, leechHead: peakRot, luffHead: headPos };
-      };
-
-      const evalRigging = (trim: SailTrimState) => {
-        const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, 'main');
-        const reef = readGroupReef(trim, s.trimGroupId);
-        const vangFrac = readGroupVangFrac(trim, s.trimGroupId);
-        const theta = -(sheetDeg * Math.PI) / 180;
-        const reefScale = 1 - 0.62 * reef;
-        const headPos = v3Lerp(tack, head, reefScale);
-        const clewReef = v3Lerp(tack, clewBase, 0.25 + 0.75 * reefScale);
-        const luffAxis = v3Normalize(v3Sub(headPos, tack));
-        const phi = luffRotAngleForAzimuth(v3Sub(clewReef, tack), luffAxis, theta);
-        const targetClew = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
-        const boomLen = v3Len(v3Sub(clewReef, tack));
-        const topLiftAnchor = vec3(head.x, mastY, Math.max(head.z, mast.top.z));
-        // Give topping lift sailing slack so hard boom vang pulls the boom down without fighting the lift
-        const topLiftLen = v3Len(v3Sub(clewReef, topLiftAnchor)) + Math.max(0.32, boomLen * 0.065);
-        const travAnchor = vec3(travX, mastY, travZ);
-        const sheetRestLen = Math.max(0.4, v3Len(v3Sub(targetClew, travAnchor)));
-        const vangCable = computeBoomVangCable(tack, clewReef, luffAxis, deckZAtMast, vangFrac);
-        return {
-          cables: [
-            { corner: 'leechFoot' as const, anchor: tack, restLen: boomLen, bilateral: true, compliance: 2e-7 },
-            { corner: 'leechFoot' as const, anchor: topLiftAnchor, restLen: topLiftLen, bilateral: false, compliance: 6e-7 },
-            { corner: 'leechFoot' as const, anchor: travAnchor, restLen: sheetRestLen, bilateral: false, compliance: 1.2e-6 },
-            vangCable,
-          ],
-        };
-      };
-
-      sailSpecs.push({
-        id: s.id,
-        name: s.name,
-        kind: 'main',
-        nu,
-        nv,
-        camberRatio,
-        draftPos,
-        twistRad,
-        arealDensityKgM2,
-        battenFracs,
-        trimGroupId: s.trimGroupId,
-        evalCorners,
-        evalRigging,
-      });
-
-      const boomR = clamp(mast.bp.baseRadius * 0.55, 0.04, 0.16);
-      sparDefs.push({
-        kind: 'boom',
-        sailIndex: i,
-        mast,
-        sailBp: s,
-        evalStatic: (trim) => {
-          const c = evalCorners(trim);
-          return { p0: c.luffFoot, p1: c.leechFoot, r0: boomR, r1: boomR * 0.75 };
-        },
-        trackLiveCorners: { startCorner: 'luffFoot', endCorner: 'leechFoot', r0: boomR, r1: boomR * 0.75 },
-      });
-    } else if (s.kind === 'gaff') {
-      const pTackMast = mast.pointAtFrac(zF);
-      const pThroatMast = mast.pointAtFrac(zH);
-      const xClear = mast.radiusAtFrac(zF) + 0.08;
-      const tack = vec3(pTackMast.x - xClear, mastY, pTackMast.z);
-      const throat = vec3(pThroatMast.x - (mast.radiusAtFrac(zH) + 0.06), mastY, pThroatMast.z);
-      const footLen = Math.max(1.2, s.footLength);
-      const gaffLen = Math.max(1.0, s.headLength);
-      const peakAngRad = (clamp(s.peakAngleDeg, 12, 62) * Math.PI) / 180;
-      const clewBase = vec3(tack.x - footLen, mastY, tack.z + 0.15);
-      const peakBase = vec3(
-        throat.x - Math.cos(peakAngRad) * gaffLen,
-        mastY,
-        throat.z + Math.sin(peakAngRad) * gaffLen,
-      );
-      const travX = clamp(clewBase.x - 0.25, -sampler.length * 0.48, sampler.length * 0.45);
-      const travZ = Math.max(0.4, sampler.deckZAt(travX, mastY));
-
-      const evalCorners = (trim: SailTrimState) => {
-        const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, 'gaff');
-        const reef = readGroupReef(trim, s.trimGroupId);
-        const theta = -(sheetDeg * Math.PI) / 180;
-        const reefScale = 1 - 0.62 * reef;
-        const headPos = v3Lerp(tack, throat, reefScale);
-        const clewReef = v3Lerp(tack, clewBase, 0.25 + 0.75 * reefScale);
-        const peakReef = v3Lerp(tack, peakBase, reefScale);
-        const luffAxis = v3Normalize(v3Sub(headPos, tack));
-        const phi = luffRotAngleForAzimuth(v3Sub(clewReef, tack), luffAxis, theta);
-        const clewRot = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
-        const thetaSign = Math.abs(theta) > 1e-6 ? Math.sign(theta) : (isLeewardPort(sheetDeg, trim) ? -1 : 1);
-        const twistPhi = phi + thetaSign * twistRad;
-        const peakRot = rotAroundAxis3D(peakReef, tack, luffAxis, twistPhi);
-        return { luffFoot: tack, leechFoot: clewRot, leechHead: peakRot, luffHead: headPos };
-      };
-
-      const evalRigging = (trim: SailTrimState) => {
-        const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, 'gaff');
-        const reef = readGroupReef(trim, s.trimGroupId);
-        const theta = -(sheetDeg * Math.PI) / 180;
-        const reefScale = 1 - 0.62 * reef;
-        const headPos = v3Lerp(tack, throat, reefScale);
-        const clewReef = v3Lerp(tack, clewBase, 0.25 + 0.75 * reefScale);
-        const peakReef = v3Lerp(tack, peakBase, reefScale);
-        const luffAxis = v3Normalize(v3Sub(headPos, tack));
-        const phi = luffRotAngleForAzimuth(v3Sub(clewReef, tack), luffAxis, theta);
-        const targetClew = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
-
-        const boomLen = v3Len(v3Sub(clewReef, tack));
-        const topLiftAnchor = vec3(throat.x, mastY, Math.max(mast.top.z, peakReef.z + 1.4));
-        const topLiftLen = v3Len(v3Sub(clewReef, topLiftAnchor)) + 0.08;
-        const travAnchor = vec3(travX, mastY, travZ);
-        const sheetRestLen = Math.max(0.4, v3Len(v3Sub(targetClew, travAnchor)));
-
-        const gaffSparLen = v3Len(v3Sub(peakReef, headPos));
-        const peakHalAnchor = vec3(throat.x, mastY, Math.max(mast.top.z, peakReef.z + 2.4));
-        const peakHalLen = v3Len(v3Sub(peakReef, peakHalAnchor)) + 0.08;
-        const easeRad = Math.abs(phi);
-        const gaffEaseRad = Math.min(Math.PI * 0.48, easeRad + twistRad);
-        const targetPeak = rotAroundAxis3D(peakReef, tack, luffAxis, -gaffEaseRad);
-        const vangAnchor = vec3(travX - 0.25, mastY, travZ);
-        const vangLen = Math.max(0.5, v3Len(v3Sub(targetPeak, vangAnchor)));
-
-        return {
-          cables: [
-            { corner: 'leechFoot' as const, anchor: tack, restLen: boomLen, bilateral: true, compliance: 2e-7 },
-            { corner: 'leechFoot' as const, anchor: topLiftAnchor, restLen: topLiftLen, bilateral: false, compliance: 6e-7 },
-            { corner: 'leechFoot' as const, anchor: travAnchor, restLen: sheetRestLen, bilateral: false, compliance: 1.2e-6 },
-            { corner: 'leechHead' as const, anchor: headPos, restLen: gaffSparLen, bilateral: true, compliance: 2e-7 },
-            { corner: 'leechHead' as const, anchor: peakHalAnchor, restLen: peakHalLen, bilateral: false, compliance: 6e-7 },
-            { corner: 'leechHead' as const, anchor: vangAnchor, restLen: vangLen, bilateral: false, compliance: 1.5e-6 },
-          ],
-        };
-      };
-
-      sailSpecs.push({
-        id: s.id,
-        name: s.name,
-        kind: 'gaff',
-        nu,
-        nv,
-        camberRatio,
-        draftPos,
-        twistRad,
-        arealDensityKgM2,
-        battenFracs,
-        trimGroupId: s.trimGroupId,
-        evalCorners,
-        evalRigging,
-      });
-
-      const boomR = clamp(mast.bp.baseRadius * 0.55, 0.04, 0.16);
-      const gaffR = boomR * 0.82;
-      sparDefs.push(
-        {
-          kind: 'boom',
-          sailIndex: i,
-          mast,
-          sailBp: s,
-          evalStatic: (trim) => {
-            const c = evalCorners(trim);
-            return { p0: c.luffFoot, p1: c.leechFoot, r0: boomR, r1: boomR * 0.72 };
-          },
-          trackLiveCorners: { startCorner: 'luffFoot', endCorner: 'leechFoot', r0: boomR, r1: boomR * 0.72 },
-        },
-        {
-          kind: 'gaff',
-          sailIndex: i,
-          mast,
-          sailBp: s,
-          evalStatic: (trim) => {
-            const c = evalCorners(trim);
-            return { p0: c.luffHead, p1: c.leechHead, r0: gaffR, r1: gaffR * 0.7 };
-          },
-          trackLiveCorners: { startCorner: 'luffHead', endCorner: 'leechHead', r0: gaffR, r1: gaffR * 0.7 },
-        },
-      );
-    } else if (s.kind === 'jib' || s.kind === 'spinnaker') {
-      const pHeadMast = mast.pointAtFrac(zH);
-      const head = vec3(pHeadMast.x + mast.radiusAtFrac(zH) + 0.08, mastY, pHeadMast.z);
-
-      // Resolve tack attachment (bowsprit tip/mid, bow stem, or another mast for inter-mast staysails!)
+      // 1. Resolve Luff endpoints (tack & head)
       let tack: Vec3;
-      if (s.tackTarget === 'bowspritTip' && bowsprit.enabled) {
-        tack = vec3(bowsprit.tip.x - 0.15, mastY * 0.25, bowsprit.tip.z + 0.12);
-      } else if (s.tackTarget === 'bowspritMid' && bowsprit.enabled) {
-        tack = vec3(bowsprit.mid.x, mastY * 0.35, bowsprit.mid.z + 0.12);
-      } else if (s.tackTarget === 'mast' && s.tackMastId && mastMap.has(s.tackMastId) && s.tackMastId !== mast.bp.id) {
-        const fwdMast = mastMap.get(s.tackMastId)!;
-        const pt = fwdMast.pointAtFrac(clamp(s.tackHeightFrac, 0.05, 0.7));
-        tack = vec3(pt.x - fwdMast.radiusAtFrac(s.tackHeightFrac) - 0.08, pt.y, pt.z);
+      let head: Vec3;
+      if (luffMount === 'mast') {
+        const pTackMast = mast.pointAtFrac(zF);
+        const pHeadMast = mast.pointAtFrac(zH);
+        const tackClear = mast.radiusAtFrac(zF) + (headSpar === 'gaff' ? 0.08 : 0.07);
+        const headClear = mast.radiusAtFrac(zH) + (headSpar === 'gaff' ? 0.06 : 0.05);
+        tack = vec3(pTackMast.x - tackClear, mastY, pTackMast.z);
+        head = vec3(pHeadMast.x - headClear, mastY, pHeadMast.z);
+      } else if (s.stayId && stayMap.has(s.stayId)) {
+        const st = stayMap.get(s.stayId)!;
+        const sf = clamp(s.stayFootFrac ?? 0.02, 0, 0.78);
+        const sh = clamp(Math.max(sf + 0.14, s.stayHeadFrac ?? 0.96), 0.18, 1.0);
+        tack = v3Lerp(st.p0, st.p1, sf);
+        head = v3Lerp(st.p0, st.p1, sh);
+        if (head.z < tack.z) {
+          const tmp = tack;
+          tack = head;
+          head = tmp;
+        }
       } else {
-        const bowX = sampler.length * 0.48;
-        tack = vec3(bowX, mastY, sampler.deckZAt(bowX, mastY) + 0.25);
-      }
-      // Guarantee tack is strictly forward of masthead
-      if (tack.x <= head.x + 0.8) {
-        tack = vec3(head.x + Math.max(2.0, s.footLength * 0.7), tack.y, tack.z);
+        const pHeadMast = mast.pointAtFrac(zH);
+        head = vec3(pHeadMast.x + mast.radiusAtFrac(zH) + 0.08, mastY, pHeadMast.z);
+        if (s.tackTarget === 'bowspritTip' && bowsprit.enabled) {
+          tack = vec3(bowsprit.tip.x - 0.15, mastY * 0.25, bowsprit.tip.z + 0.12);
+        } else if (s.tackTarget === 'bowspritMid' && bowsprit.enabled) {
+          tack = vec3(bowsprit.mid.x, mastY * 0.35, bowsprit.mid.z + 0.12);
+        } else if (s.tackTarget === 'mast' && s.tackMastId && mastMap.has(s.tackMastId) && s.tackMastId !== mast.bp.id) {
+          const fwdMast = mastMap.get(s.tackMastId)!;
+          const pt = fwdMast.pointAtFrac(clamp(s.tackHeightFrac, 0.05, 0.7));
+          tack = vec3(pt.x - fwdMast.radiusAtFrac(s.tackHeightFrac) - 0.08, pt.y, pt.z);
+        } else {
+          const bowX = sampler.length * 0.48;
+          tack = vec3(bowX, mastY, sampler.deckZAt(bowX, mastY) + 0.25);
+        }
+        if (tack.x <= head.x + 0.8) {
+          tack = vec3(head.x + Math.max(2.0, s.footLength * 0.7), tack.y, tack.z);
+        }
       }
 
-      const footLen = clamp(s.footLength, 1.0, Math.max(3.0, (tack.x - head.x) * 1.45));
-      const clewBase = vec3(
-        tack.x - footLen,
-        mastY,
-        Math.max(sampler.deckZAt(tack.x - footLen, mastY) + 0.45, tack.z + 0.25),
-      );
-      const pivotY = tack.y;
+      const luffVec = v3Sub(head, tack);
+      const luffLen = Math.max(0.8, v3Len(luffVec));
+      const luffAxisBase = v3Scale(luffVec, 1 / luffLen);
+      const luffY = tack.y;
 
+      // Resolve optional aft sheet-block mast (for high-clew topmast staysails & Fisherman staysails!)
+      const fallbackAftMast =
+        mastList.find((m) => m.bp.id !== mast.bp.id && m.base.x < tack.x - 0.5) ??
+        mastList.find((m) => m.bp.id !== mast.bp.id) ??
+        mast;
+      const clewMast = (s.clewMastId ? mastMap.get(s.clewMastId) : undefined) ?? fallbackAftMast;
+      const clewMastFrac = clamp(s.clewMastHeightFrac ?? (sailCut === 'highClew' ? 0.76 : 0.48), 0.10, 0.96);
+      const clewMastPt = clewMast.pointAtFrac(clewMastFrac);
+
+      // 2. Resolve Sail Cut corners (clewBase, optional peakBase, snotterPt)
+      const footLen =
+        luffMount === 'mast'
+          ? Math.max(1.0, s.footLength)
+          : clamp(s.footLength, 1.0, Math.max(3.0, luffLen * 1.45));
+
+      let clewBase: Vec3;
+      let peakBase: Vec3 | undefined;
+      const snotterPt = vec3(tack.x, luffY, tack.z + Math.min(0.65, Math.max(0.2, (head.z - tack.z) * 0.14)));
+
+      if (sailCut === 'highClew') {
+        let clewX = tack.x - footLen;
+        if (clewLead === 'mastBlock' && clewMast.base.x < tack.x - 0.8) {
+          clewX = Math.max(clewX, clewMastPt.x + clewMast.radiusAtFrac(clewMastFrac) + 0.28);
+        }
+        const chFrac = clamp(s.clewHeightFrac ?? 0.72, 0.15, 1.15);
+        const clewZ = Math.max(sampler.deckZAt(clewX, luffY) + 0.45, tack.z + (head.z - tack.z) * chFrac);
+        const clewCenter = vec3(clewX, luffY, clewZ);
+        const margin = Math.max(0.24, luffLen * 0.03);
+        clewBase = v3Sub(clewCenter, v3Scale(luffAxisBase, margin));
+        peakBase = v3Add(clewCenter, v3Scale(luffAxisBase, margin));
+      } else if (sailCut === 'quad') {
+        const headLen = Math.max(1.0, s.headLength);
+        const peakAngRad = (clamp(s.peakAngleDeg, 6, 62) * Math.PI) / 180;
+        let clewX = tack.x - footLen;
+        if (clewLead === 'mastBlock' && clewMast.base.x < tack.x - 0.8) {
+          clewX = Math.max(clewX, clewMastPt.x + clewMast.radiusAtFrac(clewMastFrac) + 0.26);
+        }
+        let clewZ: number;
+        if (s.hasBoom) {
+          clewZ = tack.z + (headSpar === 'sprit' ? 0.12 : 0.15);
+        } else if (clewLead === 'mastBlock') {
+          clewZ = Math.max(sampler.deckZAt(clewX, luffY) + 0.4, clewMastPt.z);
+        } else {
+          clewZ = Math.max(
+            sampler.deckZAt(clewX, luffY) + 0.4,
+            tack.z + (head.z - tack.z) * clamp(s.clewHeightFrac ?? 0.08, -0.1, 0.6),
+          );
+        }
+        clewBase = vec3(clewX, luffY, clewZ);
+        peakBase = vec3(head.x - Math.cos(peakAngRad) * headLen, luffY, head.z + Math.sin(peakAngRad) * headLen);
+      } else {
+        // Standard Triangle (Bermudan main, Genoa, staysail, spinnaker, boomed staysail)
+        let clewX = tack.x - footLen;
+        if (clewLead === 'mastBlock' && clewMast.base.x < tack.x - 0.8) {
+          clewX = Math.max(clewX, clewMastPt.x + clewMast.radiusAtFrac(clewMastFrac) + 0.26);
+        }
+        const clewZ =
+          luffMount === 'mast'
+            ? tack.z + 0.08
+            : Math.max(
+                sampler.deckZAt(clewX, luffY) + (s.hasBoom ? 0.35 : 0.45),
+                tack.z + (s.hasBoom ? 0.12 : 0.25),
+              );
+        clewBase = vec3(clewX, luffY, clewZ);
+      }
+
+      const travX = clamp(clewBase.x - 0.25, -sampler.length * 0.48, sampler.length * 0.45);
+      const travZ = Math.max(0.4, sampler.deckZAt(travX, luffY));
       const leadX = clamp(clewBase.x - 0.9, -sampler.length * 0.46, sampler.length * 0.45);
       const halfSpread = Math.max(
         0.55,
         sampler.overallBeam * 0.5 * clamp(s.fairleadSpreadFrac, 0.32, 0.94),
       );
 
+      // Peak halyard anchor (when 4-sided quad has headSpar === 'none', e.g. Sparless Fisherman!)
+      const peakMast = (s.peakMastId ? mastMap.get(s.peakMastId) : undefined) ?? fallbackAftMast;
+      const peakMastFrac = clamp(s.peakHeightFrac ?? 0.96, 0.25, 0.99);
+      const peakHalyardMastAnchor = (() => {
+        if (peakMast.bp.id !== mast.bp.id || mastList.length > 1) {
+          const p = peakMast.pointAtFrac(peakMastFrac);
+          return vec3(p.x + peakMast.radiusAtFrac(peakMastFrac) + 0.06, p.y, p.z);
+        }
+        return vec3(
+          peakBase ? peakBase.x - 0.4 : head.x - 1.5,
+          luffY,
+          Math.max(mast.top.z, (peakBase?.z ?? head.z) + 1.8),
+        );
+      })();
+
       const evalCorners = (trim: SailTrimState) => {
         const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, s.kind);
         const reef = readGroupReef(trim, s.trimGroupId);
@@ -679,82 +673,223 @@ export function buildRigFromBlueprint(
         const luffAxis = v3Normalize(v3Sub(headPos, tack));
         const phi = luffRotAngleForAzimuth(v3Sub(clewReef, tack), luffAxis, theta);
         const clewRot = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
-        const peakBase = v3Add(headPos, vec3((clewReef.x - tack.x) * 0.065, 0, 0));
-        const peakRot = rotAroundAxis3D(peakBase, tack, luffAxis, phi);
+
+        let peakRot: Vec3;
+        if (sailCut === 'highClew' && peakBase) {
+          const peakReef = v3Lerp(tack, peakBase, 0.25 + 0.75 * reefScale);
+          peakRot = rotAroundAxis3D(peakReef, tack, luffAxis, phi);
+        } else if (sailCut === 'quad' && peakBase) {
+          const peakReef = v3Lerp(tack, peakBase, reefScale);
+          const thetaSign = Math.abs(theta) > 1e-6 ? Math.sign(theta) : (isLeewardPort(sheetDeg, trim) ? -1 : 1);
+          const twistPhi = phi + thetaSign * twistRad;
+          peakRot = rotAroundAxis3D(peakReef, tack, luffAxis, twistPhi);
+        } else {
+          const hbFrac = luffMount === 'mast' ? 0.06 : 0.065;
+          const hbBase = v3Add(headPos, vec3((clewReef.x - tack.x) * hbFrac, 0, 0));
+          peakRot = rotAroundAxis3D(hbBase, tack, luffAxis, phi);
+        }
+
         return { luffFoot: tack, leechFoot: clewRot, leechHead: peakRot, luffHead: headPos };
       };
 
       const evalRigging = (trim: SailTrimState) => {
         const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, s.kind);
         const reef = readGroupReef(trim, s.trimGroupId);
-        const car = s.kind === 'jib' ? readGroupJibCarFrac(trim, s.trimGroupId) : 0;
+        const vangFrac = readGroupVangFrac(trim, s.trimGroupId);
+        const car = s.kind === 'jib' && clewLead === 'deckFairleads' ? readGroupJibCarFrac(trim, s.trimGroupId) : 0;
         const theta = -(sheetDeg * Math.PI) / 180;
         const reefScale = 1 - 0.62 * reef;
         const headPos = v3Lerp(tack, head, reefScale);
         const clewReef = v3Lerp(tack, clewBase, 0.25 + 0.75 * reefScale);
         const vClew = v3Sub(clewReef, tack);
-        const fLen = Math.max(0.6, v3Len(vClew));
         const luffAxis = v3Normalize(v3Sub(headPos, tack));
         const phi = luffRotAngleForAzimuth(vClew, luffAxis, theta);
+        const targetClew = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
 
-        // Fore-aft Jib Fairlead Car track: forward (+1) steepens downward leech pull (less twist);
-        // aft (-1) flattens pull along foot (more upper leech twist)!
-        const carShift = car * clamp(fLen * 0.16, 0.5, 1.3);
-        const dynLeadX = clamp(leadX + carShift, -sampler.length * 0.46, Math.min(sampler.length * 0.45, clewReef.x + 0.15));
-        const dynLeadZ = Math.max(0.4, sampler.deckZAt(dynLeadX, mastY));
-        const portLead = vec3(dynLeadX, pivotY + halfSpread, dynLeadZ);
-        const stbdLead = vec3(dynLeadX, pivotY - halfSpread, dynLeadZ);
-        const activeOnPort = isLeewardPort(sheetDeg, trim);
-        const activeLead = activeOnPort ? portLead : stbdLead;
+        const cables: Array<{
+          corner: 'luffFoot' | 'leechFoot' | 'leechHead' | 'luffHead';
+          anchor: Vec3;
+          restLen: number;
+          bilateral?: boolean;
+          compliance?: number;
+          visualBoomFrac?: number;
+        }> = [];
 
-        const vPerp = v3Sub(vClew, v3Scale(luffAxis, v3Dot(vClew, luffAxis)));
-        const rPerp = Math.max(0.5, v3Len(vPerp));
-        const minLeadPhi = Math.asin(Math.min(0.92, halfSpread / rPerp));
-        const effPhiMag = Math.max(Math.abs(phi), minLeadPhi);
-        const effPhi = activeOnPort ? -effPhiMag : effPhiMag;
-        const activeTargetClew = rotAroundAxis3D(clewReef, tack, luffAxis, effPhi);
-        const dzCar = -car * Math.min(0.26, fLen * 0.032);
-        const tunedTargetClew = vec3(
-          activeTargetClew.x,
-          activeTargetClew.y,
-          Math.max(dynLeadZ + 0.32, activeTargetClew.z + dzCar),
-        );
-        const activeLen = Math.max(0.4, v3Len(v3Sub(tunedTargetClew, activeLead)));
-        const lazyLen = activeLen + 3.2 * halfSpread + 3.0;
-        return {
-          cables: [
+        // 2a. Optional lower Boom + Topping Lift + Boom Vang
+        if (s.hasBoom) {
+          const boomLen = v3Len(v3Sub(clewReef, tack));
+          cables.push({
+            corner: 'leechFoot',
+            anchor: tack,
+            restLen: boomLen,
+            bilateral: true,
+            compliance: 2e-7,
+          });
+          const topLiftAnchor = vec3(
+            head.x,
+            luffY,
+            Math.max(head.z, luffMount === 'mast' ? mast.top.z : head.z + 0.2),
+          );
+          const topLiftSlack =
+            luffMount === 'mast' && sailCut === 'triangle'
+              ? Math.max(0.32, boomLen * 0.065)
+              : 0.10;
+          const topLiftLen = v3Len(v3Sub(clewReef, topLiftAnchor)) + topLiftSlack;
+          cables.push({
+            corner: 'leechFoot',
+            anchor: topLiftAnchor,
+            restLen: topLiftLen,
+            bilateral: false,
+            compliance: 6e-7,
+          });
+        }
+
+        // 2b. Clew Sheeting Lead (Centerline Traveler | Mast Block | Dual Deck Fairleads)
+        if (clewLead === 'mastBlock') {
+          const blockAnchor = vec3(
+            clewMastPt.x + (clewMast.base.x < tack.x ? clewMast.radiusAtFrac(clewMastFrac) + 0.06 : 0),
+            clewMastPt.y,
+            clewMastPt.z,
+          );
+          const sheetLen = Math.max(0.35, v3Len(v3Sub(targetClew, blockAnchor)));
+          cables.push({
+            corner: 'leechFoot',
+            anchor: blockAnchor,
+            restLen: sheetLen,
+            bilateral: false,
+            compliance: 1.1e-6,
+          });
+        } else if (clewLead === 'deckFairleads') {
+          const fLen = Math.max(0.6, v3Len(vClew));
+          const carShift = car * clamp(fLen * 0.16, 0.5, 1.3);
+          const dynLeadX = clamp(leadX + carShift, -sampler.length * 0.46, Math.min(sampler.length * 0.45, clewReef.x + 0.15));
+          const dynLeadZ = Math.max(0.4, sampler.deckZAt(dynLeadX, luffY));
+          const portLead = vec3(dynLeadX, luffY + halfSpread, dynLeadZ);
+          const stbdLead = vec3(dynLeadX, luffY - halfSpread, dynLeadZ);
+          const activeOnPort = isLeewardPort(sheetDeg, trim);
+          const activeLead = activeOnPort ? portLead : stbdLead;
+
+          const vPerp = v3Sub(vClew, v3Scale(luffAxis, v3Dot(vClew, luffAxis)));
+          const rPerp = Math.max(0.5, v3Len(vPerp));
+          const minLeadPhi = Math.asin(Math.min(0.92, halfSpread / rPerp));
+          const effPhiMag = Math.max(Math.abs(phi), minLeadPhi);
+          const effPhi = activeOnPort ? -effPhiMag : effPhiMag;
+          const activeTargetClew = rotAroundAxis3D(clewReef, tack, luffAxis, effPhi);
+          const dzCar = -car * Math.min(0.26, fLen * 0.032);
+          const tunedTargetClew = vec3(
+            activeTargetClew.x,
+            activeTargetClew.y,
+            Math.max(dynLeadZ + 0.32, activeTargetClew.z + dzCar),
+          );
+          const activeLen = Math.max(0.4, v3Len(v3Sub(tunedTargetClew, activeLead)));
+          const lazyLen = activeLen + 3.2 * halfSpread + 3.0;
+          cables.push(
             {
-              corner: 'leechFoot' as const,
+              corner: 'leechFoot',
               anchor: portLead,
               restLen: activeOnPort ? activeLen : lazyLen,
               bilateral: false,
               compliance: 1.2e-6,
             },
             {
-              corner: 'leechFoot' as const,
+              corner: 'leechFoot',
               anchor: stbdLead,
               restLen: activeOnPort ? lazyLen : activeLen,
               bilateral: false,
               compliance: 1.2e-6,
             },
-          ],
-        };
+          );
+        } else {
+          // Centerline deck traveler
+          const travAnchor = vec3(travX, luffY, travZ);
+          const sheetLen = Math.max(0.38, v3Len(v3Sub(targetClew, travAnchor)));
+          cables.push({
+            corner: 'leechFoot',
+            anchor: travAnchor,
+            restLen: sheetLen,
+            bilateral: false,
+            compliance: 1.2e-6,
+          });
+        }
+
+        // Mast-base Boom Vang / Kicker (yaw-invariant along mast luffAxis on mast-mounted Bermudan mains!)
+        if (s.hasBoom && luffMount === 'mast' && sailCut === 'triangle') {
+          cables.push(computeBoomVangCable(tack, clewReef, luffAxis, deckZAtMast, vangFrac));
+        }
+
+        // 2c. Optional Upper Spar (Gaff / Sprit) OR Sparless Flying Peak Halyard (Fisherman!)
+        if (sailCut === 'quad' && peakBase) {
+          const peakReef = v3Lerp(tack, peakBase, reefScale);
+          if (headSpar === 'gaff') {
+            const gaffSparLen = v3Len(v3Sub(peakReef, headPos));
+            const peakHalAnchor = vec3(head.x, luffY, Math.max(mast.top.z, peakReef.z + 2.4));
+            const peakHalLen = v3Len(v3Sub(peakReef, peakHalAnchor)) + 0.08;
+            const easeRad = Math.abs(phi);
+            const gaffEaseRad = Math.min(Math.PI * 0.48, easeRad + twistRad);
+            const targetPeak = rotAroundAxis3D(peakReef, tack, luffAxis, -gaffEaseRad);
+            const vangAnchor = vec3(travX - 0.25, luffY, travZ);
+            const vangLen = Math.max(0.5, v3Len(v3Sub(targetPeak, vangAnchor)));
+            cables.push(
+              { corner: 'leechHead', anchor: headPos, restLen: gaffSparLen, bilateral: true, compliance: 2e-7 },
+              { corner: 'leechHead', anchor: peakHalAnchor, restLen: peakHalLen, bilateral: false, compliance: 6e-7 },
+              { corner: 'leechHead', anchor: vangAnchor, restLen: vangLen, bilateral: false, compliance: 1.5e-6 },
+            );
+          } else if (headSpar === 'sprit') {
+            const spritLen = v3Len(v3Sub(peakReef, snotterPt));
+            const peakHalAnchor = vec3(head.x, luffY, Math.max(mast.top.z, peakReef.z + 1.8));
+            const peakHalLen = v3Len(v3Sub(peakReef, peakHalAnchor)) + 0.10;
+            const easeRad = Math.abs(phi);
+            const peakEaseRad = Math.min(Math.PI * 0.48, easeRad + twistRad);
+            const targetPeak = rotAroundAxis3D(peakReef, tack, luffAxis, -peakEaseRad);
+            const vangAnchor = vec3(travX - 0.25, luffY, travZ);
+            const vangLen = Math.max(0.5, v3Len(v3Sub(targetPeak, vangAnchor)));
+            cables.push(
+              { corner: 'leechHead', anchor: snotterPt, restLen: spritLen, bilateral: true, compliance: 2e-7 },
+              { corner: 'leechHead', anchor: peakHalAnchor, restLen: peakHalLen, bilateral: false, compliance: 6e-7 },
+              { corner: 'leechHead', anchor: vangAnchor, restLen: vangLen, bilateral: false, compliance: 1.5e-6 },
+            );
+          } else {
+            // Sparless 4-sided sail (e.g. Fisherman Staysail): flying peak halyard to masthead!
+            const phiSign = Math.abs(theta) > 1e-6 ? Math.sign(theta) : (isLeewardPort(sheetDeg, trim) ? -1 : 1);
+            const targetPeak = rotAroundAxis3D(peakReef, tack, luffAxis, phi + phiSign * twistRad);
+            const peakHalLen = Math.max(0.35, v3Len(v3Sub(targetPeak, peakHalyardMastAnchor)));
+            cables.push({
+              corner: 'leechHead',
+              anchor: peakHalyardMastAnchor,
+              restLen: peakHalLen,
+              bilateral: false,
+              compliance: 9.0e-7,
+            });
+          }
+        }
+
+        return { cables };
       };
 
-      const spinnakerAtt: SailAttachmentSpec | undefined =
-        s.kind === 'spinnaker'
-          ? {
-              pinnedEdges: [],
-              pinnedCorners: ['luffHead', 'luffFoot'],
-              sparTracks: [],
-              lraMode: 'fromPinnedCorners',
-              loadRouteMode: 'clew',
-              riggedCorners: ['leechFoot'],
-              reversibleEdges: false,
-              bellyMode: 'lateral',
-              stretchCompliance: 5.5e-6,
-            }
-          : undefined;
+      // 3. Data-driven attachment spec (enables any combination of luffMount x sailCut x spars!)
+      const sparTracks: SailAttachmentSpec['sparTracks'] = [];
+      if (headSpar === 'gaff') {
+        sparTracks.push({ edge: 'head', looseMaxSag: 0.0 });
+      }
+      if (s.hasBoom) {
+        sparTracks.push({
+          edge: 'foot',
+          looseMaxSag: Math.max(0.12, footLen * (sailCut === 'triangle' ? 0.065 : 0.06)),
+        });
+      }
+      const isQuad = sailCut === 'quad';
+      const attachment: SailAttachmentSpec = {
+        pinnedEdges: luffMount === 'flying' ? [] : ['luff'],
+        pinnedCorners: luffMount === 'flying' ? ['luffHead', 'luffFoot'] : [],
+        sparTracks,
+        lraMode: luffMount === 'flying' ? 'fromPinnedCorners' : 'fromLuff',
+        loadRouteMode: isQuad ? 'clewAndPeak' : 'clew',
+        riggedCorners: isQuad ? ['leechFoot', 'leechHead'] : ['leechFoot'],
+        reversibleEdges: false,
+        bellyMode: 'lateral',
+        stretchCompliance: s.kind === 'spinnaker' ? 5.5e-6 : 4.2e-6,
+        headboardEdge: sailCut === 'triangle' ? 'head' : sailCut === 'highClew' ? 'leech' : 'none',
+      };
 
       sailSpecs.push({
         id: s.id,
@@ -765,13 +900,58 @@ export function buildRigFromBlueprint(
         camberRatio: s.kind === 'spinnaker' ? Math.max(0.16, camberRatio) : camberRatio,
         draftPos,
         twistRad,
-        arealDensityKgM2: s.kind === 'spinnaker' ? Math.max(0.24, Math.min(0.36, arealDensityKgM2)) : arealDensityKgM2,
+        arealDensityKgM2:
+          s.kind === 'spinnaker' ? Math.max(0.24, Math.min(0.36, arealDensityKgM2)) : arealDensityKgM2,
         battenFracs: s.kind === 'spinnaker' ? undefined : battenFracs,
-        attachment: spinnakerAtt,
+        attachment,
         trimGroupId: s.trimGroupId,
         evalCorners,
         evalRigging,
       });
+
+      // 4. Optional articulated 3D spars (Boom, Gaff, Sprit)
+      const sparBaseR = clamp(mast.bp.baseRadius * 0.52, 0.035, 0.16);
+      if (s.hasBoom) {
+        const boomR = luffMount === 'stay' ? sparBaseR * 0.85 : sparBaseR;
+        sparDefs.push({
+          kind: 'boom',
+          sailIndex: i,
+          mast,
+          sailBp: s,
+          evalStatic: (trim) => {
+            const c = evalCorners(trim);
+            return { p0: c.luffFoot, p1: c.leechFoot, r0: boomR, r1: boomR * 0.74 };
+          },
+          trackLiveCorners: { startCorner: 'luffFoot', endCorner: 'leechFoot', r0: boomR, r1: boomR * 0.74 },
+        });
+      }
+      if (headSpar === 'gaff') {
+        const gaffR = sparBaseR * 0.82;
+        sparDefs.push({
+          kind: 'gaff',
+          sailIndex: i,
+          mast,
+          sailBp: s,
+          evalStatic: (trim) => {
+            const c = evalCorners(trim);
+            return { p0: c.luffHead, p1: c.leechHead, r0: gaffR, r1: gaffR * 0.7 };
+          },
+          trackLiveCorners: { startCorner: 'luffHead', endCorner: 'leechHead', r0: gaffR, r1: gaffR * 0.7 },
+        });
+      } else if (headSpar === 'sprit') {
+        const spritR = clamp(mast.bp.baseRadius * 0.48, 0.035, 0.13);
+        sparDefs.push({
+          kind: 'sprit',
+          sailIndex: i,
+          mast,
+          sailBp: s,
+          evalStatic: (trim) => {
+            const c = evalCorners(trim);
+            return { p0: snotterPt, p1: c.leechHead, r0: spritR, r1: spritR * 0.65 };
+          },
+          trackLiveCorners: { startCorner: 'snotter', endCorner: 'leechHead', snotterPt, r0: spritR, r1: spritR * 0.65 },
+        });
+      }
     } else if (s.kind === 'lateen') {
       // Lateen Sail: long canted diagonal yard pivoted near mast halyard!
       // Entire luff edge (u = 0) runs along the diagonal yard from low forward tack to high aft peak!
@@ -883,138 +1063,6 @@ export function buildRigFromBlueprint(
           return { p0: c.luffFoot, p1: c.luffHead, r0: yardR, r1: yardR * 0.55 };
         },
       });
-    } else if (s.kind === 'sprit') {
-      // Spritsail: 4-sided mast-laced sail with a diagonal rigid wooden sprit pole from lower mast snotter to peak!
-      const pTackMast = mast.pointAtFrac(zF);
-      const pHeadMast = mast.pointAtFrac(zH);
-      const xClear = mast.radiusAtFrac(zF) + 0.07;
-      const tack = vec3(pTackMast.x - xClear, mastY, pTackMast.z);
-      const throat = vec3(pHeadMast.x - (mast.radiusAtFrac(zH) + 0.05), mastY, pHeadMast.z);
-      const footLen = Math.max(1.2, s.footLength);
-      const headLen = Math.max(1.0, s.headLength);
-      const peakAngRad = (clamp(s.peakAngleDeg, 8, 52) * Math.PI) / 180;
-      const clewBase = vec3(tack.x - footLen, mastY, tack.z + 0.12);
-      const peakBase = vec3(
-        throat.x - Math.cos(peakAngRad) * headLen,
-        mastY,
-        throat.z + Math.sin(peakAngRad) * headLen,
-      );
-      const snotterPt = vec3(tack.x, mastY, tack.z + Math.min(0.65, (throat.z - tack.z) * 0.14));
-      const travX = clamp(clewBase.x - 0.3, -sampler.length * 0.48, sampler.length * 0.45);
-      const travZ = Math.max(0.4, sampler.deckZAt(travX, mastY));
-
-      const evalCorners = (trim: SailTrimState) => {
-        const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, 'sprit');
-        const reef = readGroupReef(trim, s.trimGroupId);
-        const theta = -(sheetDeg * Math.PI) / 180;
-        const reefScale = 1 - 0.62 * reef;
-        const headPos = v3Lerp(tack, throat, reefScale);
-        const clewReef = v3Lerp(tack, clewBase, 0.25 + 0.75 * reefScale);
-        const peakReef = v3Lerp(tack, peakBase, reefScale);
-        const luffAxis = v3Normalize(v3Sub(headPos, tack));
-        const phi = luffRotAngleForAzimuth(v3Sub(clewReef, tack), luffAxis, theta);
-        const clewRot = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
-        const thetaSign = Math.abs(theta) > 1e-6 ? Math.sign(theta) : (isLeewardPort(sheetDeg, trim) ? -1 : 1);
-        const twistPhi = phi + thetaSign * twistRad;
-        const peakRot = rotAroundAxis3D(peakReef, tack, luffAxis, twistPhi);
-        return { luffFoot: tack, leechFoot: clewRot, leechHead: peakRot, luffHead: headPos };
-      };
-
-      const evalRigging = (trim: SailTrimState) => {
-        const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, 'sprit');
-        const reef = readGroupReef(trim, s.trimGroupId);
-        const theta = -(sheetDeg * Math.PI) / 180;
-        const reefScale = 1 - 0.62 * reef;
-        const headPos = v3Lerp(tack, throat, reefScale);
-        const clewReef = v3Lerp(tack, clewBase, 0.25 + 0.75 * reefScale);
-        const peakReef = v3Lerp(tack, peakBase, reefScale);
-        const luffAxis = v3Normalize(v3Sub(headPos, tack));
-        const phi = luffRotAngleForAzimuth(v3Sub(clewReef, tack), luffAxis, theta);
-        const targetClew = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
-        const travAnchor = vec3(travX, mastY, travZ);
-        const sheetLen = Math.max(0.4, v3Len(v3Sub(targetClew, travAnchor)));
-
-        // Rigid diagonal sprit spar from lower mast snotter to peak!
-        const spritLen = v3Len(v3Sub(peakReef, snotterPt));
-        const peakHalAnchor = vec3(throat.x, mastY, Math.max(mast.top.z, peakReef.z + 1.8));
-        const peakHalLen = v3Len(v3Sub(peakReef, peakHalAnchor)) + 0.10;
-        const easeRad = Math.abs(phi);
-        const peakEaseRad = Math.min(Math.PI * 0.48, easeRad + twistRad);
-        const targetPeak = rotAroundAxis3D(peakReef, tack, luffAxis, -peakEaseRad);
-        const vangAnchor = vec3(travX - 0.25, mastY, travZ);
-        const vangLen = Math.max(0.5, v3Len(v3Sub(targetPeak, vangAnchor)));
-
-        const cables = [
-          { corner: 'leechHead' as const, anchor: snotterPt, restLen: spritLen, bilateral: true, compliance: 2e-7 },
-          { corner: 'leechHead' as const, anchor: peakHalAnchor, restLen: peakHalLen, bilateral: false, compliance: 6e-7 },
-          { corner: 'leechHead' as const, anchor: vangAnchor, restLen: vangLen, bilateral: false, compliance: 1.5e-6 },
-          { corner: 'leechFoot' as const, anchor: travAnchor, restLen: sheetLen, bilateral: false, compliance: 1.2e-6 },
-        ];
-        if (s.hasBoom) {
-          const boomLen = v3Len(v3Sub(clewReef, tack));
-          const topLiftAnchor = vec3(throat.x, mastY, Math.max(mast.top.z, peakReef.z + 1.0));
-          const topLiftLen = v3Len(v3Sub(clewReef, topLiftAnchor)) + 0.08;
-          cables.push(
-            { corner: 'leechFoot' as const, anchor: tack, restLen: boomLen, bilateral: true, compliance: 2e-7 },
-            { corner: 'leechFoot' as const, anchor: topLiftAnchor, restLen: topLiftLen, bilateral: false, compliance: 6e-7 },
-          );
-        }
-        return { cables };
-      };
-
-      const spritAtt: SailAttachmentSpec = {
-        pinnedEdges: ['luff'],
-        sparTracks: s.hasBoom ? [{ edge: 'foot', looseMaxSag: Math.max(0.12, footLen * 0.06) }] : [],
-        lraMode: 'fromLuff',
-        loadRouteMode: 'clewAndPeak',
-        riggedCorners: ['leechFoot', 'leechHead'],
-        reversibleEdges: false,
-        bellyMode: 'lateral',
-      };
-
-      sailSpecs.push({
-        id: s.id,
-        name: s.name,
-        kind: 'sprit',
-        nu,
-        nv,
-        camberRatio,
-        draftPos,
-        twistRad,
-        arealDensityKgM2,
-        battenFracs,
-        attachment: spritAtt,
-        trimGroupId: s.trimGroupId,
-        evalCorners,
-        evalRigging,
-      });
-
-      const spritR = clamp(mast.bp.baseRadius * 0.48, 0.035, 0.13);
-      sparDefs.push({
-        kind: 'sprit',
-        sailIndex: i,
-        mast,
-        sailBp: s,
-        evalStatic: (trim) => {
-          const c = evalCorners(trim);
-          return { p0: snotterPt, p1: c.leechHead, r0: spritR, r1: spritR * 0.65 };
-        },
-        trackLiveCorners: { startCorner: 'snotter', endCorner: 'leechHead', snotterPt, r0: spritR, r1: spritR * 0.65 },
-      });
-      if (s.hasBoom) {
-        const boomR = spritR * 1.05;
-        sparDefs.push({
-          kind: 'boom',
-          sailIndex: i,
-          mast,
-          sailBp: s,
-          evalStatic: (trim) => {
-            const c = evalCorners(trim);
-            return { p0: c.luffFoot, p1: c.leechFoot, r0: boomR, r1: boomR * 0.75 };
-          },
-          trackLiveCorners: { startCorner: 'luffFoot', endCorner: 'leechFoot', r0: boomR, r1: boomR * 0.75 },
-        });
-      }
     } else {
       // Chinese Junk Sail (Balanced Full-Battened Lug):
       // Balanced forward of mast (~balanceFrac), pinned along upper tilting yard + forward tack parrel,
@@ -1264,6 +1312,10 @@ export function buildRigFromBlueprint(
     const st = sd.evalStatic(neutralTrim);
     accumSparPhys(st.p0, st.p1, st.r0, st.r1, 1.2);
   }
+  const standingStays = Array.from(stayMap.entries()).map(([id, st]) => {
+    accumSparPhys(st.p0, st.p1, 0.014, 0.014, 1.0);
+    return { id, p0: st.p0, p1: st.p1 };
+  });
 
   const rigWindageArea = Math.max(0.4, windArea);
   const rigWindageZ = windArea > 0.05 ? windMomentZ / windArea : Math.max(0.8, sampler.freeboard);
@@ -1275,6 +1327,7 @@ export function buildRigFromBlueprint(
     rigWindageZ,
     buildSpars,
     buildCapsules,
+    standingStays,
   };
 
   const initialSailMesh = buildSailMesh(sailPlan, neutralTrim, 2);
@@ -1404,6 +1457,7 @@ export function buildRigFromBlueprint(
       warnings,
     },
     mastEndpoints,
+    stayEndpoints: stayMap,
     sailPreviewCorners,
   };
 }
@@ -1463,7 +1517,8 @@ export function computeBlueprintAutoTrim(
       // Check predominant sail type in this sheet group for subtle aerodynamic tuning
       const members = bp.sails.filter((s) => s.trimGroupId === g.id);
       const isHeadsailGroup =
-        members.length > 0 && members.every((m) => m.kind === 'jib' || m.kind === 'spinnaker');
+        members.length > 0 &&
+        members.every((m) => resolveSailClewLead(m) === 'deckFairleads' && (m.kind === 'jib' || m.kind === 'spinnaker'));
       const isSpinnakerOnly = members.length > 0 && members.every((m) => m.kind === 'spinnaker');
       if (isSpinnakerOnly) {
         const spMag = clamp(24 + (absAwaDeg - 60) * 0.55, 22, 74);
@@ -1746,5 +1801,191 @@ export function createDefaultSailForMast(
     twistDeg: 6,
     arealDensityKgM2: 0.38,
     battenCount: 4,
+  };
+}
+
+export type ComposableSailPresetKind = 'boomed_staysail' | 'fisherman_staysail' | 'topmast_staysail';
+
+/**
+ * Create a smart default StayBlueprint (forestay if 1 mast, inter-mast staysail stay if 2+ masts).
+ */
+export function createDefaultStayForHull(bp: VesselBlueprint, index: number): StayBlueprint {
+  const id = `stay_${Date.now().toString(36)}_${index}`;
+  if (bp.masts.length >= 2) {
+    // Sort masts fore-to-aft
+    const sorted = [...bp.masts].sort((a, b) => b.xFrac - a.xFrac);
+    const fwd = sorted[0];
+    const aft = sorted[1];
+    if (index === 0) {
+      return {
+        id,
+        name: 'Inter-Mast Staysail Stay',
+        from: { kind: 'mast', mastId: fwd.id, zFrac: 0.12 },
+        to: { kind: 'mast', mastId: aft.id, zFrac: 0.76 },
+      };
+    }
+    if (index === 1) {
+      return {
+        id,
+        name: bp.bowsprit.enabled ? 'Bowsprit Forestay' : 'Bow Forestay',
+        from: { kind: bp.bowsprit.enabled ? 'bowspritTip' : 'bow' },
+        to: { kind: 'mast', mastId: fwd.id, zFrac: 0.94 },
+      };
+    }
+    return {
+      id,
+      name: 'Triatic Masthead Stay',
+      from: { kind: 'mast', mastId: fwd.id, zFrac: 0.96 },
+      to: { kind: 'mast', mastId: aft.id, zFrac: 0.96 },
+    };
+  }
+  const m = bp.masts[0];
+  return {
+    id,
+    name: bp.bowsprit.enabled ? 'Bowsprit Forestay' : 'Bow Forestay',
+    from: { kind: bp.bowsprit.enabled ? 'bowspritTip' : 'bow' },
+    to: m ? { kind: 'mast', mastId: m.id, zFrac: 0.94 } : { kind: 'deck', xFrac: 0.0, yOffset: 0 },
+  };
+}
+
+/**
+ * Create one of the Cherubini-48-style composable inter-mast staysail presets,
+ * automatically resolving masts and creating the required standing stay if missing.
+ */
+export function createComposableSailPreset(
+  bp: VesselBlueprint,
+  preset: ComposableSailPresetKind,
+  selectedMast: MastBlueprint,
+  index: number,
+): CustomSailBlueprint {
+  if (!bp.stays) bp.stays = [];
+  const L = bp.hull.length;
+  const sorted = [...bp.masts].sort((a, b) => b.xFrac - a.xFrac); // [foremost, ..., aftmost]
+  const fwdMast = sorted[0] ?? selectedMast;
+  const aftMast = sorted.length >= 2 ? sorted[sorted.length - 1] : selectedMast;
+
+  const ensureGroup = (preferredId: string, label: string): string => {
+    const exact = bp.trimGroups.find((g) => g.id === preferredId && g.controlKind === 'sheet');
+    if (exact) return exact.id;
+    const newId = `${preferredId}_${bp.trimGroups.length + 1}`;
+    bp.trimGroups.push({ id: newId, name: label, controlKind: 'sheet' });
+    return newId;
+  };
+
+  const id = `sail_${Date.now().toString(36)}_${index}`;
+  const mastSpan = Math.max(2.5, Math.abs(fwdMast.xFrac - aftMast.xFrac) * L);
+
+  if (preset === 'boomed_staysail') {
+    // (A) Boomed Main Staysail: luff on stay from foremast gooseneck -> 76% aft mainmast, boomed foot!
+    let stay = bp.stays.find(
+      (st) => st.from.kind === 'mast' && st.to.kind === 'mast' && st.to.zFrac < 0.88,
+    );
+    if (!stay && sorted.length >= 2) {
+      stay = {
+        id: `stay_main_staysail_${Date.now().toString(36)}`,
+        name: 'Main Staysail Stay',
+        from: { kind: 'mast', mastId: fwdMast.id, zFrac: 0.12 },
+        to: { kind: 'mast', mastId: aftMast.id, zFrac: 0.76 },
+      };
+      bp.stays.push(stay);
+    }
+    const groupId = ensureGroup('staysail_sheet', 'Main Staysail');
+    return {
+      id,
+      name: `Boomed Staysail #${index + 1}`,
+      kind: 'jib',
+      mastId: aftMast.id,
+      trimGroupId: groupId,
+      zFootFrac: 0.12,
+      zHeadFrac: 0.76,
+      footLength: Math.round(clamp(mastSpan * 0.84, 2.2, L * 0.36) * 10) / 10,
+      headLength: 0.5,
+      peakAngleDeg: 0,
+      balanceFrac: 0,
+      hasBoom: true,
+      tackTarget: sorted.length >= 2 ? 'mast' : 'bow',
+      tackMastId: fwdMast.id,
+      tackHeightFrac: 0.12,
+      fairleadSpreadFrac: 0.5,
+      camberRatio: 0.10,
+      draftPos: 0.40,
+      twistDeg: 4,
+      arealDensityKgM2: 0.38,
+      battenCount: 2,
+      luffMount: 'stay',
+      stayId: stay?.id,
+      stayFootFrac: 0.02,
+      stayHeadFrac: 0.96,
+      sailCut: 'triangle',
+      headSpar: 'none',
+      clewLead: 'traveler',
+    };
+  }
+
+  if (preset === 'topmast_staysail') {
+    // (B) High-Clew / Inverted Topmast Staysail: luff on upper foremast, clew sheeted to 76% aft mainmast block!
+    const groupId = ensureGroup('topmast_staysail_sheet', 'Topmast Staysail');
+    return {
+      id,
+      name: `Topmast Staysail #${index + 1}`,
+      kind: 'jib',
+      mastId: fwdMast.id,
+      trimGroupId: groupId,
+      zFootFrac: 0.48,
+      zHeadFrac: 0.96,
+      footLength: Math.round(clamp(mastSpan * 0.88, 2.0, L * 0.38) * 10) / 10,
+      headLength: 0.5,
+      peakAngleDeg: 0,
+      balanceFrac: 0,
+      hasBoom: false,
+      tackTarget: 'bow',
+      tackHeightFrac: 0.48,
+      fairleadSpreadFrac: 0.5,
+      camberRatio: 0.10,
+      draftPos: 0.40,
+      twistDeg: 4,
+      arealDensityKgM2: 0.30,
+      battenCount: 0,
+      luffMount: 'mast',
+      sailCut: 'highClew',
+      headSpar: 'none',
+      clewHeightFrac: 0.82,
+      clewLead: 'mastBlock',
+      clewMastId: aftMast.id,
+      clewMastHeightFrac: 0.76,
+    };
+  }
+
+  // (C) Sparless 4-Sided Fisherman Staysail: luff on foremast, flying peak halyard to mainmast head, clew to mainmast mid-block!
+  const groupId = ensureGroup('fisherman_sheet', 'Fisherman Staysail');
+  return {
+    id,
+    name: `Fisherman Staysail #${index + 1}`,
+    kind: 'gaff',
+    mastId: fwdMast.id,
+    trimGroupId: groupId,
+    zFootFrac: 0.32,
+    zHeadFrac: 0.94,
+    footLength: Math.round(clamp(mastSpan * 0.86, 2.2, L * 0.38) * 10) / 10,
+    headLength: Math.round(clamp(mastSpan * 0.82, 2.0, L * 0.36) * 10) / 10,
+    peakAngleDeg: 24,
+    balanceFrac: 0,
+    hasBoom: false,
+    tackTarget: 'bow',
+    tackHeightFrac: 0.32,
+    fairleadSpreadFrac: 0.5,
+    camberRatio: 0.11,
+    draftPos: 0.42,
+    twistDeg: 6,
+    arealDensityKgM2: 0.32,
+    battenCount: 0,
+    luffMount: 'mast',
+    sailCut: 'quad',
+    headSpar: 'none',
+    peakMastId: aftMast.id,
+    peakHeightFrac: 0.96,
+    clewLead: 'mastBlock',
+    clewMastId: aftMast.id,
+    clewMastHeightFrac: 0.48,
   };
 }

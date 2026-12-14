@@ -6,6 +6,7 @@ import {
 import {
   buildRigFromBlueprint,
   computeBlueprintAutoTrim,
+  createComposableSailPreset,
   createDefaultMastForHull,
   createDefaultSailForMast,
   createInitialBlueprintTrim,
@@ -365,8 +366,8 @@ describe('WindSim Shipyard Vessel Designer (Parametric Hulls, 8 Sail Types, Trim
     tV0.groupVangFrac = { main_sheet: 0.9 };
     const tV65 = createInitialBlueprintTrim(bp, -65, 0);
     tV65.groupVangFrac = { main_sheet: 0.9 };
-    const vangCable0 = mainSpec.evalRigging!(tV0).cables[3];
-    const vangCable65 = mainSpec.evalRigging!(tV65).cables[3];
+    const vangCable0 = mainSpec.evalRigging!(tV0).cables.find((c) => c.visualBoomFrac !== undefined)!;
+    const vangCable65 = mainSpec.evalRigging!(tV65).cables.find((c) => c.visualBoomFrac !== undefined)!;
     expect(vangCable0.visualBoomFrac).toBeGreaterThan(0.2);
     expect(Math.abs(vangCable65.restLen - vangCable0.restLen)).toBeLessThan(1e-5);
 
@@ -420,5 +421,85 @@ describe('WindSim Shipyard Vessel Designer (Parametric Hulls, 8 Sail Types, Trim
     const carFwd = runSloopFsi(-10, -10, 0.9, 1.0, 55);
     expect(carFwd.jibClewZ, 'forward jib car pulls clew down').toBeLessThan(carAft.jibClewZ - 0.08);
     expect(carFwd.jibTwistDeg, 'forward jib car reduces upper Genoa twist').toBeLessThan(carAft.jibTwistDeg - 2.0);
+  });
+
+  it('compiles and stably simulates Cherubini 48 Staysail Schooner (A: boomed staysail, B: high-clew topmast staysail, C: sparless Fisherman)', () => {
+    // Configuration 1 (default template): Main + Boomed Main Staysail (A) + Sparless Fisherman (C) + Genoa
+    const bpAC = createStarterBlueprint('schooner_cherubini_48');
+    expect(bpAC.stays?.length).toBe(3);
+    const hullAC = buildHullAssemblyFromBlueprint(bpAC);
+    const rigAC = buildRigFromBlueprint(bpAC, hullAC.sampler, hullAC.mesh.triangleCount);
+    expect(rigAC.sailPlan.standingStays?.length).toBe(3);
+    expect(rigAC.budget.vlmPanels).toBeLessThanOrEqual(256);
+    expect(rigAC.budget.clothVerts).toBeLessThanOrEqual(1280);
+    expect(rigAC.budget.cables).toBeLessThanOrEqual(64);
+
+    // Verify Boomed Main Staysail (A) has a rigid boom & no gaff spar on Sparless Fisherman (C)
+    const trimAC = computeBlueprintAutoTrim(bpAC, (65 * Math.PI) / 180, 0);
+    const meshAC = buildSailMesh(rigAC.sailPlan, trimAC, 2);
+    expect(meshAC.standingStays?.length).toBe(3);
+    const topoAC = meshAC.clothTopology!;
+    const stayA = topoAC.sails[1];
+    const fishC = topoAC.sails[2];
+    expect(stayA.kind).toBe('jib');
+    expect(fishC.kind).toBe('gaff');
+    // Fisherman (C) must have zero head spar track (sparless!) and flying peak halyard cable on leechHead
+    expect(topoAC.sparTracks.some((tr) => tr.sailIndex === 2 && tr.vertIndices.length > 0)).toBe(false);
+    expect(topoAC.cables.some((c) => c.sailIndex === 2 && c.corner === 'leechHead' && !c.bilateral)).toBe(true);
+    expect(topoAC.cables.some((c) => c.sailIndex === 2 && c.corner === 'leechFoot' && !c.bilateral)).toBe(true);
+    // Boomed Main Staysail (A) must have a bilateral boom cable + foot spar track
+    expect(topoAC.cables.some((c) => c.sailIndex === 1 && c.bilateral)).toBe(true);
+    expect(topoAC.sparTracks.some((tr) => tr.sailIndex === 1)).toBe(true);
+
+    const { massItems: mAC } = buildBlueprintMassItems(bpAC, hullAC, rigAC.rigMass);
+    const mpAC = computeMassProperties(mAC);
+    const stateAC = createRigidBodyState(vec3(0, 0, 0), quatIdentity(), mpAC);
+    stateAC.velCG = vec3(5.5 * KNOTS_TO_MS, 0, 0);
+    const wind = defaultWindConfig(18 * KNOTS_TO_MS, 70);
+    const aCfg = defaultAeroVlmConfig(true);
+    const cCfg = defaultSailClothConfig();
+    const clothAC = new SailClothCPU();
+    clothAC.initFromMesh(meshAC);
+    const aeroAC = new AeroVlmCPU();
+    let lastAeroAC = aeroAC.solve(meshAC, stateAC, mpAC, wind, aCfg, 0.02);
+    let lastClothAC = clothAC.step(rigAC.sailPlan, trimAC, meshAC, stateAC, lastAeroAC.panelForces, 0.02, cCfg);
+    for (let k = 0; k < 25; k++) {
+      lastAeroAC = aeroAC.solve(meshAC, stateAC, mpAC, wind, aCfg, 0.02);
+      lastClothAC = clothAC.step(rigAC.sailPlan, trimAC, meshAC, stateAC, lastAeroAC.panelForces, 0.02, cCfg);
+    }
+    expect(lastClothAC.allFinite).toBe(true);
+    expect(lastClothAC.maxClothSpeed).toBeLessThan(18);
+    expect(lastAeroAC.sailForceWorld.x).toBeGreaterThan(800);
+
+    // Configuration 2: Swap Fisherman (C) for High-Clew / Inverted Topmast Staysail (B)
+    const bpAB = createStarterBlueprint('schooner_cherubini_48');
+    bpAB.sails = bpAB.sails.filter((s) => s.id !== 'schooner_fisherman');
+    const foreMast = bpAB.masts.find((m) => m.id === 'fore_mast')!;
+    const topStaysail = createComposableSailPreset(bpAB, 'topmast_staysail', foreMast, bpAB.sails.length);
+    bpAB.sails.push(topStaysail);
+
+    const rigAB = buildRigFromBlueprint(bpAB, hullAC.sampler, hullAC.mesh.triangleCount);
+    const trimAB = computeBlueprintAutoTrim(bpAB, (65 * Math.PI) / 180, 0);
+    const meshAB = buildSailMesh(rigAB.sailPlan, trimAB, 2);
+    const topSpec = rigAB.sailPlan.sails[3];
+    const topCorners = topSpec.evalCorners(trimAB);
+    // High-clew shape: luff span >> trailing clew-plate span, and clew is elevated well above tack!
+    const luffSpan = v3Len(v3Sub(topCorners.luffHead, topCorners.luffFoot));
+    const clewSpan = v3Len(v3Sub(topCorners.leechHead, topCorners.leechFoot));
+    expect(luffSpan).toBeGreaterThan(clewSpan * 4);
+    expect(topCorners.leechFoot.z).toBeGreaterThan(topCorners.luffFoot.z + 1.5);
+
+    const clothAB = new SailClothCPU();
+    clothAB.initFromMesh(meshAB);
+    const aeroAB = new AeroVlmCPU();
+    let lastAeroAB = aeroAB.solve(meshAB, stateAC, mpAC, wind, aCfg, 0.02);
+    let lastClothAB = clothAB.step(rigAB.sailPlan, trimAB, meshAB, stateAC, lastAeroAB.panelForces, 0.02, cCfg);
+    for (let k = 0; k < 25; k++) {
+      lastAeroAB = aeroAB.solve(meshAB, stateAC, mpAC, wind, aCfg, 0.02);
+      lastClothAB = clothAB.step(rigAB.sailPlan, trimAB, meshAB, stateAC, lastAeroAB.panelForces, 0.02, cCfg);
+    }
+    expect(lastClothAB.allFinite).toBe(true);
+    expect(lastClothAB.maxClothSpeed).toBeLessThan(18);
+    expect(lastAeroAB.sailForceWorld.x).toBeGreaterThan(800);
   });
 });

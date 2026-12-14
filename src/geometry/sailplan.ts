@@ -40,6 +40,8 @@ export interface SailAttachmentSpec {
   bellyMode?: 'forward' | 'lateral';
   /** Optional warp/weft CST membrane compliance (m^2/N) */
   stretchCompliance?: number;
+  /** Which narrow tip edge acts as a stiff bilateral plate ('head' = standard triangle, 'leech' = high-clew triangle, 'none' = 4-sided quad) */
+  headboardEdge?: 'head' | 'leech' | 'none';
 }
 
 export interface SailTrimState {
@@ -294,6 +296,8 @@ export interface BuiltSailMesh {
   clothSubdiv: number;
   /** Optional cloth simulation topology (built when clothSubdiv >= 2 or requested) */
   clothTopology?: SailClothTopology;
+  /** Optional standing rigging stays (world/hull-local endpoints) for clean rendering in Design & Sea Trials */
+  standingStays?: Array<{ id?: string; p0: Vec3; p1: Vec3 }>;
 }
 
 export interface VesselSailPlan {
@@ -305,6 +309,8 @@ export interface VesselSailPlan {
   buildSpars: (trim: SailTrimState, livePositions?: Float32Array, clothTopo?: SailClothTopology) => SimpleVisualMesh;
   /** Build hull-local collision capsules (masts, yards, bowsprit) for cloth collision projection */
   buildCapsules?: (trim: SailTrimState) => RigCapsule[];
+  /** Optional standing rigging stays (forestays, inter-mast stays, triatic stays) */
+  standingStays?: Array<{ id?: string; p0: Vec3; p1: Vec3 }>;
 }
 
 /**
@@ -1136,10 +1142,11 @@ function evalDesignedCamberedPoint(
   let localBelly = bellyDir;
 
   // Apply designed upper-span aerodynamic twist around the luff axis for luff-pinned sails without
-  // an articulated peak spar (gaff/sprit/junk twist their peak/yard spar in evalCorners; square/spinnaker have no luff twist).
+  // an articulated peak spar or high-clew point convergence.
   if (
     sail.twistRad > 1e-4 &&
     v > 1e-4 &&
+    sail.attachment?.headboardEdge !== 'leech' &&
     (sail.kind === 'main' || sail.kind === 'jib' || sail.kind === 'lateen')
   ) {
     const luffVec = v3Sub(corners.luffHead, corners.luffFoot);
@@ -1218,6 +1225,7 @@ interface ResolvedSailAttachment {
   reversibleEdges: boolean;
   bellyMode: 'forward' | 'lateral';
   stretchCompliance: number;
+  headboardEdge: 'head' | 'leech' | 'none';
 }
 
 const CORNER_BIT: Record<SailCornerName, number> = {
@@ -1291,6 +1299,7 @@ function resolveSailAttachment(sail: SailSpec, footLen: number): ResolvedSailAtt
     reversibleEdges: a?.reversibleEdges ?? (k === 'square'),
     bellyMode: a?.bellyMode ?? (k === 'square' ? 'forward' : 'lateral'),
     stretchCompliance: a?.stretchCompliance ?? (k === 'square' ? 6.5e-6 : 4.2e-6),
+    headboardEdge: a?.headboardEdge ?? (k === 'main' || k === 'jib' ? 'head' : 'none'),
   };
 }
 
@@ -1519,28 +1528,26 @@ export function buildSailMesh(
     };
 
     // 4a. Perimeter boltropes (stiff tension-only wire/hemp edges along luff, leech, foot, head;
-    //     triangular Bermudan main/jib head edge behaves as a rigid composite headboard plate)
+    //     narrow tip edge of triangular sails behaves as a bilateral headboard / clew-plate)
     const boltropeComp = 1.2e-6;
     const leechComp = 7.5e-7;
-    const hasHeadboard = sail.kind === 'main' || sail.kind === 'jib';
+    const headBoardTop = att.headboardEdge === 'head';
+    const clewBoardLeech = att.headboardEdge === 'leech';
     for (let iu = 0; iu < cNu; iu++) {
       // Foot boltrope (iv = 0) & Head boltrope / headboard (iv = cNv)
       addDist(vAt(iu, 0), vAt(iu + 1, 0), boltropeComp, 1, iu & 1);
-      addDist(vAt(iu, cNv), vAt(iu + 1, cNv), boltropeComp, hasHeadboard ? 0 : 1, iu & 1);
+      addDist(vAt(iu, cNv), vAt(iu + 1, cNv), boltropeComp, headBoardTop ? 0 : 1, iu & 1);
     }
     for (let iv = 0; iv < cNv; iv++) {
-      // Luff boltrope (iu = 0) & taut Leech boltrope / leech cord (iu = cNu)
+      // Luff boltrope (iu = 0) & taut Leech boltrope / clew-plate (iu = cNu)
       addDist(vAt(0, iv), vAt(0, iv + 1), boltropeComp, 1, 2 + (iv & 1));
-      addDist(vAt(cNu, iv), vAt(cNu, iv + 1), leechComp, 1, 2 + (iv & 1));
+      addDist(vAt(cNu, iv), vAt(cNu, iv + 1), leechComp, clewBoardLeech ? 0 : 1, 2 + (iv & 1));
     }
 
     // 4b. 2-hop bending & batten constraints (stride-2 edges partitioned cleanly into 4 disjoint colors!)
-    // Horizontal 2-hop (iu <-> iu+2): group by Math.floor(iu / 2) & 1 -> colors 0, 1!
-    // Wait: (0,2) and (1,3) don't share vertices, (0,2) and (2,4) DO share vertex 2!
-    // Partitioning by `(iu >> 1) & 1`: even pairs (0,2),(1,3),(4,6),(5,7)... have ZERO shared vertices!
     for (let iv = 0; iv <= cNv; iv++) {
       const isBatten = battenRows.has(iv);
-      const isHeadboard = hasHeadboard && iv === cNv;
+      const isHeadboard = headBoardTop && iv === cNv;
       // Stiff fiberglass/wood battens & composite headboards keep airfoil arch; regular canvas wrinkles softly
       const bendComp = isHeadboard ? 2.0e-5 : isBatten ? 3.0e-5 : 1.6e-3;
       const uni = isBatten || isHeadboard ? 0 : 1;
@@ -1548,10 +1555,13 @@ export function buildSailMesh(
         addDist(vAt(iu, iv), vAt(iu + 2, iv), bendComp, uni, (iu >> 1) & 1);
       }
     }
-    // Vertical 2-hop (iv <-> iv+2): soft spanwise crease smoothing (colors 2, 3)
+    // Vertical 2-hop (iv <-> iv+2): soft spanwise crease smoothing + bilateral clew-plate for high-clew sails (colors 2, 3)
     for (let iu = 0; iu <= cNu; iu++) {
+      const isClewPlate = clewBoardLeech && iu === cNu;
+      const vBendComp = isClewPlate ? 2.0e-5 : 2.2e-3;
+      const vUni = isClewPlate ? 0 : 1;
       for (let iv = 0; iv + 2 <= cNv; iv++) {
-        addDist(vAt(iu, iv), vAt(iu, iv + 2), 2.2e-3, 1, 2 + ((iv >> 1) & 1));
+        addDist(vAt(iu, iv), vAt(iu, iv + 2), vBendComp, vUni, 2 + ((iv >> 1) & 1));
       }
     }
 
@@ -1822,6 +1832,7 @@ export function buildSailMesh(
     rigWindageZ: plan.rigWindageZ,
     clothSubdiv: sub,
     clothTopology,
+    standingStays: plan.standingStays,
   };
 
   recomputeSailMeshNormals(mesh);

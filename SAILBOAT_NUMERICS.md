@@ -300,7 +300,7 @@ All WebGPU shaders strictly obey default `maxStorageBuffersPerShaderStage = 8`, 
 
 ## 9. Verification, Analytical Validation & CPU–GPU Parity Strategy
 
-WindSim validates numerical correctness across **four complementary tiers** (29 automated sailing Vitest unit tests + 7 Shipyard designer tests + live WebGPU 4-solver parity diagnostics):
+WindSim validates numerical correctness across **four complementary tiers** (29 automated sailing Vitest unit tests + 8 Shipyard designer tests + live WebGPU 4-solver parity diagnostics):
 
 ### Tier 1 — Exact Analytical Solutions & Mathematical Conservation Laws
 - **3D Math & Mass (`tests/math.test.ts` [2], `tests/mass.test.ts` [3]):** ZYX Euler quaternion round-trip and starboard-heel sign; $3\times 3$ matrix inversion; exact cuboid inertia and parallel-axis theorem; stationary world hull origin across dynamic cargo mass shifts.

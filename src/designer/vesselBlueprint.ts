@@ -8,6 +8,26 @@ export type KeelType = 'none' | 'bar' | 'fin' | 'twinFin';
 export type RudderType = 'transom' | 'spade' | 'none';
 export type TrimControlKind = 'brace' | 'sheet';
 export type SailTackTarget = 'bow' | 'bowspritTip' | 'bowspritMid' | 'mast';
+export type SailLuffMount = 'mast' | 'stay' | 'flying';
+export type SailCut = 'triangle' | 'highClew' | 'quad';
+export type SailHeadSpar = 'none' | 'gaff' | 'sprit';
+export type SailClewLead = 'traveler' | 'deckFairleads' | 'mastBlock';
+
+export type StayEndpoint =
+  | { kind: 'bow' }
+  | { kind: 'bowspritTip' }
+  | { kind: 'bowspritMid' }
+  | { kind: 'deck'; xFrac: number; yOffset?: number }
+  | { kind: 'mast'; mastId: string; zFrac: number };
+
+export interface StayBlueprint {
+  id: string;
+  name: string;
+  /** Lower / forward stay anchor */
+  from: StayEndpoint;
+  /** Upper / aft stay anchor */
+  to: StayEndpoint;
+}
 
 export interface HullDesignParams {
   family: HullFamily;
@@ -182,6 +202,31 @@ export interface CustomSailBlueprint {
   arealDensityKgM2: number;
   /** Number of stiff full-length battens [0..6] */
   battenCount: number;
+
+  // --- Optional Typed Composable Rigging Overrides (Option 3; omit for kind defaults) ---
+  /** How the sail luff (u = 0) attaches: mast, standing stay, or flying (tack + head corners only) */
+  luffMount?: SailLuffMount;
+  /** Explicit StayBlueprint ID when luffMount === 'stay' */
+  stayId?: string;
+  /** Normalized start/end fractions along stayId [0..1] */
+  stayFootFrac?: number;
+  stayHeadFrac?: number;
+  /** Sail outline cut: standard triangle, high-clew / inverted triangle, or 4-sided quad */
+  sailCut?: SailCut;
+  /** Upper spar / peak support for 4-sided quads ('none' = flying peak halyard, 'gaff', or 'sprit') */
+  headSpar?: SailHeadSpar;
+  /** Clew height fraction along luff span for high-clew / elevated-clew sails [0.1..1.15] */
+  clewHeightFrac?: number;
+  /** Target mast ID for flying peak halyard (e.g. sparless Fisherman staysail hoisted to mainmast head) */
+  peakMastId?: string;
+  /** Height fraction along peakMastId [0.25..0.99] */
+  peakHeightFrac?: number;
+  /** Clew sheeting lead geometry: centerline deck traveler, dual deck fairleads, or elevated mast block */
+  clewLead?: SailClewLead;
+  /** Target mast ID when clewLead === 'mastBlock' */
+  clewMastId?: string;
+  /** Height fraction along clewMastId [0.10..0.96] */
+  clewMastHeightFrac?: number;
 }
 
 export interface BallastAndMassBlueprint {
@@ -204,6 +249,8 @@ export interface VesselBlueprint {
   rudder: RudderDesignParams;
   bowsprit: BowspritBlueprint;
   masts: MastBlueprint[];
+  /** Optional explicit standing rigging stays (forestays, inter-mast stays, triatic stays) */
+  stays?: StayBlueprint[];
   trimGroups: TrimGroupBlueprint[];
   sails: CustomSailBlueprint[];
   mass: BallastAndMassBlueprint;
@@ -244,6 +291,10 @@ export const SAIL_KIND_LABELS: Record<SailKind, string> = {
   spinnaker: 'Asymmetric Spinnaker',
 };
 
+function cloneStayEndpoint(ep: StayEndpoint): StayEndpoint {
+  return { ...ep };
+}
+
 export function cloneBlueprint(bp: VesselBlueprint): VesselBlueprint {
   return {
     version: 1,
@@ -254,6 +305,11 @@ export function cloneBlueprint(bp: VesselBlueprint): VesselBlueprint {
     rudder: { ...bp.rudder },
     bowsprit: { ...bp.bowsprit },
     masts: bp.masts.map((m) => ({ ...m })),
+    stays: (bp.stays ?? []).map((st) => ({
+      ...st,
+      from: cloneStayEndpoint(st.from),
+      to: cloneStayEndpoint(st.to),
+    })),
     trimGroups: bp.trimGroups.map((g) => ({ ...g })),
     sails: bp.sails.map((s) => ({ ...s })),
     mass: {

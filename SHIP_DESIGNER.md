@@ -27,7 +27,7 @@ flowchart LR
 ```
 
 ### Key UX & Lifecycle Properties
-1. **Initial State (`mode = 'design'`):** Opens centered on a stationary vessel (`blank_hull` by default, with 6 additional rigged starter templates available) in Step 1 (`Hull & Keel`). No physics stepping occurs; the ocean waterplane is hidden (`hideWater: true`) and replaced by a studio waterline metric grid (`z = 0`), hull axis arrows, `CG`/`CB`/`CE`/`CLR` balance markers, and active mast/sail selection highlights.
+1. **Initial State (`mode = 'design'`):** Opens centered on a stationary vessel (`blank_hull` by default, with 7 additional rigged starter templates available) in Step 1 (`Hull & Keel`). No physics stepping occurs; the ocean waterplane is hidden (`hideWater: true`) and replaced by a studio waterline metric grid (`z = 0`), hull axis arrows, `CG`/`CB`/`CE`/`CLR` balance markers, and active mast/stay/sail selection highlights.
 2. **Coalesced Live Rebuilds:** Rapid slider drags set a single dirty-level flag (`pendingDesignDirty: 'hull' | 'rig' | 'mass'`) that flushes once per `requestAnimationFrame`:
    - `'hull'`: rebuilds watertight hull + appendages → re-uploads to `hydroGPU` & `wakeGPU` → rebuilds rig/sails & mass → recomputes calm-water stability & waterline metrics → rebinds `renderer.setVesselMeshes(...)`.
    - `'rig'`: rebuilds masts/sails/spars & rig mass → updates `renderer.updateRigAndSailMeshes(...)` → recomputes stability & waterline metrics.
@@ -41,22 +41,22 @@ flowchart LR
 | File | Responsibility |
 | :--- | :--- |
 | [designer.html](designer.html) | Multi-page Vite entry point mounting `#gpu-canvas`, `#hud-root`, and `src/designer/designerMain.ts`. |
-| [src/designer/vesselBlueprint.ts](src/designer/vesselBlueprint.ts) | Serializable `VesselBlueprint` (`version: 1`) JSON schema, material density specs (`HULL_MATERIAL_SPECS`), sail labels, and deep-clone helper. |
+| [src/designer/vesselBlueprint.ts](src/designer/vesselBlueprint.ts) | Serializable `VesselBlueprint` (`version: 1`) JSON schema, `StayBlueprint` / `StayEndpoint` standing-rigging schema, composable sail rigging fields (`luffMount`, `sailCut`, `headSpar`, `clewLead`), material density specs (`HULL_MATERIAL_SPECS`), sail labels, and deep-clone helper. |
 | [src/designer/hullBuilder.ts](src/designer/hullBuilder.ts) | Parametric hull generators (`classic`, `wigley`, `hardChine`), multihull assembly (`monohull`, `catamaran`, `trimaran`), guaranteed-non-intersecting keel/rudder placement, Gauss-divergence design waterline volume & CLR estimator, and geometry-derived mass/ballast compiler (`buildBlueprintMassItems`). |
-| [src/designer/rigBuilder.ts](src/designer/rigBuilder.ts) | Arbitrary 3D mast & bowsprit resolver, 8-archetype data-driven sail compiler, adaptive GPU mesh budget allocator, geometry-derived rig mass/windage, area-weighted 3D Center of Effort (`ceLocal`), generalized multi-group Auto-Trim (`computeBlueprintAutoTrim`), and smart part factories (`createDefaultMastForHull`, `createDefaultSailForMast`). |
-| [src/designer/starterTemplates.ts](src/designer/starterTemplates.ts) | 7 ready-to-sail or blank starter blueprints showcasing all hull families, multihull layouts, sail archetypes, and multi-channel trim groups. |
-| [src/designer/designerUi.ts](src/designer/designerUi.ts) | Dual-mode UI controller: top mode bar (vessel name, `Launch Sea Trials ▶` / `◀ Return to Designer`, cross-page links), Design Mode 3-step workbench & Naval Architecture Inspector, and Sea Trials Mode dynamic multi-group trim HUD & telemetry. |
+| [src/designer/rigBuilder.ts](src/designer/rigBuilder.ts) | Arbitrary 3D mast, bowsprit & standing-stay resolver, unified composable fore-and-aft + 8-archetype sail compiler, adaptive GPU mesh budget allocator, geometry-derived rig mass/windage, area-weighted 3D Center of Effort (`ceLocal`), generalized multi-group Auto-Trim (`computeBlueprintAutoTrim`), and smart part/stay/staysail factories (`createDefaultMastForHull`, `createDefaultStayForHull`, `createDefaultSailForMast`, `createComposableSailPreset`). |
+| [src/designer/starterTemplates.ts](src/designer/starterTemplates.ts) | 8 ready-to-sail or blank starter blueprints showcasing all hull families, multihull layouts, sail archetypes, composable staysail schooner rigs (`Cherubini 48 Staysail Schooner`), and multi-channel trim groups. |
+| [src/designer/designerUi.ts](src/designer/designerUi.ts) | Dual-mode UI controller: top mode bar (vessel name, `Launch Sea Trials ▶` / `◀ Return to Designer`, cross-page links), Design Mode 3-step workbench (with Standing Stays & Composable Sail editor) & Naval Architecture Inspector, and Sea Trials Mode dynamic multi-group trim HUD & telemetry. |
 | [src/designer/designerMain.ts](src/designer/designerMain.ts) | Application entry point, Design Mode studio overlay builder (`buildDesignOverlayLines`), coalesced rebuild loop, `enterTestMode()` / `enterDesignMode()` transitions, and 5-solver Sea Trials physics + 4-solver parity runner. |
 | [src/designer/designer.css](src/designer/designer.css) | Dedicated top-band layout (`padding-top: 62px` so the mode bar never overlaps side panels), stepper tabs, item cards, budget bars, and trim-group boxes. |
-| [tests/designer.test.ts](tests/designer.test.ts) | 7 Vitest integration tests covering watertightness/stability across all templates & hull matrices, twin catamaran rudder BEM yaw torque, coupled UVLM + XPBD Cloth FSI for all 8 sail types, independent multi-group bracing, GPU budget allocation & honest rig-mass stability scaling, `0°` tack continuity across both tacks, and slanted-luff leech isometry / designed upper twist / boom vang / fairlead car physics. |
+| [tests/designer.test.ts](tests/designer.test.ts) | 8 Vitest integration tests covering watertightness/stability across all templates & hull matrices, twin catamaran rudder BEM yaw torque, coupled UVLM + XPBD Cloth FSI for all 8 sail types, independent multi-group bracing, GPU budget allocation & honest rig-mass stability scaling, `0°` tack continuity across both tacks, slanted-luff leech isometry / designed upper twist / boom vang / fairlead car physics, and Cherubini 48 Staysail Schooner composable rigs (`boomed_staysail`, `topmast_staysail`, sparless `fisherman_staysail`). |
 
 ### Shared Core Generalizations Added for Shipyard
 All core WGSL shaders (`hydrostatics.wgsl`, `kelvinWake.wgsl`, `panelHydro.wgsl`, `aeroVlm.wgsl`, `sailCloth.wgsl`) remain **unchanged**. Targeted `[DSE]` generalizations were added cleanly to shared geometry/CPU topology helpers (100% backward-compatible with `index.html` and all 34 original tests):
 - **[src/geometry/mesh.ts](src/geometry/mesh.ts):** Optional `hingeY?: number` on `RudderArticulation` and `applyRuddersDeflection()` for multi-rudder articulation (`A3`).
 - **[src/geometry/hullPresets.ts](src/geometry/hullPresets.ts):** Exported `loftClosedRings()` so custom hull families reuse exact port–starboard mirrored quad triangulation diagonals.
-- **[src/geometry/sailplan.ts](src/geometry/sailplan.ts):** Extended `SailKind` to 8 types, added optional `SailAttachmentSpec` (`pinnedEdges`, `pinnedCorners`, `sparTracks`, `lraMode`, `loadRouteMode`, `riggedCorners`, `reversibleEdges`, `bellyMode`, `stretchCompliance`), added `vangFrac` / `jibCarFrac` and per-group `groupAnglesDeg` / `groupReefFrac` / `groupVangFrac` / `groupJibCarFrac` to `SailTrimState` (`A12`, `A18`), exported `rotAroundAxisZ()`, `rotAroundAxis3D()`, `luffRotAngleForAzimuth()`, `computeBoomVangCable()`, and `appendTaperedSpar()` (`A13`), wired designed upper twist (`twistRad`) into `evalDesignedCamberedPoint()`, and added bilateral headboard stiffening on triangular `main`/`jib` sails.
+- **[src/geometry/sailplan.ts](src/geometry/sailplan.ts):** Extended `SailKind` to 8 types, added optional `SailAttachmentSpec` (`pinnedEdges`, `pinnedCorners`, `sparTracks`, `lraMode`, `loadRouteMode`, `riggedCorners`, `reversibleEdges`, `bellyMode`, `stretchCompliance`, `headboardEdge`), added `standingStays` to `VesselSailPlan`/`BuiltSailMesh`, added `vangFrac` / `jibCarFrac` and per-group `groupAnglesDeg` / `groupReefFrac` / `groupVangFrac` / `groupJibCarFrac` to `SailTrimState` (`A12`, `A18`), exported `rotAroundAxisZ()`, `rotAroundAxis3D()`, `luffRotAngleForAzimuth()`, `computeBoomVangCable()`, and `appendTaperedSpar()` (`A13`), wired designed upper twist (`twistRad`) into `evalDesignedCamberedPoint()`, and added bilateral headboard/clew-plate stiffening (`headboardEdge = 'head' | 'leech'`).
 - **[src/physics/sailClothCpu.ts](src/physics/sailClothCpu.ts):** Generalized `computePinTargets()` to bilinear corner interpolation (exact for any pinned edge or corner), preserved cable `visualBoomFrac` metadata during dynamic rigging refresh, and switched `distributeAeroForcesToCloth()` to read data-driven `sr.loadRouteMode` and `sr.riggedCornerMask`.
-- **[src/render/webgpuRenderer.ts](src/render/webgpuRenderer.ts):** Added optional `RenderOptions` fields (`hideWater`, `showRiggingLines`, `clearColor`, `customLines`, `cameraFollowHull`) for clean studio rendering without adding a new shader pipeline, plus diagonal boom-span cable rendering (`visualBoomFrac`) for Bermudan boom vangs.
+- **[src/render/webgpuRenderer.ts](src/render/webgpuRenderer.ts):** Added optional `RenderOptions` fields (`hideWater`, `showRiggingLines`, `clearColor`, `customLines`, `cameraFollowHull`) for clean studio rendering without adding a new shader pipeline, standing-stay wire rendering (`standingStays`), and diagonal boom-span cable rendering (`visualBoomFrac`) for Bermudan boom vangs.
 
 ---
 
@@ -74,8 +74,9 @@ interface VesselBlueprint {
   rudder: RudderDesignParams;      // 'transom' | 'spade' | 'none' + chord, depth, xFrac, thickness
   bowsprit: BowspritBlueprint;     // enabled, length, steeve angleDeg, radius
   masts: MastBlueprint[];          // arbitrary array: id, name, xFrac, yOffset, height, rakeDeg, baseRadius, spreaders
+  stays?: StayBlueprint[];         // optional explicit standing stays: id, name, from/to StayEndpoints (bow/bowsprit/deck/mast)
   trimGroups: TrimGroupBlueprint[];// arbitrary named channels: id, name, controlKind ('brace' | 'sheet')
-  sails: CustomSailBlueprint[];    // arbitrary array referencing mastId & trimGroupId across all 8 sail kinds
+  sails: CustomSailBlueprint[];    // arbitrary array referencing mastId, optional stayId, trimGroupId & composable rig fields
   mass: BallastAndMassBlueprint;   // autoBallast, ballastKg, ballastXFrac, customItems: MassItem[]
 }
 ```
@@ -128,14 +129,22 @@ Every sail compiles into a structured `(nu × nv)` quad patch (`2:1` nested clot
 
 > **GPU Race-Freedom Invariant for LRA Tethers:** In `sailCloth.wgsl`, distance colors `4` and `5` execute in parallel without atomics. Every constraint in color `4` and color `5` must have a strictly pinned vertex (`invMass == 0`) as `i0` and a **unique** free vertex as `i1` within that color. All three `lraMode` topologies (`fromHead`, `fromLuff`, `fromPinnedCorners`) strictly preserve this invariant.
 
-### 5.2 Arbitrary Named Trim Channels, Leech/Twist Controls & Isometric Luff Rotation (`A18`)
+### 5.2 Typed Composable Fore-and-Aft Rigging & Standing Stays (`stays[]`, `rigBuilder.ts`)
+In addition to the 8 sail archetypes, fore-and-aft sails (`main`, `gaff`, `jib`, `sprit`, `spinnaker`) share a unified composable compiler supporting orthogonal selection of:
+- **Standing Stays (`StayBlueprint[]`):** First-class stays connecting any pair of `StayEndpoint`s (`bow`, `bowspritTip`, `bowspritMid`, `deck @ xFrac`, `mastId @ zFrac`), rendered in both Design Mode and Sea Trials.
+- **Luff Mount (`luffMount`):** `mast` (bent to mast `zFootFrac..zHeadFrac`), `stay` (hanked onto any `stayId` over `stayFootFrac..stayHeadFrac`), or `flying` (tack + head corners pinned only).
+- **Sail Cut (`sailCut`):** `triangle` (wide foot, 6% bilateral headboard), `highClew` (inverted/high-clew triangle tapering to a 6% bilateral aft clew-plate at `clewHeightFrac`), or `quad` (4-sided with distinct peak & clew).
+- **Attached Spars (`hasBoom`, `headSpar`):** Optional fitted lower boom (`boom` + slacked topping lift + mast-base boom vang on mast-mounted triangles) and optional upper spar (`gaff`, `sprit`, or `none` — where `quad` + `headSpar: 'none'` rigs a **sparless Fisherman staysail** suspended by a flying peak halyard to `peakMastId @ peakHeightFrac`).
+- **Clew Sheeting Lead (`clewLead`):** `traveler` (centerline deck traveler), `deckFairleads` (dual port/starboard fairlead blocks with `jibCarFrac`), or `mastBlock` (elevated sheet block on `clewMastId @ clewMastHeightFrac` for high-clew topmast staysails and Fisherman staysails).
+
+### 5.3 Arbitrary Named Trim Channels, Leech/Twist Controls & Isometric Luff Rotation (`A18`)
 - Each `CustomSailBlueprint` references a `trimGroupId` matching a `TrimGroupBlueprint` (`controlKind: 'brace' | 'sheet'`).
 - `evalCorners(trim)` and `evalRigging(trim)` read `trim.groupAnglesDeg?.[groupId]`, `groupReefFrac?.[groupId]`, `groupVangFrac?.[groupId]`, and `groupJibCarFrac?.[groupId]`, falling back gracefully to legacy global channels if absent. All fore-and-aft corner/rigging rotations pivot around the exact 3D luff axis (`tack → head`) via `rotAroundAxis3D()` + `luffRotAngleForAzimuth()`, preserving exact head-to-clew leech length regardless of forestay slant or mast rake, and break `sheetDeg === 0` ties using `trim.camberSign >= 0` so sails never snap across to windward on port tack.
 - In Design Mode, `Upper Twist` (`twistDeg`) applies smooth upper-span aerodynamic twist on `main`, `jib`, and `lateen` (`evalDesignedCamberedPoint`), peak vang twist on `gaff`/`sprit`, and upper-yard twist on `junk` (and is hidden on `square` and `spinnaker` sails).
 - In Sea Trials Mode, `designerUi.ts` dynamically generates one control card per active trim group with its own **Auto** checkbox and live controls: `Yard Brace` (`-55°..+55°`) for brace groups, `Sheet Ease` (`0°..80°`, or `8°..80°` for headsail-only groups), **`Boom Vang (Kicker)`** (`0% Loose` → `100% Hard`) on groups containing Bermudan mainsails, and **`Fairlead Car (Twist)`** (`-100% Aft` ↔ `+100% Fwd`) on groups containing jibs.
 - `computeBlueprintAutoTrim()` computes optimal per-group target angles, boom vang tension, and jib fairlead car positions from `awaRad` (distinguishing square brace groups, headsail groups, spinnaker-only groups, and main/lateen/junk/sprit groups).
 
-### 5.3 Adaptive GPU Mesh Budget Allocator (`A21`)
+### 5.4 Adaptive GPU Mesh Budget Allocator (`A21`)
 To ensure player-built vessels never silently truncate GPU buffers in the untouched compute shaders, `hullBuilder.ts` and `allocateSailGridBudget()` in `rigBuilder.ts` enforce:
 
 | Resource | Hard GPU Solver Ceiling | Shipyard Allocator Target | Where Enforced |
@@ -153,14 +162,15 @@ To ensure player-built vessels never silently truncate GPU buffers in the untouc
 
 ## 6. Starter Templates & Verified Baselines
 
-Seven starter templates live in [src/designer/starterTemplates.ts](src/designer/starterTemplates.ts):
+Eight starter templates live in [src/designer/starterTemplates.ts](src/designer/starterTemplates.ts):
 1. **`sloop_modern`** — Fin-Keel Bermudan Sloop (composite hull, NACA fin + lead bulb, spade rudder, Bermudan main + 115% Genoa).
-2. **`brig_independent_yards`** — Age-of-Sail Twin-Mast Brig (oak warship hull, bar keel, transom rudder, independent `Fore Yards` & `Main Yards` brace channels + gaff spanker + bowsprit jib + port/starboard broadsides).
-3. **`caravel_lateen`** — Mediterranean Lateen Caravel (wineglass hull, twin diagonal lateen yards).
-4. **`junk_schooner`** — Chinese Junk Schooner (hard-chine hull, twin full-battened balanced Chinese Junk sails).
-5. **`dutch_spritsail_barge`** — Thames / Dutch Spritsail Barge (flat-bottomed hard-chine hull, twin bilge keels, loose-footed diagonal spritsail + bowsprit jib).
-6. **`biplane_catamaran`** — Twin-Mast Ocean Catamaran (twin parabolic demihulls, crossbeams, twin daggerboards, twin synchronized rudders, off-center port/stbd biplane masts & independent sheet channels).
-7. **`blank_hull`** — Clean customizable bare hull (default startup state on `designer.html`).
+2. **`schooner_cherubini_48`** — Cherubini 48 Staysail Schooner (timber hull, fin keel, bowsprit, 3 explicit standing stays, Bermudan main, Boomed Main Staysail `(A)` on inter-mast stay, Sparless 4-sided Fisherman Staysail `(C)` with flying peak halyard & mainmast-block sheet, and Bowsprit Genoa — plus 1-click `+ Topmast Staysail` `(B)` preset).
+3. **`brig_independent_yards`** — Age-of-Sail Twin-Mast Brig (oak warship hull, bar keel, transom rudder, independent `Fore Yards` & `Main Yards` brace channels + gaff spanker + bowsprit jib + port/starboard broadsides).
+4. **`caravel_lateen`** — Mediterranean Lateen Caravel (wineglass hull, twin diagonal lateen yards).
+5. **`junk_schooner`** — Chinese Junk Schooner (hard-chine hull, twin full-battened balanced Chinese Junk sails).
+6. **`dutch_spritsail_barge`** — Thames / Dutch Spritsail Barge (flat-bottomed hard-chine hull, twin bilge keels, loose-footed diagonal spritsail + bowsprit jib).
+7. **`biplane_catamaran`** — Twin-Mast Ocean Catamaran (twin parabolic demihulls, crossbeams, twin daggerboards, twin synchronized rudders, off-center port/stbd biplane masts & independent sheet channels).
+8. **`blank_hull`** — Clean customizable bare hull (default startup state on `designer.html`).
 
 ### Verified Live WebGPU Parity Baseline (Twin-Mast Brig, `53–56 FPS`, 0 Console/WGSL Errors)
 - **Hydrostatics** (`1,480` tris): CPU `2.6 ms` · GPU `1.8 ms` | Force diff **`5.9e-6%`**
@@ -173,7 +183,7 @@ Seven starter templates live in [src/designer/starterTemplates.ts](src/designer/
 ## 7. Roadmap for Future Shipyard Development
 
 Near-term architectural extensions designed to slot cleanly into `VesselBlueprint` and the existing builders:
-1. **Independent Spars & Expanded Sail Control Lines:** Decouple yards, booms, gaffs, and sprits into first-class attachable spar parts, and add remaining fine shape controls on top of the implemented **boom vang (kicker)** and **jib fairlead car**: **outhaul** (modulating foot `looseMaxSag` and foot tension), **cunningham / halyard tension** (modulating luff boltrope rest length / draft position), **downhaul / brails** (per-group `groupReefFrac` furling), and **arbitrary custom deck cleat placement**.
+1. **Independent Spars & Dynamic Moving-Anchor Coupling:** Decouple yards, booms, gaffs, and sprits into first-class attachable spar parts; add remaining fine shape controls on top of the implemented **standing stays**, **boom vang (kicker)**, **jib fairlead car**, and **mast-block/flying-halyard staysail leads**: **outhaul** (modulating foot `looseMaxSag` and foot tension), **cunningham / halyard tension** (modulating luff boltrope rest length / draft position), **downhaul / brails** (per-group `groupReefFrac` furling), **arbitrary custom deck cleats**, and **cloth-to-moving-spar cable anchors** (for sheeting one sail directly onto another sail's live boom).
 2. **Additional Academic Hull Parametrizations:** Add NURBS/B-Spline control-point hulls, Lackenby $C_P$/LCB affine distortion of base hulls, and asymmetric Pacific proa / outrigger layouts (`hullBuilder.ts` + `±160°` symmetric stability sweep for `A11`).
 3. **Interactive 3D Viewport Picking & Gizmos:** Raycast clicks in Design Mode onto masts, sails, and deck hardpoints to select/drag parts directly in 3D alongside the numeric sliders.
 4. **Remaining Physics Generalizations (from [SAILBOAT_ASSUMPTIONS.md](./SAILBOAT_ASSUMPTIONS.md)):** Per-sail square-edge reversal (`A15`, unlocking true counter-braced boxhauling aerodynamics), dry-hull windage (`A10`), bluff-body drag gating (`A7`), knocked-down sail water drag (`A16`), approximate hydrodynamic added mass (`A9`), and KSP-style mast/rigging stress meters & demasting (`A20`).

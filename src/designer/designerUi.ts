@@ -7,9 +7,16 @@ import { SimDriveMode, SolverMode, TelemetrySnapshot } from '../ui/hud';
 import { BuiltHullAssembly } from './hullBuilder';
 import {
   CompiledRigResult,
+  ComposableSailPresetKind,
+  createComposableSailPreset,
   createDefaultMastForHull,
   createDefaultSailForMast,
+  createDefaultStayForHull,
   getActiveTrimGroups,
+  resolveSailClewLead,
+  resolveSailCut,
+  resolveSailHeadSpar,
+  resolveSailLuffMount,
 } from './rigBuilder';
 import { STARTER_TEMPLATES } from './starterTemplates';
 import {
@@ -21,7 +28,13 @@ import {
   MultihullLayout,
   RudderType,
   SAIL_KIND_LABELS,
+  SailClewLead,
+  SailCut,
+  SailHeadSpar,
+  SailLuffMount,
   SailTackTarget,
+  StayBlueprint,
+  StayEndpoint,
   TrimControlKind,
   VesselBlueprint,
 } from './vesselBlueprint';
@@ -67,7 +80,7 @@ export interface DesignerUiCallbacks {
   onImportBlueprint: (bp: VesselBlueprint) => void;
   onExportBlueprint: () => void;
   onBlueprintChanged: (kind: 'hull' | 'rig' | 'mass') => void;
-  onSelectionChanged: (sel: { mastId: string | null; sailId: string | null }) => void;
+  onSelectionChanged: (sel: { mastId: string | null; sailId: string | null; stayId?: string | null }) => void;
   onDesignViewOptionsChanged: (opts: DesignViewOptions) => void;
   onResetDesignCamera: () => void;
   onLaunchSeaTrials: () => void;
@@ -199,6 +212,7 @@ export class DesignerUiController {
   private hullConfirmed = false;
   private selectedMastId: string | null = null;
   private selectedSailId: string | null = null;
+  private selectedStayId: string | null = null;
   private activeTemplateId = 'blank_hull';
 
   // Design Inspector live refs (so dragging sliders updates inspector without tearing down left panel!)
@@ -242,6 +256,7 @@ export class DesignerUiController {
     this.hullConfirmed = blueprint.masts.length > 0 || blueprint.sails.length > 0;
     this.selectedMastId = blueprint.masts[0]?.id ?? null;
     this.selectedSailId = blueprint.sails[0]?.id ?? null;
+    this.selectedStayId = blueprint.stays?.[0]?.id ?? null;
     this.render();
   }
 
@@ -251,7 +266,8 @@ export class DesignerUiController {
     this.hullConfirmed = autoConfirmHull || bp.masts.length > 0 || bp.sails.length > 0;
     this.selectedMastId = bp.masts[0]?.id ?? null;
     this.selectedSailId = bp.sails[0]?.id ?? null;
-    this.cb.onSelectionChanged({ mastId: this.selectedMastId, sailId: this.selectedSailId });
+    this.selectedStayId = bp.stays?.[0]?.id ?? null;
+    this.cb.onSelectionChanged({ mastId: this.selectedMastId, sailId: this.selectedSailId, stayId: this.selectedStayId });
     this.render();
   }
 
@@ -952,9 +968,21 @@ export class DesignerUiController {
       const del = this.makeBtn('×', () => {
         bp.masts = bp.masts.filter((x) => x.id !== m.id);
         bp.sails = bp.sails.filter((s) => s.mastId !== m.id);
+        if (bp.stays) {
+          bp.stays = bp.stays.filter(
+            (st) =>
+              !(st.from.kind === 'mast' && st.from.mastId === m.id) &&
+              !(st.to.kind === 'mast' && st.to.mastId === m.id),
+          );
+        }
         if (this.selectedMastId === m.id) this.selectedMastId = bp.masts[0]?.id ?? null;
         if (!bp.sails.some((s) => s.id === this.selectedSailId)) this.selectedSailId = bp.sails[0]?.id ?? null;
-        this.cb.onSelectionChanged({ mastId: this.selectedMastId, sailId: this.selectedSailId });
+        if (!bp.stays?.some((st) => st.id === this.selectedStayId)) this.selectedStayId = bp.stays?.[0]?.id ?? null;
+        this.cb.onSelectionChanged({
+          mastId: this.selectedMastId,
+          sailId: this.selectedSailId,
+          stayId: this.selectedStayId,
+        });
         triggerRig();
         this.render();
       });
@@ -964,7 +992,11 @@ export class DesignerUiController {
       card.appendChild(acts);
       card.addEventListener('click', () => {
         this.selectedMastId = m.id;
-        this.cb.onSelectionChanged({ mastId: this.selectedMastId, sailId: this.selectedSailId });
+        this.cb.onSelectionChanged({
+          mastId: this.selectedMastId,
+          sailId: this.selectedSailId,
+          stayId: this.selectedStayId,
+        });
         this.render();
       });
       mastList.appendChild(card);
@@ -1003,7 +1035,91 @@ export class DesignerUiController {
     }
     panel.appendChild(mastSec);
 
-    // Sails Section (Flexible 8-Archetype Sail Builder!)
+    // Standing Stays Section (Forestays, Inter-Mast Stays, Triatic Stays)
+    if (!bp.stays) bp.stays = [];
+    const staySec = document.createElement('div');
+    staySec.className = 'section';
+    const stayHeader = document.createElement('div');
+    stayHeader.style.display = 'flex';
+    stayHeader.style.justifyContent = 'space-between';
+    stayHeader.style.alignItems = 'center';
+    stayHeader.innerHTML = `<div class="section-title">Standing Stays (${bp.stays.length})</div>`;
+    const addStayBtn = this.makeBtn('+ Add Stay', () => {
+      const st = createDefaultStayForHull(bp, bp.stays!.length);
+      bp.stays!.push(st);
+      this.selectedStayId = st.id;
+      this.cb.onSelectionChanged({
+        mastId: this.selectedMastId,
+        sailId: this.selectedSailId,
+        stayId: this.selectedStayId,
+      });
+      triggerRig();
+      this.render();
+    });
+    addStayBtn.className = 'mini-btn active';
+    stayHeader.appendChild(addStayBtn);
+    staySec.appendChild(stayHeader);
+
+    const fmtEp = (ep: StayEndpoint): string => {
+      if (ep.kind === 'bow') return 'Bow';
+      if (ep.kind === 'bowspritTip') return 'Bowsprit Tip';
+      if (ep.kind === 'bowspritMid') return 'Bowsprit Mid';
+      if (ep.kind === 'deck') return `Deck (${Math.round(ep.xFrac * 100)}%)`;
+      const mName = bp.masts.find((m) => m.id === ep.mastId)?.name ?? 'Mast';
+      return `${mName} @ ${Math.round(ep.zFrac * 100)}%`;
+    };
+
+    const stayList = document.createElement('div');
+    stayList.className = 'item-list';
+    for (const st of bp.stays) {
+      const card = document.createElement('div');
+      card.className = `item-card ${st.id === this.selectedStayId ? 'selected' : ''}`;
+      card.innerHTML = `
+        <div class="item-meta">
+          <div class="item-title">${st.name}</div>
+          <div class="item-sub">${fmtEp(st.from)} → ${fmtEp(st.to)}</div>
+        </div>
+      `;
+      const acts = document.createElement('div');
+      acts.className = 'item-actions';
+      const del = this.makeBtn('×', () => {
+        bp.stays = (bp.stays ?? []).filter((x) => x.id !== st.id);
+        for (const sl of bp.sails) {
+          if (sl.stayId === st.id) sl.stayId = undefined;
+        }
+        if (this.selectedStayId === st.id) this.selectedStayId = bp.stays[0]?.id ?? null;
+        this.cb.onSelectionChanged({
+          mastId: this.selectedMastId,
+          sailId: this.selectedSailId,
+          stayId: this.selectedStayId,
+        });
+        triggerRig();
+        this.render();
+      });
+      del.className = 'mini-btn danger';
+      del.addEventListener('click', (e) => e.stopPropagation());
+      acts.appendChild(del);
+      card.appendChild(acts);
+      card.addEventListener('click', () => {
+        this.selectedStayId = st.id;
+        this.cb.onSelectionChanged({
+          mastId: this.selectedMastId,
+          sailId: this.selectedSailId,
+          stayId: this.selectedStayId,
+        });
+        this.render();
+      });
+      stayList.appendChild(card);
+    }
+    staySec.appendChild(stayList);
+
+    const selStay = bp.stays.find((st) => st.id === this.selectedStayId);
+    if (selStay) {
+      staySec.appendChild(this.buildStayEditorBox(selStay, triggerRig));
+    }
+    panel.appendChild(staySec);
+
+    // Sails Section (Flexible 8-Archetype + Composable Staysail Builder!)
     const sailSec = document.createElement('div');
     sailSec.className = 'section';
     sailSec.innerHTML = `<div class="section-title">Sails (${bp.sails.length}) — Add Any Sail Type</div>`;
@@ -1031,11 +1147,42 @@ export class DesignerUiController {
         const newSail = createDefaultSailForMast(bp, kind, targetMast, bp.sails.length);
         bp.sails.push(newSail);
         this.selectedSailId = newSail.id;
-        this.cb.onSelectionChanged({ mastId: this.selectedMastId, sailId: this.selectedSailId });
+        this.cb.onSelectionChanged({
+          mastId: this.selectedMastId,
+          sailId: this.selectedSailId,
+          stayId: this.selectedStayId,
+        });
         triggerRig();
         this.render();
       });
       b.title = SAIL_KIND_LABELS[kind];
+      addGrid.appendChild(b);
+    }
+    for (const [presetKind, label, tip] of [
+      ['boomed_staysail', '+ Boomed Staysail', 'Inter-mast staysail on stay with fitted lower boom (Sail A)'],
+      ['fisherman_staysail', '+ Fisherman Sail', 'Sparless 4-sided schooner staysail with flying peak halyard (Sail C)'],
+      ['topmast_staysail', '+ Topmast Staysail', 'High-clew / inverted staysail sheeted to aft mast block (Sail B)'],
+    ] as Array<[ComposableSailPresetKind, string, string]>) {
+      const b = this.makeBtn(label, () => {
+        let targetMast = bp.masts.find((m) => m.id === this.selectedMastId) ?? bp.masts[0];
+        if (!targetMast) {
+          targetMast = createDefaultMastForHull(bp, 0);
+          bp.masts.push(targetMast);
+          this.selectedMastId = targetMast.id;
+        }
+        const newSail = createComposableSailPreset(bp, presetKind, targetMast, bp.sails.length);
+        bp.sails.push(newSail);
+        this.selectedSailId = newSail.id;
+        this.selectedStayId = newSail.stayId ?? this.selectedStayId;
+        this.cb.onSelectionChanged({
+          mastId: this.selectedMastId,
+          sailId: this.selectedSailId,
+          stayId: this.selectedStayId,
+        });
+        triggerRig();
+        this.render();
+      });
+      b.title = tip;
       addGrid.appendChild(b);
     }
     sailSec.appendChild(addGrid);
@@ -1099,6 +1246,79 @@ export class DesignerUiController {
       sailSec.appendChild(this.buildSailEditorBox(selSail, triggerRig));
     }
     panel.appendChild(sailSec);
+  }
+
+  private buildStayEditorBox(st: StayBlueprint, triggerRig: () => void): HTMLElement {
+    const bp = this.blueprint;
+    const box = document.createElement('div');
+    box.className = 'editor-box';
+    box.innerHTML = `<div class="editor-header"><span>Edit Stay: ${st.name}</span></div>`;
+
+    const nameRow = document.createElement('div');
+    nameRow.className = 'field-row';
+    nameRow.innerHTML = `<span>Name</span>`;
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.value = st.name;
+    inp.addEventListener('change', () => {
+      st.name = inp.value.trim() || 'Stay';
+      this.render();
+    });
+    nameRow.appendChild(inp);
+    box.appendChild(nameRow);
+
+    const buildEndpointEditor = (label: string, getEp: () => StayEndpoint, setEp: (ep: StayEndpoint) => void) => {
+      const ep = getEp();
+      const epKinds: Array<[StayEndpoint['kind'], string]> = [
+        ['bow', 'Bow Stem'],
+        ...(bp.bowsprit.enabled
+          ? ([
+              ['bowspritTip', 'Bowsprit Tip'],
+              ['bowspritMid', 'Bowsprit Mid'],
+            ] as Array<[StayEndpoint['kind'], string]>)
+          : []),
+        ['deck', 'Deck Station'],
+        ...(bp.masts.length > 0 ? ([['mast', 'Mast']] as Array<[StayEndpoint['kind'], string]>) : []),
+      ];
+      box.appendChild(
+        this.makeSelectRow<StayEndpoint['kind']>(label, epKinds, ep.kind, (val) => {
+          if (val === 'mast' && bp.masts.length > 0) {
+            setEp({ kind: 'mast', mastId: bp.masts[0].id, zFrac: label.startsWith('From') ? 0.12 : 0.94 });
+          } else if (val === 'deck') {
+            setEp({ kind: 'deck', xFrac: 0.42, yOffset: 0 });
+          } else if (val === 'bowspritTip' || val === 'bowspritMid' || val === 'bow') {
+            setEp({ kind: val });
+          }
+          triggerRig();
+          this.render();
+        }),
+      );
+      if (ep.kind === 'mast' && bp.masts.length > 0) {
+        box.appendChild(
+          this.makeSelectRow(
+            `${label} Mast`,
+            bp.masts.map((m) => [m.id, m.name]),
+            ep.mastId,
+            (val) => {
+              ep.mastId = val;
+              triggerRig();
+              this.render();
+            },
+          ),
+        );
+        box.appendChild(
+          this.makeSlider(`${label} Height (%)`, 0.04, 0.99, 0.01, ep.zFrac, (v) => { ep.zFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+        );
+      } else if (ep.kind === 'deck') {
+        box.appendChild(
+          this.makeSlider(`${label} Fore/Aft X`, -0.46, 0.48, 0.02, ep.xFrac, (v) => { ep.xFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}% L`),
+        );
+      }
+    };
+
+    buildEndpointEditor('From (Tack)', () => st.from, (ep) => { st.from = ep; });
+    buildEndpointEditor('To (Head)', () => st.to, (ep) => { st.to = ep; });
+    return box;
   }
 
   private buildSailEditorBox(s: CustomSailBlueprint, triggerRig: () => void): HTMLElement {
@@ -1173,51 +1393,6 @@ export class DesignerUiController {
         this.makeSlider('Lower Foot Width', 2.0, maxSpan, 0.2, s.footLength, (v) => { s.footLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
         this.makeSlider('Upper Yard Width', 2.0, maxSpan, 0.2, s.headLength, (v) => { s.headLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
       );
-    } else if (s.kind === 'jib' || s.kind === 'spinnaker') {
-      const tackOpts: Array<[SailTackTarget, string]> = [
-        ['bow', 'Bow Stem'],
-        ...(bp.bowsprit.enabled
-          ? ([
-              ['bowspritTip', 'Bowsprit Tip'],
-              ['bowspritMid', 'Bowsprit Midpoint'],
-            ] as Array<[SailTackTarget, string]>)
-          : []),
-        ...(bp.masts.length > 1 ? ([['mast', 'Forward Mast (Staysail)']] as Array<[SailTackTarget, string]>) : []),
-      ];
-      box.appendChild(
-        this.makeSelectRow<SailTackTarget>('Tack Attachment', tackOpts, s.tackTarget, (val) => {
-          s.tackTarget = val;
-          if (val === 'mast' && !s.tackMastId) {
-            s.tackMastId = bp.masts.find((m) => m.id !== s.mastId)?.id;
-          }
-          triggerRig();
-          this.render();
-        }),
-      );
-      if (s.tackTarget === 'mast') {
-        const otherMasts = bp.masts.filter((m) => m.id !== s.mastId);
-        if (otherMasts.length > 0) {
-          box.appendChild(
-            this.makeSelectRow(
-              'Tack Mast',
-              otherMasts.map((m) => [m.id, m.name]),
-              s.tackMastId ?? otherMasts[0].id,
-              (val) => {
-                s.tackMastId = val;
-                triggerRig();
-              },
-            ),
-          );
-          box.appendChild(
-            this.makeSlider('Tack Height on Mast', 0.05, 0.65, 0.02, s.tackHeightFrac, (v) => { s.tackHeightFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-          );
-        }
-      }
-      box.append(
-        this.makeSlider('Head Height (% Mast)', 0.35, 0.98, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-        this.makeSlider('Foot / Clew Reach', 1.5, maxSpan, 0.2, s.footLength, (v) => { s.footLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
-        this.makeSlider('Fairlead Spread (% Half-Beam)', 0.35, 0.94, 0.02, s.fairleadSpreadFrac, (v) => { s.fairleadSpreadFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-      );
     } else if (s.kind === 'lateen') {
       box.append(
         this.makeSlider('Halyard Height (% Mast)', 0.42, 0.94, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
@@ -1225,22 +1400,6 @@ export class DesignerUiController {
         this.makeSlider('Yard Tilt Angle', 22, 58, 1, s.peakAngleDeg, (v) => { s.peakAngleDeg = v; triggerRig(); }, (v) => `${v.toFixed(0)}°`),
         this.makeSlider('Forward Yard Balance', 0.25, 0.52, 0.02, s.balanceFrac, (v) => { s.balanceFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
       );
-    } else if (s.kind === 'gaff' || s.kind === 'sprit') {
-      box.append(
-        this.makeSlider('Tack Height (% Mast)', 0.05, 0.45, 0.02, s.zFootFrac, (v) => { s.zFootFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-        this.makeSlider('Throat Height (% Mast)', 0.30, 0.85, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = Math.max(s.zFootFrac + 0.16, v); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-        this.makeSlider('Foot / Boom Length', 1.5, maxSpan, 0.2, s.footLength, (v) => { s.footLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
-        this.makeSlider(s.kind === 'gaff' ? 'Gaff Spar Length' : 'Head Length', 1.2, maxSpan * 0.9, 0.2, s.headLength, (v) => { s.headLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
-        this.makeSlider('Peak Rise Angle', 12, 58, 1, s.peakAngleDeg, (v) => { s.peakAngleDeg = v; triggerRig(); }, (v) => `${v.toFixed(0)}°`),
-      );
-      if (s.kind === 'sprit') {
-        box.appendChild(
-          this.makeCheckbox('Fitted Lower Boom (uncheck = loose-foot)', s.hasBoom, (checked) => {
-            s.hasBoom = checked;
-            triggerRig();
-          }),
-        );
-      }
     } else if (s.kind === 'junk') {
       box.append(
         this.makeSlider('Foot Height (% Mast)', 0.06, 0.40, 0.02, s.zFootFrac, (v) => { s.zFootFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
@@ -1251,12 +1410,220 @@ export class DesignerUiController {
         this.makeSlider('Upper Yard Tilt', 0, 30, 1, s.peakAngleDeg, (v) => { s.peakAngleDeg = v; triggerRig(); }, (v) => `${v.toFixed(0)}°`),
       );
     } else {
-      // Bermudan main
-      box.append(
-        this.makeSlider('Tack / Boom Height (% Mast)', 0.05, 0.42, 0.02, s.zFootFrac, (v) => { s.zFootFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-        this.makeSlider('Head Height (% Mast)', 0.40, 0.98, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = Math.max(s.zFootFrac + 0.2, v); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-        this.makeSlider('Boom / Foot Length', 1.5, maxSpan, 0.2, s.footLength, (v) => { s.footLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
+      // Unified Composable Fore-and-Aft Sail Editor (Option 3: main, gaff, jib, sprit, spinnaker)
+      const luffMount = resolveSailLuffMount(s);
+      const sailCut = resolveSailCut(s);
+      const headSpar = resolveSailHeadSpar(s);
+      const clewLead = resolveSailClewLead(s);
+
+      box.appendChild(
+        this.makeSelectRow<SailLuffMount>(
+          'Luff Mount',
+          [
+            ['mast', 'Mast (Bent to Mast)'],
+            ['stay', 'Standing Stay (Hank-On)'],
+            ['flying', 'Flying (Tack & Head Only)'],
+          ],
+          luffMount,
+          (val) => {
+            s.luffMount = val;
+            if (val === 'stay' && !s.stayId && (bp.stays?.length ?? 0) > 0) {
+              s.stayId = bp.stays![0].id;
+            }
+            triggerRig();
+            this.render();
+          },
+        ),
       );
+
+      if (luffMount === 'mast') {
+        box.append(
+          this.makeSlider('Tack Height (% Mast)', 0.04, 0.80, 0.02, s.zFootFrac, (v) => { s.zFootFrac = v; if (s.zHeadFrac < v + 0.14) s.zHeadFrac = Math.min(0.98, v + 0.14); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+          this.makeSlider('Head / Throat (% Mast)', 0.24, 0.98, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = Math.max(s.zFootFrac + 0.14, v); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+        );
+      } else {
+        const stayList = bp.stays ?? [];
+        if (stayList.length > 0) {
+          const stayOpts: Array<[string, string]> = [
+            ...stayList.map((st): [string, string] => [st.id, st.name]),
+            ['__legacy__', 'Custom / Legacy Tack Point'],
+          ];
+          box.appendChild(
+            this.makeSelectRow('Standing Stay', stayOpts, s.stayId ?? '__legacy__', (val) => {
+              s.stayId = val === '__legacy__' ? undefined : val;
+              triggerRig();
+              this.render();
+            }),
+          );
+        }
+        if (s.stayId && stayList.some((st) => st.id === s.stayId)) {
+          box.append(
+            this.makeSlider('Stay Foot Pos (%)', 0.0, 0.72, 0.02, s.stayFootFrac ?? 0.02, (v) => { s.stayFootFrac = v; if ((s.stayHeadFrac ?? 0.96) < v + 0.16) s.stayHeadFrac = Math.min(1.0, v + 0.16); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+            this.makeSlider('Stay Head Pos (%)', 0.20, 1.0, 0.02, s.stayHeadFrac ?? 0.96, (v) => { s.stayHeadFrac = Math.max((s.stayFootFrac ?? 0.02) + 0.16, v); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+          );
+        } else {
+          const tackOpts: Array<[SailTackTarget, string]> = [
+            ['bow', 'Bow Stem'],
+            ...(bp.bowsprit.enabled
+              ? ([
+                  ['bowspritTip', 'Bowsprit Tip'],
+                  ['bowspritMid', 'Bowsprit Midpoint'],
+                ] as Array<[SailTackTarget, string]>)
+              : []),
+            ...(bp.masts.length > 1 ? ([['mast', 'Forward Mast (Staysail)']] as Array<[SailTackTarget, string]>) : []),
+          ];
+          box.appendChild(
+            this.makeSelectRow<SailTackTarget>('Tack Attachment', tackOpts, s.tackTarget, (val) => {
+              s.tackTarget = val;
+              if (val === 'mast' && !s.tackMastId) {
+                s.tackMastId = bp.masts.find((m) => m.id !== s.mastId)?.id;
+              }
+              triggerRig();
+              this.render();
+            }),
+          );
+          if (s.tackTarget === 'mast') {
+            const otherMasts = bp.masts.filter((m) => m.id !== s.mastId);
+            if (otherMasts.length > 0) {
+              box.appendChild(
+                this.makeSelectRow(
+                  'Tack Mast',
+                  otherMasts.map((m) => [m.id, m.name]),
+                  s.tackMastId ?? otherMasts[0].id,
+                  (val) => {
+                    s.tackMastId = val;
+                    triggerRig();
+                  },
+                ),
+              );
+              box.appendChild(
+                this.makeSlider('Tack Height on Mast', 0.05, 0.65, 0.02, s.tackHeightFrac, (v) => { s.tackHeightFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+              );
+            }
+          }
+          box.appendChild(
+            this.makeSlider('Head Height (% Mast)', 0.35, 0.98, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+          );
+        }
+      }
+
+      box.appendChild(
+        this.makeSelectRow<SailCut>(
+          'Sail Cut',
+          [
+            ['triangle', 'Standard Triangle'],
+            ['highClew', 'High-Clew / Inverted Triangle'],
+            ['quad', '4-Sided Quad (Gaff / Fisherman)'],
+          ],
+          sailCut,
+          (val) => {
+            s.sailCut = val;
+            if (val === 'quad' && !s.headSpar) s.headSpar = s.kind === 'gaff' ? 'gaff' : s.kind === 'sprit' ? 'sprit' : 'none';
+            if (val === 'highClew' && !s.clewLead && bp.masts.length > 1) {
+              s.clewLead = 'mastBlock';
+              s.clewMastId = bp.masts.find((m) => m.id !== s.mastId)?.id;
+              s.clewMastHeightFrac = 0.76;
+            }
+            triggerRig();
+            this.render();
+          },
+        ),
+      );
+
+      box.appendChild(
+        this.makeSlider('Foot / Clew Reach', 1.2, maxSpan, 0.2, s.footLength, (v) => { s.footLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
+      );
+
+      if (sailCut === 'highClew') {
+        box.appendChild(
+          this.makeSlider('Clew Height (% Luff)', 0.15, 1.10, 0.02, s.clewHeightFrac ?? 0.72, (v) => { s.clewHeightFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+        );
+      } else if (sailCut === 'quad') {
+        box.append(
+          this.makeSlider(headSpar === 'gaff' ? 'Gaff Spar Length' : 'Head / Peak Length', 1.0, maxSpan * 0.9, 0.2, s.headLength, (v) => { s.headLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
+          this.makeSlider('Peak Rise Angle', 8, 58, 1, s.peakAngleDeg, (v) => { s.peakAngleDeg = v; triggerRig(); }, (v) => `${v.toFixed(0)}°`),
+          this.makeSelectRow<SailHeadSpar>(
+            'Upper Spar / Peak',
+            [
+              ['none', 'None (Flying Peak Halyard)'],
+              ['gaff', 'Rigid Gaff Spar'],
+              ['sprit', 'Rigid Diagonal Sprit'],
+            ],
+            headSpar,
+            (val) => {
+              s.headSpar = val;
+              triggerRig();
+              this.render();
+            },
+          ),
+        );
+        if (headSpar === 'none' && bp.masts.length > 0) {
+          const aftDefault = bp.masts.find((m) => m.id !== s.mastId)?.id ?? s.mastId;
+          box.append(
+            this.makeSelectRow(
+              'Peak Halyard Mast',
+              bp.masts.map((m) => [m.id, m.name]),
+              s.peakMastId ?? aftDefault,
+              (val) => {
+                s.peakMastId = val;
+                triggerRig();
+              },
+            ),
+            this.makeSlider('Peak Halyard Height (%)', 0.35, 0.99, 0.01, s.peakHeightFrac ?? 0.96, (v) => { s.peakHeightFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+          );
+        }
+      }
+
+      box.appendChild(
+        this.makeCheckbox('Fitted Lower Boom', s.hasBoom, (checked) => {
+          s.hasBoom = checked;
+          if (checked && s.clewLead === 'deckFairleads') {
+            s.clewLead = 'traveler';
+          }
+          triggerRig();
+          this.render();
+        }),
+      );
+
+      box.appendChild(
+        this.makeSelectRow<SailClewLead>(
+          'Clew Sheet Lead',
+          [
+            ['traveler', 'Centerline Deck Traveler'],
+            ['deckFairleads', 'Dual Deck Fairleads'],
+            ...(bp.masts.length > 0 ? ([['mastBlock', 'Elevated Mast Block']] as Array<[SailClewLead, string]>) : []),
+          ],
+          clewLead,
+          (val) => {
+            s.clewLead = val;
+            if (val === 'mastBlock' && !s.clewMastId) {
+              s.clewMastId = bp.masts.find((m) => m.id !== s.mastId)?.id ?? s.mastId;
+            }
+            triggerRig();
+            this.render();
+          },
+        ),
+      );
+
+      if (clewLead === 'deckFairleads') {
+        box.appendChild(
+          this.makeSlider('Fairlead Spread (% Half-Beam)', 0.35, 0.94, 0.02, s.fairleadSpreadFrac, (v) => { s.fairleadSpreadFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+        );
+      } else if (clewLead === 'mastBlock' && bp.masts.length > 0) {
+        const aftDefault = bp.masts.find((m) => m.id !== s.mastId)?.id ?? s.mastId;
+        box.append(
+          this.makeSelectRow(
+            'Sheet Block Mast',
+            bp.masts.map((m) => [m.id, m.name]),
+            s.clewMastId ?? aftDefault,
+            (val) => {
+              s.clewMastId = val;
+              triggerRig();
+            },
+          ),
+          this.makeSlider('Block Height on Mast (%)', 0.10, 0.96, 0.02, s.clewMastHeightFrac ?? 0.52, (v) => { s.clewMastHeightFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+        );
+      }
     }
 
     // Shared Cloth & Aerodynamic Cut Parameters
@@ -1649,9 +2016,17 @@ export class DesignerUiController {
           const isHeadsailGroup =
             !isBrace &&
             groupSails.length > 0 &&
-            groupSails.every((s) => s.kind === 'jib' || s.kind === 'spinnaker');
-          const hasBermudanMain = !isBrace && groupSails.some((s) => s.kind === 'main');
-          const hasJib = !isBrace && groupSails.some((s) => s.kind === 'jib');
+            groupSails.every(
+              (s) => resolveSailClewLead(s) === 'deckFairleads' && (s.kind === 'jib' || s.kind === 'spinnaker'),
+            );
+          const hasBermudanMain =
+            !isBrace &&
+            groupSails.some(
+              (s) => s.hasBoom && resolveSailLuffMount(s) === 'mast' && resolveSailCut(s) === 'triangle',
+            );
+          const hasJib =
+            !isBrace &&
+            groupSails.some((s) => s.kind === 'jib' && resolveSailClewLead(s) === 'deckFairleads');
           const minDeg = isBrace ? -55 : isHeadsailGroup ? 8 : 0;
           const maxDeg = isBrace ? 55 : 80;
           const sl = this.makeSliderWithRefs(

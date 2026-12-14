@@ -688,6 +688,15 @@ export class WebGPURenderer {
       }
     }
 
+    // Draw standing rigging stays (forestays, inter-mast stays, triatic stays)
+    if ((opts.showRiggingLines ?? true) && this.currentSailMesh?.standingStays) {
+      for (const stay of this.currentSailMesh.standingStays) {
+        const p0W = v3Add(hullOrigin, quatRotateVec3(state.quat, stay.p0));
+        const p1W = v3Add(hullOrigin, quatRotateVec3(state.quat, stay.p1));
+        this.pushLine(p0W, p1W, 0.64, 0.72, 0.80);
+      }
+    }
+
     // Draw physical running rigging ropes (sheets, tacks, topping lifts, peak halyards, boom vangs!)
     if ((opts.showRiggingLines ?? true) && this.currentSailMesh?.clothTopology) {
       const topo = this.currentSailMesh.clothTopology;
