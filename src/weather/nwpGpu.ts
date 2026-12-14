@@ -34,6 +34,28 @@ const DYN_UNIFORM_BYTES = 64; // 16 x 4B
 const PHYS_UNIFORM_STRIDE = 256; // WebGPU minUniformBufferOffsetAlignment
 const MAX_BATCH_PHYS = 16; // up to 16 physics updates (48 dyn steps) per GPU submit (TDR-safe at 12 levels)
 
+export interface KernelTimingEntry {
+  name: string;
+  calls: number;
+  totalMs: number;
+  msPerStep: number;
+  msPerCall: number;
+  pct: number;
+}
+
+export interface NwpGpuProfileResult {
+  gridN: number;
+  numCells: number;
+  usedTimestampQuery: boolean;
+  profiledSteps: number;
+  singlePassBatchSteps: number;
+  singlePassMsPerStep: number;
+  singlePassMaxStepsPerSec: number;
+  splitPassWallMsPerStep: number;
+  sumKernelsMsPerStep: number;
+  kernels: KernelTimingEntry[];
+}
+
 async function createCheckedShaderModule(
   device: GPUDevice,
   code: string,
@@ -702,6 +724,288 @@ export class NwpGpuSolver {
       this.readDiagBuffer.unmap();
       return { state3d, surf2d, diag2d };
     });
+    this.readbackQueue = task.catch(() => {});
+    return task;
+  }
+
+  /**
+   * Run an execution profile directly on the active GPU solver:
+   *  1. Measures production single-pass `stepMany(batchSteps)` GPU wall time (pure compute ceiling).
+   *  2. If `timestamp-query` is available, runs `profileSteps` (default 6 = 2 full physics cycles)
+   *     with per-kernel compute passes + GPU hardware timestampWrites to break down every WGSL kernel.
+   *  3. Falls back cleanly to `onSubmittedWorkDone()` phase timings if `timestamp-query` is unavailable.
+   */
+  public async profileSteps(
+    singlePassBatchSteps: number,
+    profileSteps = 6,
+  ): Promise<NwpGpuProfileResult> {
+    const emptyRes = (): NwpGpuProfileResult => ({
+      gridN: this.grid.N,
+      numCells: this.grid.numCells,
+      usedTimestampQuery: this.device.features.has('timestamp-query'),
+      profiledSteps: 0,
+      singlePassBatchSteps,
+      singlePassMsPerStep: 0,
+      singlePassMaxStepsPerSec: 0,
+      splitPassWallMsPerStep: 0,
+      sumKernelsMsPerStep: 0,
+      kernels: [],
+    });
+
+    const task = this.readbackQueue.then(async (): Promise<NwpGpuProfileResult> => {
+      if (this.destroyed) return emptyRes();
+
+      const hasTs = this.device.features.has('timestamp-query');
+      const batchN = Math.max(this.physicsInterval, Math.min(MAX_BATCH_PHYS * this.physicsInterval, singlePassBatchSteps));
+
+      // 1. Measure production single-pass batched GPU throughput (warm up 1 step, then time 2 batches)
+      await this.device.queue.onSubmittedWorkDone();
+      const tBatch0 = performance.now();
+      this.stepMany(batchN);
+      this.stepMany(batchN);
+      await this.device.queue.onSubmittedWorkDone();
+      const singlePassMsPerStep = (performance.now() - tBatch0) / (2 * batchN);
+      const singlePassMaxStepsPerSec = singlePassMsPerStep > 0 ? 1000.0 / singlePassMsPerStep : 0;
+
+      if (this.destroyed) return emptyRes();
+
+      // 2. Per-kernel hardware GPU timestamps (split each kernel into its own timed compute pass)
+      const nSteps = Math.max(this.physicsInterval, Math.min(12, profileSteps));
+      const dt = this.dtDyn;
+      const dtPhys = dt * this.physicsInterval;
+
+      if (!hasTs) {
+        // Fallback: isolate RK3 vs Hyperdiff vs Physics using onSubmittedWorkDone wall clock
+        const prevPhys = this.enablePhysics;
+        const prevHd = this.enableHyperdiff;
+        const measureMode = async (phys: boolean, hd: boolean, steps: number): Promise<number> => {
+          this.enablePhysics = phys;
+          this.enableHyperdiff = hd;
+          await this.device.queue.onSubmittedWorkDone();
+          const t0 = performance.now();
+          this.stepMany(steps);
+          await this.device.queue.onSubmittedWorkDone();
+          return (performance.now() - t0) / steps;
+        };
+        const msDynOnly = await measureMode(false, false, nSteps);
+        const msDynHd = await measureMode(false, true, nSteps);
+        const msFull = await measureMode(true, true, nSteps);
+        this.enablePhysics = prevPhys;
+        this.enableHyperdiff = prevHd;
+
+        const msHd = Math.max(0, msDynHd - msDynOnly);
+        const msPhys = Math.max(0, msFull - msDynHd);
+        const tot = Math.max(1e-6, msDynOnly + msHd + msPhys);
+        const kernels: KernelTimingEntry[] = [
+          { name: 'RK3 Dynamics (all)', calls: nSteps * 9, totalMs: msDynOnly * nSteps, msPerStep: msDynOnly, msPerCall: msDynOnly / 9, pct: (100 * msDynOnly) / tot },
+          { name: 'Hyperdiffusion (∇⁴)', calls: nSteps * 3, totalMs: msHd * nSteps, msPerStep: msHd, msPerCall: msHd / 3, pct: (100 * msHd) / tot },
+          { name: 'Column Physics + Ocn', calls: Math.max(1, Math.floor(nSteps / this.physicsInterval)) * 2, totalMs: msPhys * nSteps, msPerStep: msPhys, msPerCall: msPhys * this.physicsInterval, pct: (100 * msPhys) / tot },
+        ].sort((a, b) => b.msPerStep - a.msPerStep);
+
+        return {
+          gridN: this.grid.N,
+          numCells: this.grid.numCells,
+          usedTimestampQuery: false,
+          profiledSteps: nSteps,
+          singlePassBatchSteps: batchN,
+          singlePassMsPerStep,
+          singlePassMaxStepsPerSec,
+          splitPassWallMsPerStep: msFull,
+          sumKernelsMsPerStep: tot,
+          kernels,
+        };
+      }
+
+      // Plan nSteps physics/baro uniform ring slots identically to submitBatch
+      const physRingCpu = new ArrayBuffer(MAX_BATCH_PHYS * PHYS_UNIFORM_STRIDE);
+      interface StepEvent {
+        runPhysics: boolean;
+        physSlot: number;
+        runBaro: boolean;
+        baroSlot: number;
+      }
+      const events: StepEvent[] = [];
+      let physSlotsUsed = 0;
+      let simT = this.simTimeSec;
+      let stepN = this.stepCount;
+      let lastBaroT = this.prevBaroSec;
+
+      for (let s = 0; s < nSteps; s++) {
+        stepN++;
+        simT += dt;
+        const runPhysics = this.enablePhysics && stepN % this.physicsInterval === 0;
+        const runBaro = simT - lastBaroT >= 3600.0;
+        let physSlot = -1;
+        let baroSlot = -1;
+        let baroDtHr = 0.0;
+        if (runBaro) {
+          baroDtHr = (simT - lastBaroT) / 3600.0;
+          lastBaroT = simT;
+        }
+        if (runPhysics || runBaro) {
+          physSlot = physSlotsUsed++;
+          baroSlot = physSlot;
+          this.writePhysUniform(physRingCpu, physSlot * PHYS_UNIFORM_STRIDE, simT, dtPhys, baroDtHr);
+        }
+        events.push({ runPhysics, physSlot, runBaro, baroSlot });
+      }
+      this.simTimeSec = simT;
+      this.stepCount = stepN;
+      this.prevBaroSec = lastBaroT;
+
+      if (physSlotsUsed > 0) {
+        this.device.queue.writeBuffer(
+          this.physUniformRing,
+          0,
+          physRingCpu,
+          0,
+          physSlotsUsed * PHYS_UNIFORM_STRIDE,
+        );
+      }
+
+      // Count exact passes needed (2 timestamps per pass)
+      let passCount = 0;
+      for (const ev of events) {
+        passCount += 9; // 3 x (hydro + grad + flux)
+        if (this.enableHyperdiff) passCount += 3;
+        if (ev.runPhysics) passCount += 2;
+        if (ev.runBaro) passCount += 1;
+      }
+      const queryCount = passCount * 2;
+      const querySet = this.device.createQuerySet({
+        label: 'nwp-profile-ts',
+        type: 'timestamp',
+        count: queryCount,
+      });
+      const resolveBuf = this.device.createBuffer({
+        label: 'nwp-profile-ts-resolve',
+        size: queryCount * 8,
+        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+      });
+      const readBuf = this.device.createBuffer({
+        label: 'nwp-profile-ts-read',
+        size: queryCount * 8,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+
+      const passNames: string[] = [];
+      try {
+        await this.device.queue.onSubmittedWorkDone();
+        const tSplit0 = performance.now();
+        const encoder = this.device.createCommandEncoder({ label: 'nwp-profile-batch' });
+        let qIdx = 0;
+
+        const dispatchTimed = (
+          name: string,
+          bg: GPUBindGroup,
+          pipeline: GPUComputePipeline,
+          wg: number,
+          dynOffsets?: number[],
+        ): void => {
+          const pass = encoder.beginComputePass({
+            label: `prof-${name}`,
+            timestampWrites: {
+              querySet,
+              beginningOfPassWriteIndex: qIdx,
+              endOfPassWriteIndex: qIdx + 1,
+            },
+          });
+          qIdx += 2;
+          passNames.push(name);
+          if (dynOffsets) {
+            pass.setBindGroup(0, bg, dynOffsets);
+          } else {
+            pass.setBindGroup(0, bg);
+          }
+          pass.setPipeline(pipeline);
+          pass.dispatchWorkgroups(wg);
+          pass.end();
+        };
+
+        for (let i = 0; i < events.length; i++) {
+          const ev = events[i];
+          for (let st = 0; st < 3; st++) {
+            const bg = this.dynBindGroups[st];
+            dispatchTimed('computeHydrostatic', bg, this.pHydro, this.wgCols);
+            dispatchTimed('computeGradients', bg, this.pGrad, this.wg3D);
+            dispatchTimed('computeFluxAndStage', bg, this.pFlux, this.wgCols);
+          }
+          if (this.enableHyperdiff) {
+            const bg0 = this.dynBindGroups[0];
+            dispatchTimed('hyperdiffPrep', bg0, this.pHdPrep, this.wg3D);
+            dispatchTimed('hyperdiffLap', bg0, this.pHdLap, this.wg3D);
+            dispatchTimed('hyperdiffApply', bg0, this.pHdApply, this.wg3D);
+          }
+          if (ev.runPhysics) {
+            const dynOff = [ev.physSlot * PHYS_UNIFORM_STRIDE];
+            dispatchTimed('computeOceanHeatDiff', this.physBindGroup, this.pOceanDiff, this.wgCols, dynOff);
+            dispatchTimed('stepColumnPhysics', this.physBindGroup, this.pColPhys, this.wgCols, dynOff);
+          }
+          if (ev.runBaro) {
+            const dynOff = [ev.baroSlot * PHYS_UNIFORM_STRIDE];
+            dispatchTimed('snapshotBarometer', this.physBindGroup, this.pBaroSnap, this.wgCols, dynOff);
+          }
+        }
+
+        encoder.resolveQuerySet(querySet, 0, queryCount, resolveBuf, 0);
+        encoder.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, queryCount * 8);
+        this.device.queue.submit([encoder.finish()]);
+        await this.device.queue.onSubmittedWorkDone();
+        const splitPassWallMsPerStep = (performance.now() - tSplit0) / nSteps;
+
+        if (this.destroyed) return emptyRes();
+        await readBuf.mapAsync(GPUMapMode.READ);
+        const ts = new BigUint64Array(readBuf.getMappedRange().slice(0));
+        readBuf.unmap();
+
+        const acc = new Map<string, { calls: number; ns: number }>();
+        let totalNs = 0;
+        for (let p = 0; p < passNames.length; p++) {
+          const t0 = ts[p * 2];
+          const t1 = ts[p * 2 + 1];
+          const dtNs = t1 >= t0 ? Number(t1 - t0) : 0;
+          totalNs += dtNs;
+          const prev = acc.get(passNames[p]) ?? { calls: 0, ns: 0 };
+          prev.calls += 1;
+          prev.ns += dtNs;
+          acc.set(passNames[p], prev);
+        }
+
+        const totalMsAll = totalNs / 1e6;
+        const sumKernelsMsPerStep = totalMsAll / nSteps;
+        const kernels: KernelTimingEntry[] = Array.from(acc.entries())
+          .map(([name, v]) => {
+            const totalMs = v.ns / 1e6;
+            return {
+              name,
+              calls: v.calls,
+              totalMs,
+              msPerStep: totalMs / nSteps,
+              msPerCall: totalMs / Math.max(1, v.calls),
+              pct: totalMsAll > 0 ? (100 * totalMs) / totalMsAll : 0,
+            };
+          })
+          .sort((a, b) => b.msPerStep - a.msPerStep);
+
+        return {
+          gridN: this.grid.N,
+          numCells: this.grid.numCells,
+          usedTimestampQuery: true,
+          profiledSteps: nSteps,
+          singlePassBatchSteps: batchN,
+          singlePassMsPerStep,
+          singlePassMaxStepsPerSec,
+          splitPassWallMsPerStep,
+          sumKernelsMsPerStep,
+          kernels,
+        };
+      } finally {
+        querySet.destroy();
+        resolveBuf.destroy();
+        readBuf.destroy();
+      }
+    });
+
     this.readbackQueue = task.catch(() => {});
     return task;
   }

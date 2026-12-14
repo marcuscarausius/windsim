@@ -219,11 +219,23 @@ export class PlanetOrbitCamera {
   };
 }
 
+export interface RenderFrameProfile {
+  usedTimestampQuery: boolean;
+  particlesGpuMs: number;
+  renderPassGpuMs: number;
+  totalWallMs: number;
+  canvasW: number;
+  canvasH: number;
+  streamlineCount: number;
+}
+
 export class GlobeRenderer {
   public readonly device: GPUDevice;
   public readonly context: GPUCanvasContext;
   public readonly format: GPUTextureFormat;
   public readonly camera: PlanetOrbitCamera;
+  public readonly hasTimestampQuery: boolean;
+  public readonly adapterDesc: string;
 
   private readonly globeUniformBuf: GPUBuffer;
   private readonly particleUniformBuf: GPUBuffer;
@@ -270,11 +282,14 @@ export class GlobeRenderer {
     format: GPUTextureFormat,
     renderMod: GPUShaderModule,
     particleMod: GPUShaderModule,
+    adapterDesc: string,
   ) {
     this.device = device;
     this.context = context;
     this.format = format;
     this.camera = new PlanetOrbitCamera(canvas);
+    this.hasTimestampQuery = device.features.has('timestamp-query');
+    this.adapterDesc = adapterDesc;
 
     // Uniform buffers
     // GlobeUniforms: mat4 (64B) + 5 x vec4 (80B) = 144 bytes -> round to 160B
@@ -437,10 +452,18 @@ export class GlobeRenderer {
     if (!adapter) {
       throw new Error('Failed to acquire a WebGPU adapter.');
     }
-    const device = await adapter.requestDevice();
+    const requiredFeatures: GPUFeatureName[] = [];
+    if (adapter.features.has('timestamp-query')) {
+      requiredFeatures.push('timestamp-query');
+    }
+    const device = await adapter.requestDevice({ requiredFeatures });
     device.addEventListener('uncapturederror', (e) => {
       console.error('WebGPU uncaptured error:', e.error?.message ?? e);
     });
+
+    const info = (adapter as unknown as { info?: { vendor?: string; architecture?: string; description?: string } }).info;
+    const descParts = [info?.vendor, info?.architecture, info?.description].filter(Boolean);
+    const adapterDesc = descParts.length > 0 ? descParts.join(' / ') : 'WebGPU Adapter';
 
     const context = canvas.getContext('webgpu');
     if (!context) {
@@ -453,7 +476,7 @@ export class GlobeRenderer {
       createCheckedShader(device, globeShadersWgsl, 'globeShaders.wgsl'),
       createCheckedShader(device, globeParticlesWgsl, 'globeParticles.wgsl'),
     ]);
-    return new GlobeRenderer(canvas, device, context, format, renderMod, particleMod);
+    return new GlobeRenderer(canvas, device, context, format, renderMod, particleMod, adapterDesc);
   }
 
   private resetParticles(): void {
@@ -782,5 +805,241 @@ export class GlobeRenderer {
 
     rPass.end();
     this.device.queue.submit([encoder.finish()]);
+  }
+
+  /**
+   * Capture exact GPU timings for one full render frame (streamline compute + 4x MSAA planet/streamlines)
+   * using WebGPU timestamp-query (or queue wall-clock fallback) against an offscreen resolve target
+   * so swapchain/VSync timing does not pollute GPU execution measurements.
+   */
+  public async profileFrame(
+    canvas: HTMLCanvasElement,
+    options: GlobeRenderOptions,
+    sun: { sunX: number; sunY: number; sunZ: number; declRad: number },
+    axialTiltRad: number,
+    probeDir: Vec3 | null,
+    sampleFrames = 4,
+  ): Promise<RenderFrameProfile> {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    this.ensureTargets(w, h);
+
+    const preview = this.isPreviewMode;
+    const activeVizMode = preview ? 0 : options.vizMode;
+    const useJet500 = !preview && activeVizMode === 6;
+    const activeParticles = Math.max(
+      MIN_STREAMLINES,
+      Math.min(MAX_STREAMLINES, Math.round(options.streamlineCount)),
+    );
+    const lenScale = Math.max(0.4, Math.min(4.5, options.streamlineLength));
+    const canDrawStreams =
+      !preview && options.showStreamlines && this.renderBg1 !== null && this.particleCompBg !== null;
+
+    if (!this.renderBg0) {
+      return {
+        usedTimestampQuery: this.hasTimestampQuery,
+        particlesGpuMs: 0,
+        renderPassGpuMs: 0,
+        totalWallMs: 0,
+        canvasW: w,
+        canvasH: h,
+        streamlineCount: canDrawStreams ? activeParticles : 0,
+      };
+    }
+
+    // Upload current uniforms cleanly
+    const aspect = w / h;
+    const { viewProj, eye } = this.camera.getViewProj(aspect);
+    let bitmask = 0;
+    if (preview) {
+      if (options.showGraticule) bitmask |= 8;
+      bitmask |= 64;
+    } else {
+      if (options.showClouds) bitmask |= 1;
+      if (options.showIsobars) bitmask |= 2;
+      if (options.showDayNight) bitmask |= 4;
+      if (options.showGraticule) bitmask |= 8;
+      if (options.showStormGlow) bitmask |= 16;
+      if (useJet500) bitmask |= 32;
+    }
+
+    const uBuf = new ArrayBuffer(160);
+    const f32 = new Float32Array(uBuf);
+    const u32 = new Uint32Array(uBuf);
+    f32.set(viewProj, 0);
+    f32[16] = eye.x; f32[17] = eye.y; f32[18] = eye.z; f32[19] = 1.0;
+    f32[20] = sun.sunX; f32[21] = sun.sunY; f32[22] = sun.sunZ; f32[23] = sun.declRad;
+    f32[24] = probeDir ? probeDir.x : 0;
+    f32[25] = probeDir ? probeDir.y : 0;
+    f32[26] = probeDir ? probeDir.z : 1;
+    f32[27] = probeDir ? 1.0 : 0.0;
+    u32[28] = this.boundGridN;
+    u32[29] = activeVizMode;
+    u32[30] = bitmask;
+    u32[31] = activeParticles;
+    f32[32] = 0.016;
+    f32[33] = this.animTimeSec;
+    f32[34] = axialTiltRad;
+    f32[35] = useJet500 ? 0.0022 : 0.0042;
+    this.device.queue.writeBuffer(this.globeUniformBuf, 0, uBuf);
+
+    if (canDrawStreams) {
+      const pBuf = new ArrayBuffer(32);
+      const pu32 = new Uint32Array(pBuf);
+      const pf32 = new Float32Array(pBuf);
+      pu32[0] = this.boundGridN;
+      pu32[1] = activeParticles;
+      pu32[2] = useJet500 ? 1 : 0;
+      pu32[3] = this.frameCounter;
+      pf32[4] = 0.016;
+      pf32[5] = this.animTimeSec;
+      pf32[6] = useJet500 ? 0.0022 : 0.0045;
+      pf32[7] = (useJet500 ? 0.0011 : 0.0023) * lenScale;
+      this.device.queue.writeBuffer(this.particleUniformBuf, 0, pBuf);
+    }
+
+    const offscreenResolve = this.device.createTexture({
+      label: 'globe-profile-resolve',
+      size: [w, h],
+      format: this.format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    const resolveView = offscreenResolve.createView();
+
+    const nFrames = Math.max(1, sampleFrames);
+    const queryCount = nFrames * 4;
+    let querySet: GPUQuerySet | null = null;
+    let resolveBuf: GPUBuffer | null = null;
+    let readBuf: GPUBuffer | null = null;
+
+    try {
+      if (this.hasTimestampQuery) {
+        querySet = this.device.createQuerySet({
+          label: 'globe-profile-ts',
+          type: 'timestamp',
+          count: queryCount,
+        });
+        resolveBuf = this.device.createBuffer({
+          label: 'globe-profile-ts-resolve',
+          size: queryCount * 8,
+          usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+        });
+        readBuf = this.device.createBuffer({
+          label: 'globe-profile-ts-read',
+          size: queryCount * 8,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+      }
+
+      await this.device.queue.onSubmittedWorkDone();
+      const tWall0 = performance.now();
+      const encoder = this.device.createCommandEncoder({ label: 'globe-profile-frames' });
+
+      for (let f = 0; f < nFrames; f++) {
+        const qBase = f * 4;
+        if (canDrawStreams) {
+          const cDesc: GPUComputePassDescriptor = { label: 'profile-streamline-advect' };
+          if (querySet) {
+            cDesc.timestampWrites = {
+              querySet,
+              beginningOfPassWriteIndex: qBase,
+              endOfPassWriteIndex: qBase + 1,
+            };
+          }
+          const cPass = encoder.beginComputePass(cDesc);
+          cPass.setPipeline(this.particleComputePipeline);
+          cPass.setBindGroup(0, this.particleCompBg!);
+          cPass.dispatchWorkgroups(Math.ceil(activeParticles / 64));
+          cPass.end();
+        }
+
+        const rDesc: GPURenderPassDescriptor = {
+          label: 'profile-globe-render-pass',
+          colorAttachments: [
+            {
+              view: this.msaaTexture!.createView(),
+              resolveTarget: resolveView,
+              clearValue: { r: 0.015, g: 0.025, b: 0.055, a: 1.0 },
+              loadOp: 'clear',
+              storeOp: 'discard',
+            },
+          ],
+          depthStencilAttachment: {
+            view: this.depthTexture!.createView(),
+            depthClearValue: 1.0,
+            depthLoadOp: 'clear',
+            depthStoreOp: 'discard',
+          },
+        };
+        if (querySet) {
+          rDesc.timestampWrites = {
+            querySet,
+            beginningOfPassWriteIndex: qBase + 2,
+            endOfPassWriteIndex: qBase + 3,
+          };
+        }
+        const rPass = encoder.beginRenderPass(rDesc);
+        rPass.setPipeline(this.planetPipeline);
+        rPass.setBindGroup(0, this.renderBg0);
+        rPass.setVertexBuffer(0, this.sphereVertBuf);
+        rPass.setIndexBuffer(this.sphereIdxBuf, 'uint32');
+        rPass.drawIndexed(this.sphereIdxCount);
+
+        if (canDrawStreams) {
+          rPass.setPipeline(this.streamPipeline);
+          rPass.setBindGroup(0, this.renderBg0);
+          rPass.setBindGroup(1, this.renderBg1!);
+          rPass.draw(activeParticles * TRAIL_SEGMENTS * 2);
+        }
+        rPass.end();
+      }
+
+      if (querySet && resolveBuf && readBuf) {
+        encoder.resolveQuerySet(querySet, 0, queryCount, resolveBuf, 0);
+        encoder.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, queryCount * 8);
+      }
+
+      this.device.queue.submit([encoder.finish()]);
+      await this.device.queue.onSubmittedWorkDone();
+      const totalWallMs = (performance.now() - tWall0) / nFrames;
+
+      let particlesGpuMs = 0;
+      let renderPassGpuMs = totalWallMs;
+
+      if (readBuf) {
+        await readBuf.mapAsync(GPUMapMode.READ);
+        const ts = new BigUint64Array(readBuf.getMappedRange().slice(0));
+        readBuf.unmap();
+        let pNs = 0;
+        let rNs = 0;
+        for (let f = 0; f < nFrames; f++) {
+          const qBase = f * 4;
+          if (canDrawStreams && ts[qBase + 1] >= ts[qBase]) {
+            pNs += Number(ts[qBase + 1] - ts[qBase]);
+          }
+          if (ts[qBase + 3] >= ts[qBase + 2]) {
+            rNs += Number(ts[qBase + 3] - ts[qBase + 2]);
+          }
+        }
+        particlesGpuMs = pNs / (nFrames * 1e6);
+        renderPassGpuMs = rNs / (nFrames * 1e6);
+      }
+
+      return {
+        usedTimestampQuery: this.hasTimestampQuery,
+        particlesGpuMs,
+        renderPassGpuMs,
+        totalWallMs,
+        canvasW: w,
+        canvasH: h,
+        streamlineCount: canDrawStreams ? activeParticles : 0,
+      };
+    } finally {
+      offscreenResolve.destroy();
+      querySet?.destroy();
+      resolveBuf?.destroy();
+      readBuf?.destroy();
+    }
   }
 }

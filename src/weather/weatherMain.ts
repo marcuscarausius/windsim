@@ -229,6 +229,7 @@ async function bootstrap(): Promise<void> {
 
   let speedHrsPerSec = 24; // 1 sim day per real second by default
   let paused = false;
+  let profilingActive = false;
   let pendingJumpSteps = 0;
   let totalJumpSteps = 0;
   let buildToken = 0;
@@ -253,6 +254,9 @@ async function bootstrap(): Promise<void> {
   let probeDir: Vec3 | null = null;
   let readbackInFlight = false;
   let lastReadbackMs = 0;
+  let encodeCpuMsSmooth = 0;
+  let telemetryCpuMsSmooth = 0;
+  let readbackRttMsSmooth = 0;
 
   // Coalesce rapid slider drags (e.g., Ocean Coverage) to at most one preview regen per animation frame
   let pendingPreview: { params: PlanetParams; res: GridResolution } | null = null;
@@ -452,6 +456,79 @@ async function bootstrap(): Promise<void> {
     );
   }
 
+  async function runGpuProfile(): Promise<string> {
+    const solver = gpuSolver;
+    if (!solver) {
+      return 'Build the atmosphere first to profile GPU execution.';
+    }
+    profilingActive = true;
+    const liveFpsSnap = fpsSmooth;
+    const liveStSnap = stepsPerSecSmooth;
+    const batchCap = resolution >= 96 ? 6 : 12;
+
+    try {
+      const nwpProf = await solver.profileSteps(batchCap, 6);
+      if (solver !== gpuSolver) return 'Profile aborted (planet rebuilt).';
+
+      const sun = computeSunDirection(solver.simTimeSec, params);
+      const renderProf = await renderer.profileFrame(
+        canvas,
+        renderOpts,
+        sun,
+        (params.axialTiltDeg * Math.PI) / 180.0,
+        probeDir,
+        4,
+      );
+
+      const renderGpuMs = renderProf.particlesGpuMs + renderProf.renderPassGpuMs;
+      const frameBudgetEstMs = nwpProf.singlePassMsPerStep * batchCap + renderGpuMs;
+      const estCombinedStSec = frameBudgetEstMs > 0 ? (batchCap * 1000.0) / frameBudgetEstMs : 0;
+
+      const lines: string[] = [
+        `GPU Profile C${nwpProf.gridN}×12 (${nwpProf.numCells.toLocaleString()} cols)`,
+        `Adapter: ${renderer.adapterDesc}`,
+        `Timers: ${nwpProf.usedTimestampQuery ? 'timestamp-query (HW GPU)' : 'queue wall-clock fallback'}`,
+        `Live: ${liveFpsSnap.toFixed(0)} FPS · ${liveStSnap.toFixed(0)} st/s (cap ${batchCap}/fr)`,
+        `Batch(${batchCap} st): ${(nwpProf.singlePassMsPerStep * batchCap).toFixed(2)} ms (${nwpProf.singlePassMsPerStep.toFixed(2)} ms/st)`,
+        `Compute ceiling: ${nwpProf.singlePassMaxStepsPerSec.toFixed(0)} st/s`,
+        `Compute+Render est: ${estCombinedStSec.toFixed(0)} st/s (${frameBudgetEstMs.toFixed(1)} ms/fr)`,
+        ``,
+        `NWP Kernels (ms/step · % · ms/call):`,
+      ];
+
+      for (const k of nwpProf.kernels) {
+        const shortName = k.name
+          .replace('computeHydrostatic', 'Hydrostatic')
+          .replace('computeGradients', 'Gradients')
+          .replace('computeFluxAndStage', 'Flux+Stage')
+          .replace('hyperdiffPrep', 'HD Prep')
+          .replace('hyperdiffLap', 'HD Lap')
+          .replace('hyperdiffApply', 'HD Apply')
+          .replace('computeOceanHeatDiff', 'OceanDiff')
+          .replace('stepColumnPhysics', 'ColPhysics')
+          .replace('snapshotBarometer', 'BaroSnap');
+        lines.push(
+          `  ${shortName.padEnd(12)} ${k.msPerStep.toFixed(2).padStart(5)}ms ${k.pct.toFixed(1).padStart(4)}% (${k.msPerCall.toFixed(2)}×${(k.calls / nwpProf.profiledSteps).toFixed(2).replace(/\.00$/, '')})`,
+        );
+      }
+      lines.push(
+        `  Sum kernels  ${nwpProf.sumKernelsMsPerStep.toFixed(2).padStart(5)}ms (split wall ${nwpProf.splitPassWallMsPerStep.toFixed(2)}ms)`,
+        ``,
+        `Render (${renderProf.canvasW}×${renderProf.canvasH}, ${(renderProf.streamlineCount / 1000).toFixed(0)}k streams):`,
+        `  Particles    ${renderProf.particlesGpuMs.toFixed(2).padStart(5)}ms/fr`,
+        `  Globe 4×MSAA ${renderProf.renderPassGpuMs.toFixed(2).padStart(5)}ms/fr  (tot ${renderGpuMs.toFixed(2)}ms)`,
+        `CPU: enc ${encodeCpuMsSmooth.toFixed(2)}ms · tel ${telemetryCpuMsSmooth.toFixed(1)}ms · rb ${readbackRttMsSmooth.toFixed(0)}ms`,
+      );
+
+      const report = lines.join('\n');
+      console.log('[WindSim GPU Profile]\n' + report);
+      return report;
+    } finally {
+      profilingActive = false;
+      prevFrameMs = performance.now();
+    }
+  }
+
   const hud = new WeatherHudController(
     hudRoot,
     params,
@@ -490,6 +567,7 @@ async function bootstrap(): Promise<void> {
         hud.setJumpStatus(`Fast-forwarding +${days} simulated days...`);
       },
       onRunParityCheck: runCpuVsGpuParity,
+      onRunGpuProfile: runGpuProfile,
     },
   );
 
@@ -525,7 +603,8 @@ async function bootstrap(): Promise<void> {
     prevFrameMs = nowMs;
     fpsSmooth = fpsSmooth * 0.9 + (1.0 / dtFrame) * 0.1;
 
-    if (gpuSolver) {
+    if (gpuSolver && !profilingActive) {
+      const tEnc0 = performance.now();
       let stepsThisFrame = 0;
       if (pendingJumpSteps > 0) {
         // Chunked fast-forward so UI & 3D planet animate smoothly without risking GPU TDR!
@@ -568,11 +647,14 @@ async function bootstrap(): Promise<void> {
         (params.axialTiltDeg * Math.PI) / 180.0,
         probeDir,
       );
+      const encMs = performance.now() - tEnc0;
+      encodeCpuMsSmooth = encodeCpuMsSmooth === 0 ? encMs : encodeCpuMsSmooth * 0.9 + encMs * 0.1;
 
       // Periodic non-blocking async readback (~4 Hz) for telemetry, zonal chart & clicked probe
       if (!readbackInFlight && nowMs - lastReadbackMs >= 260) {
         readbackInFlight = true;
         lastReadbackMs = nowMs;
+        const tRbStart = performance.now();
         const solverRef = gpuSolver;
         const gridRef = grid;
         const surfRef = surface;
@@ -581,6 +663,9 @@ async function bootstrap(): Promise<void> {
           .readbackSurfaceAndDiag()
           .then(({ surf2d, diag2d }) => {
             if (solverRef !== gpuSolver) return; // stale world rebuilt or returned to preview
+            const rttMs = performance.now() - tRbStart;
+            readbackRttMsSmooth = readbackRttMsSmooth === 0 ? rttMs : readbackRttMsSmooth * 0.8 + rttMs * 0.2;
+            const tTel0 = performance.now();
             cachedSurf2d = surf2d;
             cachedDiag2d = diag2d;
             const summary = summarizeGlobalState(gridRef, surf2d, diag2d, tSnap, params);
@@ -594,13 +679,15 @@ async function bootstrap(): Promise<void> {
                 buildProbeData(probeDir, gridRef, surfRef, surf2d, diag2d, tSnap, params),
               );
             }
+            const telMs = performance.now() - tTel0;
+            telemetryCpuMsSmooth = telemetryCpuMsSmooth === 0 ? telMs : telemetryCpuMsSmooth * 0.8 + telMs * 0.2;
           })
           .catch(() => {})
           .finally(() => {
             readbackInFlight = false;
           });
       }
-    } else {
+    } else if (!gpuSolver) {
       // Landmass Preview Mode — render 3D planet topology & graticule with zero NWP compute
       const sun = computeSunDirection(0, params);
       renderer.render(

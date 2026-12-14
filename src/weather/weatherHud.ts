@@ -74,6 +74,7 @@ export interface WeatherHudCallbacks {
   onTogglePause: () => boolean;
   onJumpDays: (days: number) => void;
   onRunParityCheck: () => Promise<string>;
+  onRunGpuProfile: () => Promise<string>;
 }
 
 interface VizModeDef {
@@ -141,6 +142,7 @@ export class WeatherHudController {
   private pauseBtn!: HTMLButtonElement;
   private spin10Btn!: HTMLButtonElement;
   private flip45Btn!: HTMLButtonElement;
+  private profileBtn!: HTMLButtonElement;
   private speedButtons: HTMLButtonElement[] = [];
   private vizButtons: HTMLButtonElement[] = [];
   private atmoLayerChecks: HTMLInputElement[] = [];
@@ -239,6 +241,7 @@ export class WeatherHudController {
     this.pauseBtn.textContent = paused ? 'Resume' : 'Pause';
     this.spin10Btn.disabled = !active;
     this.flip45Btn.disabled = !active;
+    this.profileBtn.disabled = !active;
     for (const b of this.speedButtons) b.disabled = !active;
     for (const b of this.vizButtons) b.disabled = !active;
     for (const chk of this.atmoLayerChecks) chk.disabled = !active;
@@ -608,7 +611,11 @@ export class WeatherHudController {
         .probe-hdr { display: flex; justify-content: space-between; font-size: 11.5px; margin-bottom: 6px; color: #38bdf8; }
         .probe-hdr span { color: #94a3b8; font-size: 11px; }
         .probe-hint { font-size: 11.5px; color: #94a3b8; line-height: 1.38; }
-        .parity-out { font-size: 10.5px; font-family: ui-monospace, monospace; color: #cbd5e1; margin-top: 6px; white-space: pre-wrap; line-height: 1.35; }
+        .parity-out {
+          font-size: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+          color: #cbd5e1; margin-top: 6px; white-space: pre; overflow-x: auto;
+          line-height: 1.38; user-select: text;
+        }
         .jump-status {
           display: none; margin-top: 6px; font-size: 11px; color: #38bdf8;
           background: rgba(14, 116, 144, 0.22); border: 1px solid rgba(56, 189, 248, 0.35);
@@ -702,6 +709,7 @@ export class WeatherHudController {
             <button id="btn-spin10">Spin Up +10d</button>
             <button id="btn-flip45">Flip Season +45d</button>
             <button id="btn-parity">CPU vs GPU Parity</button>
+            <button id="btn-profile">GPU Profile</button>
           </div>
           <div id="jump-status" class="jump-status"></div>
           <div id="parity-out" class="parity-out"></div>
@@ -761,6 +769,7 @@ export class WeatherHudController {
     this.pauseBtn = this.root.querySelector('#btn-pause') as HTMLButtonElement;
     this.spin10Btn = this.root.querySelector('#btn-spin10') as HTMLButtonElement;
     this.flip45Btn = this.root.querySelector('#btn-flip45') as HTMLButtonElement;
+    this.profileBtn = this.root.querySelector('#btn-profile') as HTMLButtonElement;
     this.jumpStatusEl = this.root.querySelector('#jump-status')!;
 
     this.seedInput = this.root.querySelector('#inp-seed') as HTMLInputElement;
@@ -907,6 +916,18 @@ export class WeatherHudController {
         this.parityOutEl.textContent = res;
       } catch (err) {
         this.parityOutEl.textContent = `Parity error: ${String(err)}`;
+      }
+    };
+    this.profileBtn.onclick = async () => {
+      this.profileBtn.disabled = true;
+      this.parityOutEl.textContent = `Profiling active C${this.resolution}×12 GPU passes...`;
+      try {
+        const res = await this.cb.onRunGpuProfile();
+        this.parityOutEl.textContent = res;
+      } catch (err) {
+        this.parityOutEl.textContent = `Profile error: ${String(err)}`;
+      } finally {
+        this.profileBtn.disabled = !this.atmosphereActive;
       }
     };
 
