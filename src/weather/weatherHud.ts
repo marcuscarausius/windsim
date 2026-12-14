@@ -76,11 +76,36 @@ export interface WeatherHudCallbacks {
   onRunParityCheck: () => Promise<string>;
 }
 
-const VIZ_MODES: { id: WeatherVizMode; label: string; legend: string }[] = [
+interface VizModeDef {
+  id: WeatherVizMode;
+  label: string;
+  legend: string;
+  colorbar?: { gradient: string; ticks: string[] };
+}
+
+const VIZ_MODES: VizModeDef[] = [
   { id: 0, label: 'Composite', legend: 'Terrain + Clouds + Storms + Isobars' },
   { id: 1, label: '10m Wind', legend: '0 kt (Navy) → 20 kt (Teal) → 40+ kt (Orange/Magenta)' },
-  { id: 2, label: 'MSLP Isobars', legend: '972 hPa Low (Violet/Blue) ↔ 1040 hPa High (Amber/Red) · 4 hPa lines' },
-  { id: 3, label: 'CAPE & Storms', legend: '0 → 2200+ J/kg CAPE (Gold/Magenta) + Cyan Thunderstorm Cores' },
+  {
+    id: 2,
+    label: 'MSLP Isobars',
+    legend: 'Red: Low Pressure · Slate: 1013 hPa · Silver/White: Cold High Pressure · 4 hPa lines',
+    colorbar: {
+      gradient:
+        'linear-gradient(90deg, #ff4d33 0%, #cc2b29 25%, #7a2e30 47.2%, #2b3340 62.5%, #8094a6 75%, #c4d6e3 87.5%, #f0f7ff 100%)',
+      ticks: ['≤968', '986', '1004', '1022', '1040+ hPa'],
+    },
+  },
+  {
+    id: 3,
+    label: 'CAPE & Storms',
+    legend: 'CAPE (1000 J/kg lines) · Cyan ring: ≥35% Active Storm · Bright cyan: ≥65% Severe Core',
+    colorbar: {
+      gradient:
+        'linear-gradient(90deg, #141b2c 0%, #212461 5%, #702175 15%, #c7333b 30%, #f5751a 50%, #ffc72e 75%, #fff5c7 100%)',
+      ticks: ['0', '1000', '2000', '3000', '4000+ J/kg'],
+    },
+  },
   { id: 4, label: 'Precip / ITCZ', legend: '0.5 → 45+ mm/day Rain Rate (Blue → Green → Yellow → Red)' },
   { id: 5, label: 'Surface Temp', legend: '-25°C (Indigo) → 0°C (Ice) → 15°C (Green) → 40°C (Red)' },
   { id: 6, label: '500 hPa Jet', legend: 'Mid-Tropospheric Rossby Wave Jet Stream (kn)' },
@@ -570,6 +595,15 @@ export class WeatherHudController {
           border-radius: 6px; padding: 4px 7px;
         }
         .legend { font-size: 10.5px; color: #94a3b8; margin-top: 6px; line-height: 1.35; }
+        .legend-bar {
+          height: 8px; border-radius: 4px; margin-bottom: 3px;
+          border: 1px solid rgba(148, 163, 184, 0.28);
+        }
+        .legend-ticks {
+          display: flex; justify-content: space-between;
+          font-size: 9.5px; color: #cbd5e1; margin-bottom: 4px;
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        }
         .zonal-canvas { width: 100%; height: 118px; border-radius: 8px; border: 1px solid rgba(148, 163, 184, 0.2); display: block; margin-top: 6px; }
         .probe-hdr { display: flex; justify-content: space-between; font-size: 11.5px; margin-bottom: 6px; color: #38bdf8; }
         .probe-hdr span { color: #94a3b8; font-size: 11px; }
@@ -794,7 +828,20 @@ export class WeatherHudController {
     this.vizButtons = [];
     const setLegend = (id: WeatherVizMode) => {
       const m = VIZ_MODES.find((v) => v.id === id);
-      this.legendEl.textContent = m ? m.legend : '';
+      if (!m) {
+        this.legendEl.textContent = '';
+        return;
+      }
+      if (m.colorbar) {
+        const ticksHtml = m.colorbar.ticks.map((t) => `<span>${t}</span>`).join('');
+        this.legendEl.innerHTML = `
+          <div class="legend-bar" style="background:${m.colorbar.gradient}"></div>
+          <div class="legend-ticks">${ticksHtml}</div>
+          <div>${m.legend}</div>
+        `;
+      } else {
+        this.legendEl.textContent = m.legend;
+      }
     };
     setLegend(this.renderOpts.vizMode);
     for (const vm of VIZ_MODES) {

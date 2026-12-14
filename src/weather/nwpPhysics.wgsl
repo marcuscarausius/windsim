@@ -293,27 +293,43 @@ fn stepColumnPhysics(@builtin(global_invocation_id) gid: vec3<u32>) {
     zBot = zBot + dz;
   }
 
-  // Diagnostic layer clouds (stratiform RH + ascent + decaying convective anvil memory)
+  // Diagnostic layer clouds (smooth subgrid RH curve + synoptic ascent/subsidence modulation
+  // + decaying convective anvil memory)
   for (var k: u32 = 0u; k < NUM_LEVELS; k = k + 1u) {
-    let qs = satSpecHumidity(tAir[k], pMid[k]);
-    let rh = qAir[k] / max(1e-6, qs);
-    let omegaK = statePool[(c * NUM_LEVELS + k) * 2u + 1u].z;
-    let rhCrit = select(select(0.82, 0.85, k == 8u), 0.88, k >= 9u);
-    let rhCloud = clamp((rh - rhCrit) / (1.0 - rhCrit), 0.0, 1.0);
-    var liftBoost: f32 = 0.0;
-    if (omegaK < -0.025) {
-      liftBoost = min(0.35, (-omegaK - 0.025) * 2.4);
-    }
     var cf: f32 = 0.0;
     if (k >= 2u) {
-      cf = min(1.0, rhCloud * rhCloud + liftBoost * rhCloud);
-      // Fair-weather shallow trade cumulus stays scattered unless forced by synoptic ascent
-      if (k >= 9u && omegaK >= -0.025) {
-        cf = cf * 0.65;
+      let qs = satSpecHumidity(tAir[k], pMid[k]);
+      let rh = qAir[k] / max(1e-6, qs);
+      let omegaK = statePool[(c * NUM_LEVELS + k) * 2u + 1u].z;
+
+      var rhCrit: f32 = 0.70;
+      if (k >= 5u && k <= 8u) {
+        rhCrit = 0.76;
+      } else if (k >= 9u && k <= 10u) {
+        rhCrit = 0.82;
+      } else if (k == 11u) {
+        rhCrit = 0.94;
       }
-      // Retain decaying high convective anvil cloud into radiation for realistic cloud-LW feedback
+
+      let rhCloud = clamp((rh - rhCrit) / (1.0 - rhCrit), 0.0, 1.0);
+      let baseCf = rhCloud * sqrt(rhCloud);
+
       if (k <= 4u) {
-        cf = max(cf, 0.68 * prevCloud[k]);
+        // Upper-tropospheric cirrus: gentler omega scaling + decaying deep convective anvil memory
+        let liftH = clamp((-omegaK + 0.015) / 0.045, 0.0, 1.0);
+        let sLiftH = liftH * liftH * (3.0 - 2.0 * liftH);
+        let dynH = 0.28 + 0.72 * sLiftH;
+        cf = min(1.0, baseCf * dynH);
+        cf = max(cf, 0.60 * prevCloud[k]);
+      } else {
+        // Mid/low stratiform & shallow cumulus: smooth ascent/subsidence modulation so
+        // subsiding highs clear cleanly (0-10%), fair-weather trades stay partly cloudy (15-45%),
+        // and frontal ascent & convergence zones build smoothly to full overcast (80-100%).
+        let liftM = clamp((-omegaK + 0.035) / 0.095, 0.0, 1.0);
+        let sLiftM = liftM * liftM * (3.0 - 2.0 * liftM);
+        let dynFloor = select(0.03, 0.07, k >= 9u);
+        let dynM = dynFloor + (1.0 - dynFloor) * sLiftM;
+        cf = min(1.0, baseCf * dynM);
       }
     }
     cloudLvl[k] = cf;
@@ -349,7 +365,7 @@ fn stepColumnPhysics(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   // 2. Interactive 2-Stream Gray SW & Layer-by-Layer Water-Vapor + Cloud LW Radiation
   let cloudSwEff = 1.0 - (1.0 - 0.90 * cloudLow) * (1.0 - 0.78 * cloudMid) * (1.0 - 0.52 * cloudHigh);
-  let atmReflect = 0.08 + 0.27 * cloudSwEff;
+  let atmReflect = 0.08 + 0.37 * cloudSwEff;
   let swTop = sToa * (1.0 - atmReflect);
   var swPrev = swTop;
   for (var k: u32 = 0u; k < NUM_LEVELS; k = k + 1u) {
@@ -708,7 +724,7 @@ fn stepColumnPhysics(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   // Update layer clouds with active deep convective tower / anvil cloud
-  let convCloud = clamp((precipConv * 86400.0 - 2.0) / 24.0, 0.0, 0.95);
+  let convCloud = clamp((precipConv * 86400.0 - 1.5) / 22.0, 0.0, 0.95);
   if (didDeep && convCloud > 0.0) {
     let kAnvilBot = min(5u, lnbEnt + 2u);
     for (var k: u32 = lnbEnt; k <= 9u; k = k + 1u) {

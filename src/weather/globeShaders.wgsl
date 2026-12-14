@@ -161,17 +161,22 @@ fn windColor(kt: f32) -> vec3<f32> {
 }
 
 fn pressureColor(hpa: f32) -> vec3<f32> {
-  // 965 hPa (deep purple/blue low) -> 1013 hPa (slate neutral) -> 1040 hPa (warm amber/red high)
-  let t = clamp((hpa - 972.0) / 68.0, 0.0, 1.0);
-  let cLow = vec3<f32>(0.42, 0.12, 0.76);
-  let cTro = vec3<f32>(0.10, 0.44, 0.88);
-  let cMid = vec3<f32>(0.24, 0.36, 0.44);
-  let cHi = vec3<f32>(0.88, 0.58, 0.18);
-  let cMax = vec3<f32>(0.86, 0.20, 0.16);
-  if (t < 0.25) { return mix(cLow, cTro, t / 0.25); }
-  if (t < 0.58) { return mix(cTro, cMid, (t - 0.25) / 0.33); }
-  if (t < 0.82) { return mix(cMid, cHi, (t - 0.58) / 0.24); }
-  return mix(cHi, cMax, (t - 0.82) / 0.18);
+  // Diverging thermal-pressure scale:
+  //   968 hPa (vivid red warm low) -> 1013 hPa (dark slate neutral) -> 1040 hPa (silver/frost-white cold high)
+  let t = clamp((hpa - 968.0) / 72.0, 0.0, 1.0);
+  let cDeepLow = vec3<f32>(1.00, 0.30, 0.20); //  968 hPa (deep cyclone low)
+  let cLow     = vec3<f32>(0.80, 0.17, 0.16); //  986 hPa (strong low)
+  let cTro     = vec3<f32>(0.48, 0.18, 0.19); // 1002 hPa (trough)
+  let cMid     = vec3<f32>(0.17, 0.20, 0.25); // 1013 hPa (neutral sea level)
+  let cRidge   = vec3<f32>(0.50, 0.58, 0.65); // 1022 hPa (cool silver ridge)
+  let cHi      = vec3<f32>(0.77, 0.84, 0.89); // 1031 hPa (frost silver high)
+  let cMax     = vec3<f32>(0.94, 0.97, 1.00); // 1040+ hPa (glacial white cold high)
+  if (t < 0.250) { return mix(cDeepLow, cLow, t / 0.250); }
+  if (t < 0.472) { return mix(cLow, cTro, (t - 0.250) / 0.222); }
+  if (t < 0.625) { return mix(cTro, cMid, (t - 0.472) / 0.153); }
+  if (t < 0.750) { return mix(cMid, cRidge, (t - 0.625) / 0.125); }
+  if (t < 0.875) { return mix(cRidge, cHi, (t - 0.750) / 0.125); }
+  return mix(cHi, cMax, (t - 0.875) / 0.125);
 }
 
 fn tempColor(tC: f32) -> vec3<f32> {
@@ -190,16 +195,22 @@ fn tempColor(tC: f32) -> vec3<f32> {
 }
 
 fn capeColor(cape: f32) -> vec3<f32> {
-  let t = clamp(cape / 2200.0, 0.0, 1.0);
-  let c0 = vec3<f32>(0.06, 0.09, 0.16);
-  let c1 = vec3<f32>(0.14, 0.42, 0.52);
-  let c2 = vec3<f32>(0.94, 0.82, 0.18);
-  let c3 = vec3<f32>(0.96, 0.34, 0.12);
-  let c4 = vec3<f32>(0.96, 0.18, 0.82);
-  if (t < 0.18) { return mix(c0, c1, t / 0.18); }
-  if (t < 0.45) { return mix(c1, c2, (t - 0.18) / 0.27); }
-  if (t < 0.75) { return mix(c2, c3, (t - 0.45) / 0.30); }
-  return mix(c3, c4, (t - 0.75) / 0.25);
+  // Perceptually monotonic thermal/Inferno-inspired scale (0 -> 4000+ J/kg)
+  // Avoids clipping at 2200 J/kg and keeps luminance increasing cleanly with CAPE.
+  let t = clamp(cape / 4000.0, 0.0, 1.0);
+  let c0 = vec3<f32>(0.08, 0.11, 0.17); //    0 J/kg (stable)
+  let c1 = vec3<f32>(0.13, 0.14, 0.38); //  200 J/kg (weak)
+  let c2 = vec3<f32>(0.44, 0.13, 0.46); //  600 J/kg (marginal)
+  let c3 = vec3<f32>(0.78, 0.20, 0.23); // 1200 J/kg (moderate)
+  let c4 = vec3<f32>(0.96, 0.46, 0.10); // 2000 J/kg (strong)
+  let c5 = vec3<f32>(1.00, 0.78, 0.18); // 3000 J/kg (very strong)
+  let c6 = vec3<f32>(1.00, 0.96, 0.78); // 4000+ J/kg (extreme)
+  if (t < 0.05) { return mix(c0, c1, t / 0.05); }
+  if (t < 0.15) { return mix(c1, c2, (t - 0.05) / 0.10); }
+  if (t < 0.30) { return mix(c2, c3, (t - 0.15) / 0.15); }
+  if (t < 0.50) { return mix(c3, c4, (t - 0.30) / 0.20); }
+  if (t < 0.75) { return mix(c4, c5, (t - 0.50) / 0.25); }
+  return mix(c5, c6, (t - 0.75) / 0.25);
 }
 
 fn precipColor(mmDay: f32) -> vec3<f32> {
@@ -321,15 +332,26 @@ fn fsPlanet(in: PlanetVSOut) -> @location(0) vec4<f32> {
     let wc = windColor(wind10Kt);
     baseCol = mix(wc * 0.94, mix(landCol, wc, 0.62) * 1.08, isLand);
   } else if (vizMode == 2u) {
-    // MSLP & Pressure Systems
+    // MSLP & Pressure Systems (subtle terrain relief tint on land without washing out red lows / silver highs)
     let pc = pressureColor(mslpHpa);
-    baseCol = mix(pc * 0.92, mix(landCol, pc, 0.58) * 1.10, isLand);
+    let landPc = pc * (0.90 + 0.12 * reliefShade);
+    baseCol = mix(pc * 0.94, mix(landCol * 0.85, landPc, 0.82), isLand);
   } else if (vizMode == 3u) {
-    // CAPE & Thunderstorms
+    // CAPE & Thunderstorms — continuous CAPE shading (0..4000+ J/kg) + subtle 1000 J/kg contours.
+    // Active storm contours (stormIdx) are rendered cleanly after lighting so they never
+    // desaturate the CAPE ramp into grey or darken at night.
+    let luma = dot(naturalCol, vec3<f32>(0.299, 0.587, 0.114));
+    let mapBase = mix(vec3<f32>(luma), naturalCol, 0.38) * mix(0.42, 0.56, isLand);
     let cc = capeColor(cape);
-    baseCol = mix(naturalCol * 0.34 + cc * 0.66, cc, clamp(cape / 600.0, 0.0, 0.90));
-    let pulse = 0.78 + 0.22 * sin(gu.animParams.y * 5.0 + rHat.x * 25.0 + rHat.y * 25.0);
-    baseCol = mix(baseCol, vec3<f32>(0.65, 0.97, 1.0) * pulse, smoothstep(0.32, 0.88, stormIdx) * 0.85);
+    let capeAlpha = smoothstep(40.0, 280.0, cape) * 0.92;
+    baseCol = mix(mapBase, cc, capeAlpha);
+
+    // Subtle quantitative 1000 J/kg CAPE iso-contours (1000, 2000, 3000, 4000+ J/kg)
+    let scaledCape = cape / 1000.0;
+    let distCape = abs(fract(scaledCape + 0.5) - 0.5);
+    let fwCape = max(0.002, fwidth(scaledCape));
+    let capeLine = (1.0 - smoothstep(fwCape * 0.55, fwCape * 1.45, distCape)) * smoothstep(820.0, 960.0, cape);
+    baseCol = mix(baseCol, vec3<f32>(0.05, 0.03, 0.09), capeLine * 0.34);
   } else if (vizMode == 4u) {
     // Precipitation / ITCZ Rainband
     let pc = precipColor(precipMmDay);
@@ -377,21 +399,55 @@ fn fsPlanet(in: PlanetVSOut) -> @location(0) vec4<f32> {
     baseCol = baseCol * headLight;
   }
 
-  // Cloud layer (vivid ITCZ band & mid-latitude comma fronts)
+  // Cloud layer — perceptually graded from faint translucent wisps (10-35% partly cloudy)
+  // through broken decks (40-70% mostly cloudy) to dense bright storm overcast (75-100%).
   if (showClouds && (vizMode == 0u || vizMode == 1u)) {
-    let cVis = smoothstep(0.18, 0.88, cloudFrac);
-    let cloudShade = select(0.94, mix(0.34, 0.98, smoothstep(-0.15, 0.28, sunDot)), showDayNight);
-    let cCol = vec3<f32>(0.93, 0.96, 1.0) * cloudShade;
-    let alpha = select(cVis * 0.34, cVis * 0.72, vizMode == 0u);
+    let cNorm = clamp((cloudFrac - 0.03) / 0.97, 0.0, 1.0);
+    let cCurve = 0.50 * cNorm + 0.50 * cNorm * cNorm;
+    let thickBoost = smoothstep(1.0, 18.0, precipMmDay);
+
+    let cloudShade = select(0.95, mix(0.30, 1.00, smoothstep(-0.15, 0.28, sunDot)), showDayNight);
+    // Thin partly-cloudy veils read as cool translucent sky-mist; thick overcast & rain shields read bright white
+    let thinCol = vec3<f32>(0.78, 0.88, 0.98);
+    let thickCol = vec3<f32>(0.98, 0.99, 1.00);
+    let cTint = mix(thinCol, thickCol, clamp(cNorm * 0.78 + thickBoost * 0.35, 0.0, 1.0));
+    let cCol = cTint * cloudShade;
+
+    let alphaFull = clamp(cCurve * 0.85 + thickBoost * cNorm * 0.10, 0.0, 0.94);
+    let alpha = select(alphaFull * 0.46, alphaFull, vizMode == 0u);
     baseCol = mix(baseCol, cCol, alpha);
   }
 
-  // Convective thunderstorm glow in Composite mode
+  // Active thunderstorm boundaries in CAPE & Storms mode (strictly physical stormIdx, no synthetic wave)
+  if (vizMode == 3u) {
+    let fwS = max(0.006, fwidth(stormIdx));
+
+    // Tier 1: Active Thunderstorm Zone (stormIdx >= 35%) — electric cyan contour + subtle inward rim
+    let px35 = (stormIdx - 0.35) / fwS;
+    let casing35 = smoothstep(-2.6, -1.0, px35) * (1.0 - smoothstep(-0.2, 0.7, px35));
+    let line35 = 1.0 - smoothstep(0.45, 1.35, abs(px35));
+    let rim35 = smoothstep(0.0, 0.8, px35) * (1.0 - smoothstep(0.8, 5.2, px35));
+    baseCol = mix(baseCol, vec3<f32>(0.02, 0.05, 0.10), casing35 * 0.55);
+    baseCol = mix(baseCol, vec3<f32>(0.08, 0.84, 0.98), rim35 * 0.22);
+    baseCol = mix(baseCol, vec3<f32>(0.10, 0.88, 1.00), line35 * 0.92);
+
+    // Tier 2: Severe Thunderstorm Core (stormIdx >= 65%) — bold bright cyan contour + dark halo
+    let px65 = (stormIdx - 0.65) / fwS;
+    let casing65 = 1.0 - smoothstep(1.0, 2.5, abs(px65));
+    let line65 = 1.0 - smoothstep(0.55, 1.45, abs(px65));
+    let rim65 = smoothstep(0.0, 0.9, px65) * (1.0 - smoothstep(0.9, 4.2, px65));
+    baseCol = mix(baseCol, vec3<f32>(0.02, 0.06, 0.12), casing65 * 0.62);
+    baseCol = mix(baseCol, vec3<f32>(0.42, 0.98, 1.00), rim65 * 0.26);
+    baseCol = mix(baseCol, vec3<f32>(0.50, 0.99, 1.00), line65 * 0.96);
+  }
+
+  // Convective thunderstorm highlight in Composite mode (steady physical intensity, no synthetic wave)
   if (showStormGlow && vizMode == 0u && stormIdx > 0.28) {
     let glow = smoothstep(0.28, 0.85, stormIdx);
-    let pulse = 0.75 + 0.25 * sin(gu.animParams.y * 6.0 + rHat.x * 40.0 + rHat.z * 40.0);
-    let stormCol = mix(vec3<f32>(1.0, 0.62, 0.14), vec3<f32>(0.98, 0.25, 0.88), glow);
-    baseCol = mix(baseCol, stormCol * pulse, glow * 0.62);
+    let core = smoothstep(0.62, 0.92, stormIdx);
+    var stormCol = mix(vec3<f32>(1.0, 0.58, 0.14), vec3<f32>(0.98, 0.24, 0.78), glow);
+    stormCol = mix(stormCol, vec3<f32>(1.0, 0.94, 0.98), core * 0.45);
+    baseCol = mix(baseCol, stormCol, glow * 0.62);
   }
 
   // Screen-space anti-aliased 4 hPa MSLP isobar contours
@@ -403,8 +459,15 @@ fn fsPlanet(in: PlanetVSOut) -> @location(0) vec4<f32> {
     let lineMask = 1.0 - smoothstep(fwP * 0.55, fwP * 1.45, distLine);
     // Highlight 1000 hPa and 1012 hPa slightly brighter
     let isMajor = 1.0 - smoothstep(0.0, 0.15, abs(fract(mslpHpa / 12.0 + 0.5) - 0.5));
-    let isoAlpha = select(0.38, 0.78, vizMode == 2u) * (0.75 + 0.25 * isMajor);
-    let isoCol = select(vec3<f32>(0.90, 0.95, 1.0), vec3<f32>(1.0, 0.98, 0.82), isMajor > 0.5);
+    let isoAlpha = select(0.38, 0.80, vizMode == 2u) * (0.75 + 0.25 * isMajor);
+    let lightIso = select(vec3<f32>(0.90, 0.95, 1.0), vec3<f32>(1.0, 0.98, 0.82), isMajor > 0.5);
+    var isoCol = lightIso;
+    if (vizMode == 2u) {
+      // Switch to crisp dark charcoal-navy ink over bright silver/white high-pressure ridges (>= 1020 hPa)
+      // Midpoint at 1018 hPa sits cleanly between the 1016 and 1020 hPa contour lines.
+      let darkIso = select(vec3<f32>(0.10, 0.15, 0.24), vec3<f32>(0.03, 0.06, 0.12), isMajor > 0.5);
+      isoCol = mix(lightIso, darkIso, smoothstep(1017.0, 1019.0, mslpHpa));
+    }
     baseCol = mix(baseCol, isoCol, lineMask * isoAlpha);
   }
 

@@ -1417,22 +1417,41 @@ export class NwpCpuSolver {
         zHalf += dZ;
       }
 
-      // Diagnostic layer clouds (stratiform RH + ascent + decaying convective anvil memory)
+      // Diagnostic layer clouds (smooth subgrid RH curve + synoptic ascent/subsidence modulation
+      // + decaying convective anvil memory)
       for (let k = 0; k < NUM_LEVELS; k++) {
-        const qs = saturationSpecificHumidity(T[k], pMid[k]);
-        const rh = q[k] / Math.max(1e-6, qs);
-        const omegaK = s3[(c * NUM_LEVELS + k) * STATE3D_FLOATS + 6];
-        const rhCrit = k >= 9 ? 0.88 : k === 8 ? 0.85 : 0.82;
-        const rhCloud = Math.max(0.0, Math.min(1.0, (rh - rhCrit) / (1.0 - rhCrit)));
-        const liftBoost = omegaK < -0.025 ? Math.min(0.35, (-omegaK - 0.025) * 2.4) : 0.0;
         let cf = 0.0;
         if (k >= 2) {
-          cf = Math.min(1.0, rhCloud * rhCloud + liftBoost * rhCloud);
-          if (k >= 9 && omegaK >= -0.025) {
-            cf *= 0.65;
+          const qs = saturationSpecificHumidity(T[k], pMid[k]);
+          const rh = q[k] / Math.max(1e-6, qs);
+          const omegaK = s3[(c * NUM_LEVELS + k) * STATE3D_FLOATS + 6];
+
+          let rhCrit = 0.70;
+          if (k >= 5 && k <= 8) {
+            rhCrit = 0.76;
+          } else if (k >= 9 && k <= 10) {
+            rhCrit = 0.82;
+          } else if (k === 11) {
+            rhCrit = 0.94;
           }
+
+          const rhCloud = Math.max(0.0, Math.min(1.0, (rh - rhCrit) / (1.0 - rhCrit)));
+          const baseCf = rhCloud * Math.sqrt(rhCloud);
+
           if (k <= 4) {
-            cf = Math.max(cf, 0.68 * prevCloud[k]);
+            // Upper-tropospheric cirrus: gentler omega scaling + decaying deep convective anvil memory
+            const liftH = Math.max(0.0, Math.min(1.0, (-omegaK + 0.015) / 0.045));
+            const sLiftH = liftH * liftH * (3.0 - 2.0 * liftH);
+            const dynH = 0.28 + 0.72 * sLiftH;
+            cf = Math.min(1.0, baseCf * dynH);
+            cf = Math.max(cf, 0.60 * prevCloud[k]);
+          } else {
+            // Mid/low stratiform & shallow cumulus: smooth ascent/subsidence modulation
+            const liftM = Math.max(0.0, Math.min(1.0, (-omegaK + 0.035) / 0.095));
+            const sLiftM = liftM * liftM * (3.0 - 2.0 * liftM);
+            const dynFloor = k >= 9 ? 0.07 : 0.03;
+            const dynM = dynFloor + (1.0 - dynFloor) * sLiftM;
+            cf = Math.min(1.0, baseCf * dynM);
           }
         }
         cloudLvl[k] = cf;
@@ -1469,7 +1488,7 @@ export class NwpCpuSolver {
       // --- 2. Interactive 2-Stream Gray SW & Layer-by-Layer Water-Vapor + Cloud LW Radiation ---
       const cloudSwEff =
         1.0 - (1.0 - 0.90 * cloudLow) * (1.0 - 0.78 * cloudMid) * (1.0 - 0.52 * cloudHigh);
-      const atmReflect = 0.08 + 0.27 * cloudSwEff;
+      const atmReflect = 0.08 + 0.37 * cloudSwEff;
       const swTop = sToa * (1.0 - atmReflect);
       const tauSw0 = 0.22;
       let swPrev = swTop;
@@ -1833,7 +1852,7 @@ export class NwpCpuSolver {
       }
 
       // Update layer clouds with active deep convective tower / anvil cloud
-      const convCloud = Math.max(0.0, Math.min(0.95, (precipConv * 86400.0 - 2.0) / 24.0));
+      const convCloud = Math.max(0.0, Math.min(0.95, (precipConv * 86400.0 - 1.5) / 22.0));
       if (didDeep && convCloud > 0.0) {
         const kAnvilBot = Math.min(5, lnbEnt + 2);
         for (let k = lnbEnt; k <= 9; k++) {
