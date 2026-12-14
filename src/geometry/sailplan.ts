@@ -53,10 +53,18 @@ export interface SailTrimState {
   reefFrac: number;
   /** Direction of parametric sail camber belly (+1 = port, -1 = starboard); unused by cloth FSI (emerges physically!) */
   camberSign: number;
+  /** Optional Boom Vang / Kicker tension [0 = loose/max twist, 1 = hard on/flat leech] (default 0.72) */
+  vangFrac?: number;
+  /** Optional Jib / Genoa fairlead car fore-aft position [-1 = aft/open twist, 0 = mid, +1 = forward/tight leech] (default 0) */
+  jibCarFrac?: number;
   /** Optional per-group trim angles (deg) for arbitrary user-defined trim channels (A18 generalization) */
   groupAnglesDeg?: Record<string, number>;
   /** Optional per-group reefing overrides [0..0.7] */
   groupReefFrac?: Record<string, number>;
+  /** Optional per-group boom vang / kicker tension [0..1] for boomed sheet channels */
+  groupVangFrac?: Record<string, number>;
+  /** Optional per-group jib fairlead car fore-aft position [-1..+1] for headsail channels */
+  groupJibCarFrac?: Record<string, number>;
 }
 
 export function defaultSailTrim(): SailTrimState {
@@ -66,6 +74,8 @@ export function defaultSailTrim(): SailTrimState {
     jibSheetDeg: 22,
     reefFrac: 0,
     camberSign: 1,
+    vangFrac: 0.75,
+    jibCarFrac: 0,
   };
 }
 
@@ -138,6 +148,8 @@ export interface SailSpec {
       /** If true, enforces bilateral rigid spar length (boom / gaff) instead of unilateral rope */
       bilateral?: boolean;
       compliance?: number;
+      /** Optional boom-span attachment fraction [0..1] for realistic visual rendering (e.g. boom vang/kicker at ~0.34) */
+      visualBoomFrac?: number;
     }>;
   };
 }
@@ -187,6 +199,8 @@ export interface SailClothCable {
   restLen: number;
   bilateral: boolean;
   compliance: number;
+  /** Optional boom-span attachment fraction [0..1] for visual rendering (e.g. boom vang/kicker at ~0.34) */
+  visualBoomFrac?: number;
 }
 
 export interface SailClothSpanTrack {
@@ -302,6 +316,113 @@ export function rotAroundAxisZ(p: Vec3, pivotX: number, pivotY: number, angleRad
   const c = Math.cos(angleRad);
   const s = Math.sin(angleRad);
   return vec3(pivotX + dx * c - dy * s, pivotY + dx * s + dy * c, p.z);
+}
+
+/**
+ * Rodrigues' rotation of point `p` around an arbitrary 3D axis passing through `origin`
+ * with unit direction `unitAxis`. Preserves distances to EVERY point along a slanted forestay
+ * or raked mast (`tack -> head`), eliminating slanted-luff leech over-stretch!
+ */
+export function rotAroundAxis3D(p: Vec3, origin: Vec3, unitAxis: Vec3, angleRad: number): Vec3 {
+  const vx = p.x - origin.x;
+  const vy = p.y - origin.y;
+  const vz = p.z - origin.z;
+  const ax = unitAxis.x;
+  const ay = unitAxis.y;
+  const az = unitAxis.z;
+  const c = Math.cos(angleRad);
+  const s = Math.sin(angleRad);
+  const dot = ax * vx + ay * vy + az * vz;
+  const cx = ay * vz - az * vy;
+  const cy = az * vx - ax * vz;
+  const cz = ax * vy - ay * vx;
+  const omc = 1 - c;
+  return vec3(
+    origin.x + vx * c + cx * s + ax * dot * omc,
+    origin.y + vy * c + cy * s + ay * dot * omc,
+    origin.z + vz * c + cz * s + az * dot * omc,
+  );
+}
+
+/**
+ * Convert a desired horizontal clew azimuth `targetAzimuthRad` (negative = Port +Y, positive = Stbd -Y)
+ * into the exact isometric 3D rotation angle around a slanted luff axis `(tack -> head)`.
+ * For a vertical mast (`luffAxis = +Z`), returns `targetAzimuthRad` identically.
+ */
+export function luffRotAngleForAzimuth(
+  vClew: Vec3,
+  luffAxis: Vec3,
+  targetAzimuthRad: number,
+): number {
+  const sign = targetAzimuthRad < 0 ? -1 : 1;
+  const alpha = Math.min(Math.PI * 0.49, Math.abs(targetAzimuthRad));
+  if (alpha < 1e-6) return 0;
+
+  const dot = v3Dot(vClew, luffAxis);
+  const vParX = luffAxis.x * dot;
+  const vPerpX = vClew.x - vParX;
+  const vPerpY = vClew.y - luffAxis.y * dot;
+  const vPerpZ = vClew.z - luffAxis.z * dot;
+  const rPerp = Math.hypot(vPerpX, vPerpY, vPerpZ);
+  if (rPerp < 1e-5) return targetAzimuthRad;
+
+  const P = -vParX;
+  const Q = -vPerpX;
+  const sinA = Math.sin(alpha);
+  const cosA = Math.cos(alpha);
+  const A = rPerp * cosA;
+  const B = Q * sinA;
+  const R = Math.hypot(A, B);
+  if (R < 1e-6) return targetAzimuthRad;
+
+  const delta = Math.atan2(B, A);
+  const ratio = Math.max(-0.995, Math.min(0.995, (P * sinA) / R));
+  const phi = Math.min(Math.PI * 0.82, Math.max(0, delta + Math.asin(ratio)));
+  return sign * phi;
+}
+
+/**
+ * Build a physically symmetric Boom Vang / Kicker unilateral cable anchored at the mast base
+ * strictly along the luff axis below the gooseneck (`tack`). Because the anchor lies on the boom's
+ * rotation axis, its length depends ONLY on boom elevation (leech tension / twist) and works
+ * identically at every sheet angle (0..80 deg) and across tacks & gybes!
+ */
+export function computeBoomVangCable(
+  tack: Vec3,
+  clewReef: Vec3,
+  luffAxis: Vec3,
+  deckZ: number,
+  vangFrac: number,
+): {
+  corner: 'leechFoot';
+  anchor: Vec3;
+  restLen: number;
+  bilateral: false;
+  compliance: number;
+  visualBoomFrac: number;
+} {
+  const v = Math.max(0, Math.min(1, vangFrac));
+  const hVang = Math.max(0.65, tack.z - deckZ);
+  const anchor = v3Sub(tack, v3Scale(luffAxis, hVang));
+  const boomVec0 = v3Sub(clewReef, tack);
+  const bUp = v3Dot(boomVec0, luffAxis);
+  const bAft = Math.max(0.3, v3Len(v3Sub(boomVec0, v3Scale(luffAxis, bUp))));
+
+  // 0% (loose) -> allows +11 deg boom rise (generous twist); 100% (hard on) -> pulls boom -2.4 deg down (drum-tight leech!)
+  const maxBoomRiseDeg = 11.0 * (1 - v) - 2.4 * v;
+  const riseRad = (maxBoomRiseDeg * Math.PI) / 180;
+  const bUpNew = bUp * Math.cos(riseRad) + bAft * Math.sin(riseRad);
+  const bAftNew = Math.max(0.2, bAft * Math.cos(riseRad) - bUp * Math.sin(riseRad));
+  const restLen = Math.max(0.5, Math.hypot(bAftNew, bUpNew + hVang));
+
+  return {
+    corner: 'leechFoot',
+    anchor,
+    restLen,
+    bilateral: false,
+    compliance: 1.0e-6,
+    visualBoomFrac: 0.34,
+  };
 }
 
 /**
@@ -462,22 +583,26 @@ function makeForeAftSailSpec(opts: {
     battenFracs: opts.battenFracs,
     evalCorners: (trim) => {
       const sheetDeg = opts.useJibSheet ? trim.jibSheetDeg : trim.mainSheetDeg;
-      // dx = clew.x - pivotX < 0; rotating by theta = -sheetRad swings clew to PORT (+Y) when sheetDeg > 0!
+      // dx = clew.x - tack.x < 0; rotating by theta = -sheetRad around luffAxis swings clew to PORT (+Y) when sheetDeg > 0!
       const theta = -(sheetDeg * Math.PI) / 180;
       const reefScale = 1 - 0.62 * trim.reefFrac;
 
       const headPos = v3Lerp(opts.tack, opts.head, reefScale);
       const clewReef = v3Lerp(opts.tack, opts.clewBase, 0.25 + 0.75 * reefScale);
-      const clewRot = rotAroundZ(clewReef, opts.pivotX, theta);
+      const luffAxis = v3Normalize(v3Sub(headPos, opts.tack));
+      const vClew = v3Sub(clewReef, opts.tack);
+      const phi = luffRotAngleForAzimuth(vClew, luffAxis, theta);
+      const clewRot = rotAroundAxis3D(clewReef, opts.tack, luffAxis, phi);
 
       let peakRot: Vec3;
       if (opts.peakBase) {
         const peakReef = v3Lerp(opts.tack, opts.peakBase, reefScale);
-        const twistTheta = theta + Math.sign(theta || 1) * (-opts.twistRad);
-        peakRot = rotAroundZ(peakReef, opts.pivotX, twistTheta);
+        const thetaSign = Math.abs(theta) > 1e-6 ? Math.sign(theta) : (trim.camberSign >= 0 ? -1 : 1);
+        const twistPhi = phi + thetaSign * opts.twistRad;
+        peakRot = rotAroundAxis3D(peakReef, opts.tack, luffAxis, twistPhi);
       } else {
-        const hbVec = v3Scale(v3Sub(clewRot, opts.tack), 0.06);
-        peakRot = v3Add(headPos, vec3(hbVec.x, hbVec.y, 0));
+        const peakBase = v3Add(headPos, vec3((clewReef.x - opts.tack.x) * 0.06, 0, 0));
+        peakRot = rotAroundAxis3D(peakBase, opts.tack, luffAxis, phi);
       }
 
       return {
@@ -492,8 +617,11 @@ function makeForeAftSailSpec(opts: {
       const reefScale = 1 - 0.62 * trim.reefFrac;
       const headPos = v3Lerp(opts.tack, opts.head, reefScale);
       const clewReef = v3Lerp(opts.tack, opts.clewBase, 0.25 + 0.75 * reefScale);
+      const luffAxis = v3Normalize(v3Sub(headPos, opts.tack));
+      const vClew = v3Sub(clewReef, opts.tack);
       const theta = -(sheetDeg * Math.PI) / 180;
-      const targetClew = rotAroundZ(clewReef, opts.pivotX, theta);
+      const phi = luffRotAngleForAzimuth(vClew, luffAxis, theta);
+      const targetClew = rotAroundAxis3D(clewReef, opts.tack, luffAxis, phi);
 
       const cables: Array<{
         corner: 'luffFoot' | 'leechFoot' | 'leechHead' | 'luffHead';
@@ -501,6 +629,7 @@ function makeForeAftSailSpec(opts: {
         restLen: number;
         bilateral?: boolean;
         compliance?: number;
+        visualBoomFrac?: number;
       }> = [];
 
       if (opts.kind === 'main' || opts.kind === 'gaff') {
@@ -514,9 +643,11 @@ function makeForeAftSailSpec(opts: {
           compliance: 2e-7,
         });
 
-        // Topping lift from masthead to boom clew (prevents downward mainsheet & gravity from dropping boom onto deck!)
+        // Topping lift from masthead to boom clew (prevents gravity from dropping boom onto deck,
+        // with enough sailing slack on Bermudan mains so hard boom vang never fights the topping lift!)
         const topLiftAnchor = vec3(opts.head.x, 0, Math.max(opts.head.z, (opts.peakBase?.z ?? opts.head.z) + 1.5));
-        const topLiftLen = v3Len(v3Sub(clewReef, topLiftAnchor)) + 0.08;
+        const topLiftSlack = opts.kind === 'main' ? Math.max(0.32, boomLen * 0.065) : 0.08;
+        const topLiftLen = v3Len(v3Sub(clewReef, topLiftAnchor)) + topLiftSlack;
         cables.push({
           corner: 'leechFoot',
           anchor: topLiftAnchor,
@@ -539,6 +670,12 @@ function makeForeAftSailSpec(opts: {
           bilateral: false,
           compliance: 1.2e-6,
         });
+
+        if (opts.kind === 'main') {
+          // Physical Boom Vang / Kicker pulling the boom down from mast base to tighten mainsail leech & control twist!
+          const vangFrac = trim.vangFrac ?? 0.75;
+          cables.push(computeBoomVangCable(opts.tack, clewReef, luffAxis, travZ, vangFrac));
+        }
 
         if (opts.kind === 'gaff' && opts.peakBase) {
           const peakReef = v3Lerp(opts.tack, opts.peakBase, reefScale);
@@ -563,9 +700,9 @@ function makeForeAftSailSpec(opts: {
           });
           // Unilateral gaff vang / peak-sheet allowing authentic OPEN upper-leech twist
           // (strictly smooth & symmetric around 0° — zero sign-flip discontinuity!)
-          const easeRad = Math.abs(theta);
+          const easeRad = Math.abs(phi);
           const gaffEaseRad = Math.min(Math.PI * 0.48, easeRad + opts.twistRad);
-          const targetPeak = rotAroundZ(peakReef, opts.pivotX, -gaffEaseRad);
+          const targetPeak = rotAroundAxis3D(peakReef, opts.tack, luffAxis, -gaffEaseRad);
           const vangAnchor = vec3(travX - 0.3, 0, travZ);
           const vangLen = Math.max(0.5, v3Len(v3Sub(targetPeak, vangAnchor)));
           cables.push({
@@ -577,24 +714,36 @@ function makeForeAftSailSpec(opts: {
           });
         }
       } else {
-        // Jib / Genoa / Staysail: dual port & starboard inboard deck fairlead sheets!
-        // Active leeward sheet has exact strictly-monotonic length to targetClew; lazy windward sheet
-        // is cast off slack so the sail blows cleanly to leeward without ever snagging.
-        const leadX = opts.sheetAnchorX ?? clewReef.x - 1.2;
+        // Jib / Genoa / Staysail: dual port & starboard inboard deck fairlead sheets with fore-aft fairlead car!
+        // Active leeward sheet has exact isometric length to targetClew along the forestay cone; lazy windward
+        // sheet is cast off slack so the sail blows cleanly to leeward without ever snagging.
+        const footLen = Math.max(0.5, v3Len(vClew));
+        const car = Math.max(-1, Math.min(1, trim.jibCarFrac ?? 0));
+        const carShift = car * Math.max(0.5, Math.min(1.25, footLen * 0.16));
+        const baseLeadX = opts.sheetAnchorX ?? clewReef.x - 1.2;
+        const leadX = Math.min(clewReef.x + 0.15, baseLeadX + carShift);
         const leadY = opts.sheetAnchorY ?? 0.95;
         const leadZ = opts.sheetAnchorZ ?? Math.max(0.8, opts.tack.z - 0.6);
         const portLead = vec3(leadX, leadY, leadZ);
         const stbdLead = vec3(leadX, -leadY, leadZ);
 
-        const activeOnPort = sheetDeg >= 0;
+        const activeOnPort = Math.abs(sheetDeg) > 1e-4 ? sheetDeg > 0 : trim.camberSign >= 0;
         const activeLead = activeOnPort ? portLead : stbdLead;
-        // Clamp target angle to at least the fairlead track angle so hauling tighter NEVER lengthens the sheet!
-        const footLen = Math.max(0.5, Math.abs(clewReef.x - opts.pivotX));
-        const minLeadRad = Math.asin(Math.min(0.92, leadY / footLen));
-        const effEaseRad = Math.max(Math.abs(theta), minLeadRad);
-        const effTheta = activeOnPort ? -effEaseRad : effEaseRad;
-        const activeTargetClew = rotAroundZ(clewReef, opts.pivotX, effTheta);
-        const activeLen = Math.max(0.4, v3Len(v3Sub(activeTargetClew, activeLead)));
+        // Clamp rotation to at least the fairlead track angle around the slanted forestay so hauling tighter NEVER lengthens the sheet!
+        const vPerp = v3Sub(vClew, v3Scale(luffAxis, v3Dot(vClew, luffAxis)));
+        const rPerp = Math.max(0.5, v3Len(vPerp));
+        const minLeadPhi = Math.asin(Math.min(0.92, leadY / rPerp));
+        const effPhiMag = Math.max(Math.abs(phi), minLeadPhi);
+        const effPhi = activeOnPort ? -effPhiMag : effPhiMag;
+        const activeTargetClew = rotAroundAxis3D(clewReef, opts.tack, luffAxis, effPhi);
+        // Forward fairlead car pulls clew more steeply down (tighter leech, less twist); aft car allows slight lift (open twist)
+        const dzCar = -car * Math.min(0.26, footLen * 0.032);
+        const tunedTargetClew = vec3(
+          activeTargetClew.x,
+          activeTargetClew.y,
+          Math.max(leadZ + 0.32, activeTargetClew.z + dzCar),
+        );
+        const activeLen = Math.max(0.4, v3Len(v3Sub(tunedTargetClew, activeLead)));
         const lazyLen = activeLen + 3.2 * leadY + 3.0;
 
         cables.push(
@@ -983,7 +1132,28 @@ function evalDesignedCamberedPoint(
   v: number,
 ): Vec3 {
   const pLuff = v3Lerp(corners.luffFoot, corners.luffHead, v);
-  const pLeech = v3Lerp(corners.leechFoot, corners.leechHead, v);
+  let pLeech = v3Lerp(corners.leechFoot, corners.leechHead, v);
+  let localBelly = bellyDir;
+
+  // Apply designed upper-span aerodynamic twist around the luff axis for luff-pinned sails without
+  // an articulated peak spar (gaff/sprit/junk twist their peak/yard spar in evalCorners; square/spinnaker have no luff twist).
+  if (
+    sail.twistRad > 1e-4 &&
+    v > 1e-4 &&
+    (sail.kind === 'main' || sail.kind === 'jib' || sail.kind === 'lateen')
+  ) {
+    const luffVec = v3Sub(corners.luffHead, corners.luffFoot);
+    const luffLen = v3Len(luffVec);
+    if (luffLen > 1e-4) {
+      const luffAxis = v3Scale(luffVec, 1 / luffLen);
+      const chordVec = v3Sub(pLeech, pLuff);
+      const twistSign = v3Dot(v3Cross(luffAxis, chordVec), bellyDir) >= 0 ? 1 : -1;
+      const twistAng = twistSign * sail.twistRad * Math.pow(v, 1.5);
+      pLeech = rotAroundAxis3D(pLeech, pLuff, luffAxis, twistAng);
+      localBelly = v3Sub(rotAroundAxis3D(v3Add(pLuff, bellyDir), pLuff, luffAxis, twistAng), pLuff);
+    }
+  }
+
   const localChord = v3Len(v3Sub(pLeech, pLuff));
   const spanEnv = Math.sin(Math.PI * (0.12 + 0.76 * v));
 
@@ -998,7 +1168,7 @@ function evalDesignedCamberedPoint(
   }
   const offset = localChord * sail.camberRatio * camberShape * spanEnv;
   const pBase = v3Lerp(pLuff, pLeech, u);
-  return v3Add(pBase, v3Scale(bellyDir, offset));
+  return v3Add(pBase, v3Scale(localBelly, offset));
 }
 
 /**
@@ -1348,17 +1518,20 @@ export function buildSailMesh(
       rawDistBuckets[color].push({ i0, i1, restLen: len, compliance, unilateral, color });
     };
 
-    // 4a. Perimeter boltropes (stiff tension-only wire/hemp edges along luff, leech, foot, head)
+    // 4a. Perimeter boltropes (stiff tension-only wire/hemp edges along luff, leech, foot, head;
+    //     triangular Bermudan main/jib head edge behaves as a rigid composite headboard plate)
     const boltropeComp = 1.2e-6;
+    const leechComp = 7.5e-7;
+    const hasHeadboard = sail.kind === 'main' || sail.kind === 'jib';
     for (let iu = 0; iu < cNu; iu++) {
-      // Foot boltrope (iv = 0) & Head boltrope (iv = cNv)
+      // Foot boltrope (iv = 0) & Head boltrope / headboard (iv = cNv)
       addDist(vAt(iu, 0), vAt(iu + 1, 0), boltropeComp, 1, iu & 1);
-      addDist(vAt(iu, cNv), vAt(iu + 1, cNv), boltropeComp, 1, iu & 1);
+      addDist(vAt(iu, cNv), vAt(iu + 1, cNv), boltropeComp, hasHeadboard ? 0 : 1, iu & 1);
     }
     for (let iv = 0; iv < cNv; iv++) {
-      // Luff boltrope (iu = 0) & Leech boltrope (iu = cNu)
+      // Luff boltrope (iu = 0) & taut Leech boltrope / leech cord (iu = cNu)
       addDist(vAt(0, iv), vAt(0, iv + 1), boltropeComp, 1, 2 + (iv & 1));
-      addDist(vAt(cNu, iv), vAt(cNu, iv + 1), boltropeComp, 1, 2 + (iv & 1));
+      addDist(vAt(cNu, iv), vAt(cNu, iv + 1), leechComp, 1, 2 + (iv & 1));
     }
 
     // 4b. 2-hop bending & batten constraints (stride-2 edges partitioned cleanly into 4 disjoint colors!)
@@ -1367,9 +1540,10 @@ export function buildSailMesh(
     // Partitioning by `(iu >> 1) & 1`: even pairs (0,2),(1,3),(4,6),(5,7)... have ZERO shared vertices!
     for (let iv = 0; iv <= cNv; iv++) {
       const isBatten = battenRows.has(iv);
-      // Stiff fiberglass/wood battens keep airfoil arch; regular canvas bends softly so it wrinkles naturally
-      const bendComp = isBatten ? 3.0e-5 : 1.6e-3;
-      const uni = isBatten ? 0 : 1; // Battens resist both inward & outward bending; canvas resists over-creasing softly
+      const isHeadboard = hasHeadboard && iv === cNv;
+      // Stiff fiberglass/wood battens & composite headboards keep airfoil arch; regular canvas wrinkles softly
+      const bendComp = isHeadboard ? 2.0e-5 : isBatten ? 3.0e-5 : 1.6e-3;
+      const uni = isBatten || isHeadboard ? 0 : 1;
       for (let iu = 0; iu + 2 <= cNu; iu++) {
         addDist(vAt(iu, iv), vAt(iu + 2, iv), bendComp, uni, (iu >> 1) & 1);
       }
@@ -1457,7 +1631,7 @@ export function buildSailMesh(
         for (let iv = 0; iv < cNv; iv++) {
           const iLeech = vAt(cNu, iv);
           if (isPinnedArr[iLeech]) continue;
-          const dLen = v3Len(v3Sub(pAt(iLeech), pAt(iHead))) * 1.006;
+          const dLen = v3Len(v3Sub(pAt(iLeech), pAt(iHead))) * 1.002;
           if (dLen > 1e-4) {
             rawDistBuckets[5].push({ i0: iHead, i1: iLeech, restLen: dLen, compliance: lraComp, unilateral: 1, color: 5 });
           }
@@ -1484,6 +1658,7 @@ export function buildSailMesh(
           restLen: c.restLen,
           bilateral: !!c.bilateral,
           compliance: c.compliance ?? 2e-6,
+          visualBoomFrac: c.visualBoomFrac,
         });
       }
     }
@@ -1702,6 +1877,10 @@ export function computeAutoSailTrim(
   const yardBraceDeg = (awaRad >= 0 ? 1 : -1) * braceMag;
 
   const camberSign = leeSign;
+  // Boom Vang / Kicker schedule: firm close-hauled (88%), moderate reaching (72%), controlled downwind (52%)
+  const vangFrac = Math.max(0.50, Math.min(0.88, 0.88 - Math.max(0, absAwaDeg - 45) * 0.0038));
+  // Jib fairlead car schedule: slightly forward close-hauled (+35% for crisp leech), neutral beam reach (0%), slightly aft downwind (-30%)
+  const jibCarFrac = Math.max(-0.35, Math.min(0.35, 0.35 - Math.max(0, absAwaDeg - 45) * 0.0078));
   void rigStyle;
 
   return {
@@ -1710,5 +1889,7 @@ export function computeAutoSailTrim(
     jibSheetDeg: leeSign * jibMag,
     reefFrac: currentReefFrac,
     camberSign,
+    vangFrac,
+    jibCarFrac,
   };
 }

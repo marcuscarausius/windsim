@@ -18,7 +18,7 @@ npm run dev     # Start Vite dev server:
                 #   Sailboat sim:     http://localhost:5173/index.html
                 #   Shipyard builder: http://localhost:5173/designer.html
                 #   Global NWP:       http://localhost:5173/weather.html
-npm test        # Run all 10 Vitest suites (39 tests: 29 sailing + 5 designer + 5 NWP)
+npm test        # Run all 10 Vitest suites (41 tests: 29 sailing + 7 designer + 5 NWP)
 npm run build   # Strict tsc --noEmit + multi-page Vite production build
 npm run deploy  # Build dist/ and publish to GitHub Pages (gh-pages branch)
 ```
@@ -57,11 +57,12 @@ Read **[ARCHITECTURE.md](./ARCHITECTURE.md)** (Sailboat), **[SHIP_DESIGNER.md](.
 1. **Guaranteed Watertight Non-Intersecting Parts:** Every hull family (`classic`, `wigley`, `hardChine`) must keep non-zero stem/stern thickness (`>= 0.018 m`), reuse `loftClosedRings()` mirrored diagonals, place multihull crossbeams strictly outside hull skins, and mount detached keels/spade rudders at `minBottomZ - 0.04 m` so Morino BEM never gets an interior panel centroid.
 2. **GPU Race-Free LRA Tethers:** In `buildSailMesh()`, distance colors `4` and `5` must always put a strictly pinned vertex (`invMass == 0`) at `i0` and never repeat the same free vertex `i1` within the same color.
 3. **Adaptive GPU Budget Compliance:** Any blueprint compiled by `hullBuilder.ts` + `rigBuilder.ts` must stay within `4096` hull tris, `256` UVLM panels, `1280` cloth verts, `384` wake rings, `16384` packed cloth `vec4`s, and `<= 32` rig capsules.
+4. **Isometric 3D Luff Rotation & `0°` Tack Continuity:** Fore-and-aft sails (`main`, `jib`, `spinnaker`, `gaff`, `sprit`) must rotate corners and rigging targets around the true 3D luff axis (`tack → head`) via `rotAroundAxis3D()` + `luffRotAngleForAzimuth()` so slanted forestays and raked masts never bake excess leech slack into the rest cloth mesh; leeward-side tie-breaks at `sheetDeg === 0` must fall back to `trim.camberSign >= 0` (never bare `sheetDeg >= 0`) so sails never snap across to windward on port tack.
 
 ---
 
 ## Verification Standard Before Finishing Changes
 
 1. Run `npm run build` (`tsc --noEmit && vite build`) — must pass with 0 errors.
-2. Run `npm test` — all 39+ unit tests across Sailboat, Shipyard Designer, and NWP suites must pass.
+2. Run `npm test` — all 41+ unit tests across Sailboat, Shipyard Designer, and NWP suites must pass.
 3. For GPU/visual/shader changes, verify live in a WebGPU browser (`http://localhost:5173/designer.html`, `index.html`, and/or `weather.html`) with **0 console/WebGPU/WGSL errors** and confirm **CPU vs. GPU parity** remains tight (`< 1e-3%` on `ps`, `< 5e-3%` on `v` in NWP; `< 1e-2%` on Hydro/UVLM/Cloth in Sailboat/Shipyard).

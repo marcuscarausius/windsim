@@ -713,6 +713,8 @@ async function bootstrapDesigner(): Promise<void> {
             const trimSnap = {
               ...testDrive.sailTrim,
               groupAnglesDeg: { ...(testDrive.sailTrim.groupAnglesDeg ?? {}) },
+              groupVangFrac: { ...(testDrive.sailTrim.groupVangFrac ?? {}) },
+              groupJibCarFrac: { ...(testDrive.sailTrim.groupJibCarFrac ?? {}) },
             };
             const cpuMesh = buildSailMesh(rigResult.sailPlan, trimSnap, 2);
             const gpuMesh = buildSailMesh(rigResult.sailPlan, trimSnap, 2);
@@ -921,6 +923,8 @@ async function bootstrapDesigner(): Promise<void> {
             const lee = testDrive.sailTrim.camberSign < 0 ? -1 : 1;
 
             if (!testDrive.sailTrim.groupAnglesDeg) testDrive.sailTrim.groupAnglesDeg = {};
+            if (!testDrive.sailTrim.groupVangFrac) testDrive.sailTrim.groupVangFrac = {};
+            if (!testDrive.sailTrim.groupJibCarFrac) testDrive.sailTrim.groupJibCarFrac = {};
             const activeGroups = getActiveTrimGroups(blueprint);
             for (const g of activeGroups) {
               const isAuto = testDrive.groupAutoTrim[g.id] ?? true;
@@ -928,6 +932,15 @@ async function bootstrapDesigner(): Promise<void> {
               const tgtVal = targetTrim.groupAnglesDeg?.[g.id] ?? 0;
               if (isAuto) {
                 testDrive.sailTrim.groupAnglesDeg[g.id] = curVal + (tgtVal - curVal) * alpha;
+                if (g.controlKind === 'sheet') {
+                  const curVang = testDrive.sailTrim.groupVangFrac[g.id] ?? testDrive.sailTrim.vangFrac ?? 0.75;
+                  const tgtVang = targetTrim.groupVangFrac?.[g.id] ?? targetTrim.vangFrac ?? 0.75;
+                  testDrive.sailTrim.groupVangFrac[g.id] = curVang + (tgtVang - curVang) * alpha;
+
+                  const curCar = testDrive.sailTrim.groupJibCarFrac[g.id] ?? testDrive.sailTrim.jibCarFrac ?? 0;
+                  const tgtCar = targetTrim.groupJibCarFrac?.[g.id] ?? targetTrim.jibCarFrac ?? 0;
+                  testDrive.sailTrim.groupJibCarFrac[g.id] = curCar + (tgtCar - curCar) * alpha;
+                }
               } else if (g.controlKind === 'sheet') {
                 // Keep manual sheet ease aligned on active leeward side
                 testDrive.sailTrim.groupAnglesDeg[g.id] = lee * Math.abs(curVal);
@@ -937,6 +950,12 @@ async function bootstrapDesigner(): Promise<void> {
             testDrive.sailTrim.yardBraceDeg += (targetTrim.yardBraceDeg - testDrive.sailTrim.yardBraceDeg) * alpha;
             testDrive.sailTrim.mainSheetDeg = lee * Math.abs(targetTrim.mainSheetDeg);
             testDrive.sailTrim.jibSheetDeg = lee * Math.abs(targetTrim.jibSheetDeg);
+            testDrive.sailTrim.vangFrac =
+              (testDrive.sailTrim.vangFrac ?? 0.75) +
+              ((targetTrim.vangFrac ?? 0.75) - (testDrive.sailTrim.vangFrac ?? 0.75)) * alpha;
+            testDrive.sailTrim.jibCarFrac =
+              (testDrive.sailTrim.jibCarFrac ?? 0) +
+              ((targetTrim.jibCarFrac ?? 0) - (testDrive.sailTrim.jibCarFrac ?? 0)) * alpha;
             rebuildTestSailsIfNeeded();
           }
 

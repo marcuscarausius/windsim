@@ -125,6 +125,12 @@ export class HudController {
   private braceOrMainValEl!: HTMLElement;
   private jibSheetInput!: HTMLInputElement;
   private jibSheetValEl!: HTMLElement;
+  private vangWrap!: HTMLElement;
+  private vangInput!: HTMLInputElement;
+  private vangValEl!: HTMLElement;
+  private jibCarWrap!: HTMLElement;
+  private jibCarInput!: HTMLInputElement;
+  private jibCarValEl!: HTMLElement;
   private reefInput!: HTMLInputElement;
   private reefValEl!: HTMLElement;
   private autoTrimInput!: HTMLInputElement;
@@ -338,6 +344,42 @@ export class HudController {
     this.jibSheetInput = jibBuilt.input;
     this.jibSheetValEl = jibBuilt.valEl;
 
+    const vangBuilt = this.makeSliderWithRefs(
+      'Boom Vang (Kicker)',
+      0,
+      100,
+      2,
+      Math.round((this.ctrl.sailTrim.vangFrac ?? 0.75) * 100),
+      (v) => {
+        this.ctrl.autoTrim = false;
+        this.autoTrimInput.checked = false;
+        this.ctrl.sailTrim.vangFrac = v / 100;
+        this.cb.onDriveControlsChange(this.cloneCtrl());
+      },
+      (v) => (v < 3 ? '0% Loose' : v > 97 ? '100% Hard' : `${Math.round(v)}%`),
+    );
+    this.vangWrap = vangBuilt.wrap;
+    this.vangInput = vangBuilt.input;
+    this.vangValEl = vangBuilt.valEl;
+
+    const jibCarBuilt = this.makeSliderWithRefs(
+      'Jib Fairlead Car',
+      -100,
+      100,
+      5,
+      Math.round((this.ctrl.sailTrim.jibCarFrac ?? 0) * 100),
+      (v) => {
+        this.ctrl.autoTrim = false;
+        this.autoTrimInput.checked = false;
+        this.ctrl.sailTrim.jibCarFrac = v / 100;
+        this.cb.onDriveControlsChange(this.cloneCtrl());
+      },
+      (v) => (Math.abs(v) < 3 ? 'Mid' : v > 0 ? `+${Math.round(v)}% Fwd` : `${Math.round(v)}% Aft`),
+    );
+    this.jibCarWrap = jibCarBuilt.wrap;
+    this.jibCarInput = jibCarBuilt.input;
+    this.jibCarValEl = jibCarBuilt.valEl;
+
     const reefBuilt = this.makeSliderWithRefs(
       'Sail Reefing',
       0,
@@ -353,7 +395,17 @@ export class HudController {
     this.reefInput = reefBuilt.input;
     this.reefValEl = reefBuilt.valEl;
 
-    this.sailControlsBox.append(wspd.wrap, wdir.wrap, posRow, autoTrimLbl, braceOrMain.wrap, jibBuilt.wrap, reefBuilt.wrap);
+    this.sailControlsBox.append(
+      wspd.wrap,
+      wdir.wrap,
+      posRow,
+      autoTrimLbl,
+      braceOrMain.wrap,
+      vangBuilt.wrap,
+      jibBuilt.wrap,
+      jibCarBuilt.wrap,
+      reefBuilt.wrap,
+    );
 
     // --- Towing Tank / Thrust Box ---
     this.tankControlsBox = document.createElement('div');
@@ -663,6 +715,18 @@ export class HudController {
     }
     this.jibSheetValEl.textContent = `${jibEase.toFixed(0)}° · ${leeSide}`;
 
+    const vangPct = Math.round((ctrl.sailTrim.vangFrac ?? 0.75) * 100);
+    if (activeEl !== this.vangInput) {
+      this.vangInput.value = String(vangPct);
+    }
+    this.vangValEl.textContent = vangPct < 3 ? '0% Loose' : vangPct > 97 ? '100% Hard' : `${vangPct}%`;
+
+    const carPct = Math.round((ctrl.sailTrim.jibCarFrac ?? 0) * 100);
+    if (activeEl !== this.jibCarInput) {
+      this.jibCarInput.value = String(carPct);
+    }
+    this.jibCarValEl.textContent = Math.abs(carPct) < 3 ? 'Mid' : carPct > 0 ? `+${carPct}% Fwd` : `${carPct}% Aft`;
+
     if (activeEl !== this.rudderInput) {
       this.rudderInput.value = String(Math.round(ctrl.rudderDeg));
     }
@@ -763,6 +827,8 @@ export class HudController {
       this.braceOrMainInput.min = '0';
       this.braceOrMainInput.max = '80';
     }
+    this.vangWrap.style.display = preset.rigStyle === 'sloop' ? 'block' : 'none';
+    this.jibCarWrap.style.display = preset.rigStyle === 'sloop' || preset.rigStyle === 'cutter' ? 'block' : 'none';
 
     this.windSpdInput.value = String(ctrl.windSpeedKnots);
     this.windSpdValEl.textContent = `${ctrl.windSpeedKnots.toFixed(0)} kn`;

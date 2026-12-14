@@ -10,11 +10,14 @@ import {
   appendTaperedSpar,
   buildSailMesh,
   computeAutoSailTrim,
+  computeBoomVangCable,
   defaultSailTrim,
+  luffRotAngleForAzimuth,
+  rotAroundAxis3D,
   rotAroundAxisZ,
 } from '../geometry/sailplan';
 import { SimpleVisualMesh } from '../geometry/rigGeometry';
-import { Vec3, v3Add, v3Cross, v3Len, v3Lerp, v3Scale, v3Sub, vec3 } from '../math/vec3';
+import { Vec3, v3Add, v3Cross, v3Dot, v3Len, v3Lerp, v3Normalize, v3Scale, v3Sub, vec3 } from '../math/vec3';
 import { HullSurfaceSampler, RigMassSummary } from './hullBuilder';
 import {
   CustomSailBlueprint,
@@ -139,6 +142,29 @@ function readGroupReef(trim: SailTrimState, groupId: string): number {
     return clamp(trim.groupReefFrac[groupId], 0, 0.7);
   }
   return clamp(trim.reefFrac, 0, 0.7);
+}
+
+function readGroupVangFrac(trim: SailTrimState, groupId: string): number {
+  if (trim.groupVangFrac && groupId in trim.groupVangFrac) {
+    return clamp(trim.groupVangFrac[groupId], 0, 1);
+  }
+  return clamp(trim.vangFrac ?? 0.75, 0, 1);
+}
+
+function readGroupJibCarFrac(trim: SailTrimState, groupId: string): number {
+  if (trim.groupJibCarFrac && groupId in trim.groupJibCarFrac) {
+    return clamp(trim.groupJibCarFrac[groupId], -1, 1);
+  }
+  return clamp(trim.jibCarFrac ?? 0, -1, 1);
+}
+
+/**
+ * Resolve which side is leeward (+Y Port vs -Y Starboard) without flipping sides at `sheetDeg === 0`.
+ * Uses the signed sheet angle when non-zero, falling back to `trim.camberSign` at 0°.
+ */
+function isLeewardPort(sheetDeg: number, trim: SailTrimState): boolean {
+  if (Math.abs(sheetDeg) > 1e-4) return sheetDeg > 0;
+  return trim.camberSign >= 0;
 }
 
 function buildBattenFracs(count: number): number[] | undefined {
@@ -416,7 +442,6 @@ export function buildRigFromBlueprint(
       const head = vec3(pHeadMast.x - (mast.radiusAtFrac(zH) + 0.05), mastY, pHeadMast.z);
       const footLen = Math.max(1.0, s.footLength);
       const clewBase = vec3(tack.x - footLen, mastY, tack.z + 0.08);
-      const pivotX = pTackMast.x;
       const travX = clamp(clewBase.x - 0.25, -sampler.length * 0.48, sampler.length * 0.45);
       const travZ = Math.max(0.4, sampler.deckZAt(travX, mastY));
 
@@ -427,29 +452,38 @@ export function buildRigFromBlueprint(
         const reefScale = 1 - 0.62 * reef;
         const headPos = v3Lerp(tack, head, reefScale);
         const clewReef = v3Lerp(tack, clewBase, 0.25 + 0.75 * reefScale);
-        const clewRot = rotAroundAxisZ(clewReef, pivotX, mastY, theta);
-        const hbVec = v3Scale(v3Sub(clewRot, tack), 0.06);
-        const peakRot = v3Add(headPos, vec3(hbVec.x, hbVec.y, 0));
+        const luffAxis = v3Normalize(v3Sub(headPos, tack));
+        const phi = luffRotAngleForAzimuth(v3Sub(clewReef, tack), luffAxis, theta);
+        const clewRot = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
+        const peakBase = v3Add(headPos, vec3((clewReef.x - tack.x) * 0.06, 0, 0));
+        const peakRot = rotAroundAxis3D(peakBase, tack, luffAxis, phi);
         return { luffFoot: tack, leechFoot: clewRot, leechHead: peakRot, luffHead: headPos };
       };
 
       const evalRigging = (trim: SailTrimState) => {
         const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, 'main');
         const reef = readGroupReef(trim, s.trimGroupId);
+        const vangFrac = readGroupVangFrac(trim, s.trimGroupId);
         const theta = -(sheetDeg * Math.PI) / 180;
         const reefScale = 1 - 0.62 * reef;
+        const headPos = v3Lerp(tack, head, reefScale);
         const clewReef = v3Lerp(tack, clewBase, 0.25 + 0.75 * reefScale);
-        const targetClew = rotAroundAxisZ(clewReef, pivotX, mastY, theta);
+        const luffAxis = v3Normalize(v3Sub(headPos, tack));
+        const phi = luffRotAngleForAzimuth(v3Sub(clewReef, tack), luffAxis, theta);
+        const targetClew = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
         const boomLen = v3Len(v3Sub(clewReef, tack));
         const topLiftAnchor = vec3(head.x, mastY, Math.max(head.z, mast.top.z));
-        const topLiftLen = v3Len(v3Sub(clewReef, topLiftAnchor)) + 0.08;
+        // Give topping lift sailing slack so hard boom vang pulls the boom down without fighting the lift
+        const topLiftLen = v3Len(v3Sub(clewReef, topLiftAnchor)) + Math.max(0.32, boomLen * 0.065);
         const travAnchor = vec3(travX, mastY, travZ);
         const sheetRestLen = Math.max(0.4, v3Len(v3Sub(targetClew, travAnchor)));
+        const vangCable = computeBoomVangCable(tack, clewReef, luffAxis, deckZAtMast, vangFrac);
         return {
           cables: [
             { corner: 'leechFoot' as const, anchor: tack, restLen: boomLen, bilateral: true, compliance: 2e-7 },
             { corner: 'leechFoot' as const, anchor: topLiftAnchor, restLen: topLiftLen, bilateral: false, compliance: 6e-7 },
             { corner: 'leechFoot' as const, anchor: travAnchor, restLen: sheetRestLen, bilateral: false, compliance: 1.2e-6 },
+            vangCable,
           ],
         };
       };
@@ -497,7 +531,6 @@ export function buildRigFromBlueprint(
         mastY,
         throat.z + Math.sin(peakAngRad) * gaffLen,
       );
-      const pivotX = pTackMast.x;
       const travX = clamp(clewBase.x - 0.25, -sampler.length * 0.48, sampler.length * 0.45);
       const travZ = Math.max(0.4, sampler.deckZAt(travX, mastY));
 
@@ -509,9 +542,12 @@ export function buildRigFromBlueprint(
         const headPos = v3Lerp(tack, throat, reefScale);
         const clewReef = v3Lerp(tack, clewBase, 0.25 + 0.75 * reefScale);
         const peakReef = v3Lerp(tack, peakBase, reefScale);
-        const clewRot = rotAroundAxisZ(clewReef, pivotX, mastY, theta);
-        const twistTheta = theta + Math.sign(theta || 1) * (-twistRad);
-        const peakRot = rotAroundAxisZ(peakReef, pivotX, mastY, twistTheta);
+        const luffAxis = v3Normalize(v3Sub(headPos, tack));
+        const phi = luffRotAngleForAzimuth(v3Sub(clewReef, tack), luffAxis, theta);
+        const clewRot = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
+        const thetaSign = Math.abs(theta) > 1e-6 ? Math.sign(theta) : (isLeewardPort(sheetDeg, trim) ? -1 : 1);
+        const twistPhi = phi + thetaSign * twistRad;
+        const peakRot = rotAroundAxis3D(peakReef, tack, luffAxis, twistPhi);
         return { luffFoot: tack, leechFoot: clewRot, leechHead: peakRot, luffHead: headPos };
       };
 
@@ -523,7 +559,9 @@ export function buildRigFromBlueprint(
         const headPos = v3Lerp(tack, throat, reefScale);
         const clewReef = v3Lerp(tack, clewBase, 0.25 + 0.75 * reefScale);
         const peakReef = v3Lerp(tack, peakBase, reefScale);
-        const targetClew = rotAroundAxisZ(clewReef, pivotX, mastY, theta);
+        const luffAxis = v3Normalize(v3Sub(headPos, tack));
+        const phi = luffRotAngleForAzimuth(v3Sub(clewReef, tack), luffAxis, theta);
+        const targetClew = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
 
         const boomLen = v3Len(v3Sub(clewReef, tack));
         const topLiftAnchor = vec3(throat.x, mastY, Math.max(mast.top.z, peakReef.z + 1.4));
@@ -534,9 +572,9 @@ export function buildRigFromBlueprint(
         const gaffSparLen = v3Len(v3Sub(peakReef, headPos));
         const peakHalAnchor = vec3(throat.x, mastY, Math.max(mast.top.z, peakReef.z + 2.4));
         const peakHalLen = v3Len(v3Sub(peakReef, peakHalAnchor)) + 0.08;
-        const easeRad = Math.abs(theta);
+        const easeRad = Math.abs(phi);
         const gaffEaseRad = Math.min(Math.PI * 0.48, easeRad + twistRad);
-        const targetPeak = rotAroundAxisZ(peakReef, pivotX, mastY, -gaffEaseRad);
+        const targetPeak = rotAroundAxis3D(peakReef, tack, luffAxis, -gaffEaseRad);
         const vangAnchor = vec3(travX - 0.25, mastY, travZ);
         const vangLen = Math.max(0.5, v3Len(v3Sub(targetPeak, vangAnchor)));
 
@@ -623,7 +661,6 @@ export function buildRigFromBlueprint(
         mastY,
         Math.max(sampler.deckZAt(tack.x - footLen, mastY) + 0.45, tack.z + 0.25),
       );
-      const pivotX = tack.x;
       const pivotY = tack.y;
 
       const leadX = clamp(clewBase.x - 0.9, -sampler.length * 0.46, sampler.length * 0.45);
@@ -631,7 +668,6 @@ export function buildRigFromBlueprint(
         0.55,
         sampler.overallBeam * 0.5 * clamp(s.fairleadSpreadFrac, 0.32, 0.94),
       );
-      const leadZ = Math.max(0.4, sampler.deckZAt(leadX, mastY));
 
       const evalCorners = (trim: SailTrimState) => {
         const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, s.kind);
@@ -640,28 +676,50 @@ export function buildRigFromBlueprint(
         const reefScale = 1 - 0.62 * reef;
         const headPos = v3Lerp(tack, head, reefScale);
         const clewReef = v3Lerp(tack, clewBase, 0.25 + 0.75 * reefScale);
-        const clewRot = rotAroundAxisZ(clewReef, pivotX, pivotY, theta);
-        const hbVec = v3Scale(v3Sub(clewRot, tack), 0.065);
-        const peakRot = v3Add(headPos, vec3(hbVec.x, hbVec.y, 0));
+        const luffAxis = v3Normalize(v3Sub(headPos, tack));
+        const phi = luffRotAngleForAzimuth(v3Sub(clewReef, tack), luffAxis, theta);
+        const clewRot = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
+        const peakBase = v3Add(headPos, vec3((clewReef.x - tack.x) * 0.065, 0, 0));
+        const peakRot = rotAroundAxis3D(peakBase, tack, luffAxis, phi);
         return { luffFoot: tack, leechFoot: clewRot, leechHead: peakRot, luffHead: headPos };
       };
 
       const evalRigging = (trim: SailTrimState) => {
         const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, s.kind);
         const reef = readGroupReef(trim, s.trimGroupId);
+        const car = s.kind === 'jib' ? readGroupJibCarFrac(trim, s.trimGroupId) : 0;
         const theta = -(sheetDeg * Math.PI) / 180;
         const reefScale = 1 - 0.62 * reef;
+        const headPos = v3Lerp(tack, head, reefScale);
         const clewReef = v3Lerp(tack, clewBase, 0.25 + 0.75 * reefScale);
-        const portLead = vec3(leadX, pivotY + halfSpread, leadZ);
-        const stbdLead = vec3(leadX, pivotY - halfSpread, leadZ);
-        const activeOnPort = sheetDeg >= 0;
+        const vClew = v3Sub(clewReef, tack);
+        const fLen = Math.max(0.6, v3Len(vClew));
+        const luffAxis = v3Normalize(v3Sub(headPos, tack));
+        const phi = luffRotAngleForAzimuth(vClew, luffAxis, theta);
+
+        // Fore-aft Jib Fairlead Car track: forward (+1) steepens downward leech pull (less twist);
+        // aft (-1) flattens pull along foot (more upper leech twist)!
+        const carShift = car * clamp(fLen * 0.16, 0.5, 1.3);
+        const dynLeadX = clamp(leadX + carShift, -sampler.length * 0.46, Math.min(sampler.length * 0.45, clewReef.x + 0.15));
+        const dynLeadZ = Math.max(0.4, sampler.deckZAt(dynLeadX, mastY));
+        const portLead = vec3(dynLeadX, pivotY + halfSpread, dynLeadZ);
+        const stbdLead = vec3(dynLeadX, pivotY - halfSpread, dynLeadZ);
+        const activeOnPort = isLeewardPort(sheetDeg, trim);
         const activeLead = activeOnPort ? portLead : stbdLead;
-        const fLen = Math.max(0.6, Math.abs(clewReef.x - pivotX));
-        const minLeadRad = Math.asin(Math.min(0.9, halfSpread / fLen));
-        const effEaseRad = Math.max(Math.abs(theta), minLeadRad);
-        const effTheta = activeOnPort ? -effEaseRad : effEaseRad;
-        const activeTargetClew = rotAroundAxisZ(clewReef, pivotX, pivotY, effTheta);
-        const activeLen = Math.max(0.45, v3Len(v3Sub(activeTargetClew, activeLead)));
+
+        const vPerp = v3Sub(vClew, v3Scale(luffAxis, v3Dot(vClew, luffAxis)));
+        const rPerp = Math.max(0.5, v3Len(vPerp));
+        const minLeadPhi = Math.asin(Math.min(0.92, halfSpread / rPerp));
+        const effPhiMag = Math.max(Math.abs(phi), minLeadPhi);
+        const effPhi = activeOnPort ? -effPhiMag : effPhiMag;
+        const activeTargetClew = rotAroundAxis3D(clewReef, tack, luffAxis, effPhi);
+        const dzCar = -car * Math.min(0.26, fLen * 0.032);
+        const tunedTargetClew = vec3(
+          activeTargetClew.x,
+          activeTargetClew.y,
+          Math.max(dynLeadZ + 0.32, activeTargetClew.z + dzCar),
+        );
+        const activeLen = Math.max(0.4, v3Len(v3Sub(tunedTargetClew, activeLead)));
         const lazyLen = activeLen + 3.2 * halfSpread + 3.0;
         return {
           cables: [
@@ -752,7 +810,7 @@ export function buildRigFromBlueprint(
         // Lateen yard pivots around mast (~65% of sheet angle so yard swings smoothly out to leeward)
         const thetaClew = -(sheetDeg * Math.PI) / 180;
         const thetaYard = thetaClew * 0.68;
-        const leeY = (sheetDeg >= 0 ? 1 : -1) * yOffsetYard;
+        const leeY = (isLeewardPort(sheetDeg, trim) ? 1 : -1) * yOffsetYard;
         const reefScale = 1 - 0.55 * reef;
 
         const tackReef = v3Lerp(pHalyard, tackBase, reefScale);
@@ -842,7 +900,6 @@ export function buildRigFromBlueprint(
         throat.z + Math.sin(peakAngRad) * headLen,
       );
       const snotterPt = vec3(tack.x, mastY, tack.z + Math.min(0.65, (throat.z - tack.z) * 0.14));
-      const pivotX = pTackMast.x;
       const travX = clamp(clewBase.x - 0.3, -sampler.length * 0.48, sampler.length * 0.45);
       const travZ = Math.max(0.4, sampler.deckZAt(travX, mastY));
 
@@ -854,9 +911,12 @@ export function buildRigFromBlueprint(
         const headPos = v3Lerp(tack, throat, reefScale);
         const clewReef = v3Lerp(tack, clewBase, 0.25 + 0.75 * reefScale);
         const peakReef = v3Lerp(tack, peakBase, reefScale);
-        const clewRot = rotAroundAxisZ(clewReef, pivotX, mastY, theta);
-        const twistTheta = theta + Math.sign(theta || 1) * (-twistRad);
-        const peakRot = rotAroundAxisZ(peakReef, pivotX, mastY, twistTheta);
+        const luffAxis = v3Normalize(v3Sub(headPos, tack));
+        const phi = luffRotAngleForAzimuth(v3Sub(clewReef, tack), luffAxis, theta);
+        const clewRot = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
+        const thetaSign = Math.abs(theta) > 1e-6 ? Math.sign(theta) : (isLeewardPort(sheetDeg, trim) ? -1 : 1);
+        const twistPhi = phi + thetaSign * twistRad;
+        const peakRot = rotAroundAxis3D(peakReef, tack, luffAxis, twistPhi);
         return { luffFoot: tack, leechFoot: clewRot, leechHead: peakRot, luffHead: headPos };
       };
 
@@ -865,9 +925,12 @@ export function buildRigFromBlueprint(
         const reef = readGroupReef(trim, s.trimGroupId);
         const theta = -(sheetDeg * Math.PI) / 180;
         const reefScale = 1 - 0.62 * reef;
+        const headPos = v3Lerp(tack, throat, reefScale);
         const clewReef = v3Lerp(tack, clewBase, 0.25 + 0.75 * reefScale);
         const peakReef = v3Lerp(tack, peakBase, reefScale);
-        const targetClew = rotAroundAxisZ(clewReef, pivotX, mastY, theta);
+        const luffAxis = v3Normalize(v3Sub(headPos, tack));
+        const phi = luffRotAngleForAzimuth(v3Sub(clewReef, tack), luffAxis, theta);
+        const targetClew = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
         const travAnchor = vec3(travX, mastY, travZ);
         const sheetLen = Math.max(0.4, v3Len(v3Sub(targetClew, travAnchor)));
 
@@ -875,9 +938,9 @@ export function buildRigFromBlueprint(
         const spritLen = v3Len(v3Sub(peakReef, snotterPt));
         const peakHalAnchor = vec3(throat.x, mastY, Math.max(mast.top.z, peakReef.z + 1.8));
         const peakHalLen = v3Len(v3Sub(peakReef, peakHalAnchor)) + 0.10;
-        const easeRad = Math.abs(theta);
+        const easeRad = Math.abs(phi);
         const peakEaseRad = Math.min(Math.PI * 0.48, easeRad + twistRad);
-        const targetPeak = rotAroundAxisZ(peakReef, pivotX, mastY, -peakEaseRad);
+        const targetPeak = rotAroundAxis3D(peakReef, tack, luffAxis, -peakEaseRad);
         const vangAnchor = vec3(travX - 0.25, mastY, travZ);
         const vangLen = Math.max(0.5, v3Len(v3Sub(targetPeak, vangAnchor)));
 
@@ -980,7 +1043,9 @@ export function buildRigFromBlueprint(
         const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, 'junk');
         const reef = readGroupReef(trim, s.trimGroupId);
         const theta = -(sheetDeg * Math.PI) / 180;
-        const leeY = (sheetDeg >= 0 ? 1 : -1) * yClear;
+        const thetaSign = Math.abs(theta) > 1e-6 ? Math.sign(theta) : (isLeewardPort(sheetDeg, trim) ? -1 : 1);
+        const thetaHead = theta + thetaSign * twistRad;
+        const leeY = (isLeewardPort(sheetDeg, trim) ? 1 : -1) * yClear;
         const reefScale = 1 - 0.62 * reef;
 
         const lhReef = v3Lerp(tackBase, luffHeadBase, reefScale);
@@ -988,8 +1053,8 @@ export function buildRigFromBlueprint(
 
         const lf = rotAroundAxisZ(vec3(tackBase.x, mastY + leeY, tackBase.z), pivotX, mastY, theta);
         const tf = rotAroundAxisZ(vec3(clewBase.x, mastY + leeY, clewBase.z), pivotX, mastY, theta);
-        const lh = rotAroundAxisZ(vec3(lhReef.x, mastY + leeY, lhReef.z), pivotX, mastY, theta);
-        const th = rotAroundAxisZ(vec3(phReef.x, mastY + leeY, phReef.z), pivotX, mastY, theta);
+        const lh = rotAroundAxisZ(vec3(lhReef.x, mastY + leeY, lhReef.z), pivotX, mastY, thetaHead);
+        const th = rotAroundAxisZ(vec3(phReef.x, mastY + leeY, phReef.z), pivotX, mastY, thetaHead);
         return { luffFoot: lf, leechFoot: tf, leechHead: th, luffHead: lh };
       };
 
@@ -1353,8 +1418,14 @@ export function createInitialBlueprintTrim(
 ): SailTrimState {
   const base = defaultSailTrim();
   const groupAnglesDeg: Record<string, number> = {};
+  const groupVangFrac: Record<string, number> = {};
+  const groupJibCarFrac: Record<string, number> = {};
   for (const g of bp.trimGroups) {
     groupAnglesDeg[g.id] = g.controlKind === 'brace' ? previewBraceDeg : previewSheetDeg;
+    if (g.controlKind === 'sheet') {
+      groupVangFrac[g.id] = base.vangFrac ?? 0.75;
+      groupJibCarFrac[g.id] = base.jibCarFrac ?? 0;
+    }
   }
   return {
     ...base,
@@ -1364,6 +1435,8 @@ export function createInitialBlueprintTrim(
     reefFrac: 0,
     camberSign: previewSheetDeg < 0 ? -1 : 1,
     groupAnglesDeg,
+    groupVangFrac,
+    groupJibCarFrac,
   };
 }
 
@@ -1381,6 +1454,8 @@ export function computeBlueprintAutoTrim(
   const leeSign = awaRad >= 0 ? -1 : 1;
 
   const groupAnglesDeg: Record<string, number> = {};
+  const groupVangFrac: Record<string, number> = {};
+  const groupJibCarFrac: Record<string, number> = {};
   for (const g of bp.trimGroups) {
     if (g.controlKind === 'brace') {
       groupAnglesDeg[g.id] = base.yardBraceDeg;
@@ -1398,12 +1473,16 @@ export function computeBlueprintAutoTrim(
       } else {
         groupAnglesDeg[g.id] = base.mainSheetDeg;
       }
+      groupVangFrac[g.id] = base.vangFrac ?? 0.75;
+      groupJibCarFrac[g.id] = base.jibCarFrac ?? 0;
     }
   }
 
   return {
     ...base,
     groupAnglesDeg,
+    groupVangFrac,
+    groupJibCarFrac,
   };
 }
 

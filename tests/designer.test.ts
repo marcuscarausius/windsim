@@ -13,9 +13,9 @@ import {
 import { STARTER_TEMPLATES, createStarterBlueprint } from '../src/designer/starterTemplates';
 import { HullFamily, MultihullLayout } from '../src/designer/vesselBlueprint';
 import { applyRuddersDeflection } from '../src/geometry/mesh';
-import { SailKind, buildSailMesh } from '../src/geometry/sailplan';
+import { SailKind, buildSailMesh, createSailPlanForRig } from '../src/geometry/sailplan';
 import { quatIdentity } from '../src/math/quat';
-import { v3Len, vec3 } from '../src/math/vec3';
+import { v3Len, v3Sub, vec3 } from '../src/math/vec3';
 import { AeroVlmCPU, defaultAeroVlmConfig, defaultWindConfig } from '../src/physics/aeroVlmCpu';
 import { computeMassProperties } from '../src/physics/mass';
 import { PanelHydroCPU, defaultPanelHydroConfig } from '../src/physics/panelHydroCpu';
@@ -231,5 +231,194 @@ describe('WindSim Shipyard Vessel Designer (Parametric Hulls, 8 Sail Types, Trim
     expect(rTall.rigMass.totalRigMassKg).toBeGreaterThan(rShort.rigMass.totalRigMassKg * 4);
     expect(mpTall.cgLocal.z).toBeGreaterThan(mpShort.cgLocal.z + 0.5);
     expect(stabTall.gmMeters).toBeLessThan(stabShort.gmMeters - 0.5);
+  });
+
+  it('keeps jib, spinnaker, lateen, junk, gaff, and sprit rigging continuous at 0° on both tacks', () => {
+    // 1. Custom Ship Designer jib & spinnaker: 0° must preserve leeward sheet side via camberSign
+    for (const kind of ['jib', 'spinnaker'] as const) {
+      const bp = createStarterBlueprint('blank_hull');
+      bp.bowsprit.enabled = true;
+      const mast = createDefaultMastForHull(bp, 0);
+      bp.masts.push(mast);
+      const sailBp = createDefaultSailForMast(bp, kind, mast, 0);
+      bp.sails.push(sailBp);
+
+      const hull = buildHullAssemblyFromBlueprint(bp);
+      const rig = buildRigFromBlueprint(bp, hull.sampler, hull.mesh.triangleCount);
+      const spec = rig.sailPlan.sails[0];
+
+      // Wind from Port -> Starboard leeward (camberSign = -1): -1° and 0° (and -0) must both keep stbd sheet active!
+      const trimStbd1 = createInitialBlueprintTrim(bp, -1, 0);
+      trimStbd1.camberSign = -1;
+      const trimStbd0 = createInitialBlueprintTrim(bp, -0, 0);
+      trimStbd0.camberSign = -1;
+      const rigStbd1 = spec.evalRigging!(trimStbd1);
+      const rigStbd0 = spec.evalRigging!(trimStbd0);
+      expect(rigStbd1.cables[1].restLen, `${kind} stbd -1° active`).toBeLessThan(rigStbd1.cables[0].restLen);
+      expect(rigStbd0.cables[1].restLen, `${kind} stbd 0° stays active`).toBeLessThan(rigStbd0.cables[0].restLen);
+      expect(Math.abs(rigStbd0.cables[1].restLen - rigStbd1.cables[1].restLen)).toBeLessThan(1e-4);
+
+      // Wind from Starboard -> Port leeward (camberSign = +1): +1° and 0° must both keep port sheet active!
+      const trimPort1 = createInitialBlueprintTrim(bp, 1, 0);
+      trimPort1.camberSign = 1;
+      const trimPort0 = createInitialBlueprintTrim(bp, 0, 0);
+      trimPort0.camberSign = 1;
+      const rigPort1 = spec.evalRigging!(trimPort1);
+      const rigPort0 = spec.evalRigging!(trimPort0);
+      expect(rigPort1.cables[0].restLen, `${kind} port +1° active`).toBeLessThan(rigPort1.cables[1].restLen);
+      expect(rigPort0.cables[0].restLen, `${kind} port 0° stays active`).toBeLessThan(rigPort0.cables[1].restLen);
+      expect(Math.abs(rigPort0.cables[0].restLen - rigPort1.cables[0].restLen)).toBeLessThan(1e-4);
+    }
+
+    // 2. Built-in sloop jib in sailplan.ts: same 0° continuity on starboard-leeward tack
+    const sloopPlan = createSailPlanForRig('sloop');
+    const sloopJib = sloopPlan.sails.find((s) => s.kind === 'jib')!;
+    const sRig1 = sloopJib.evalRigging!({ yardBraceDeg: 0, mainSheetDeg: -10, jibSheetDeg: -1, reefFrac: 0, camberSign: -1 });
+    const sRig0 = sloopJib.evalRigging!({ yardBraceDeg: 0, mainSheetDeg: -10, jibSheetDeg: 0, reefFrac: 0, camberSign: -1 });
+    expect(sRig0.cables[1].restLen).toBeLessThan(sRig0.cables[0].restLen);
+    expect(Math.abs(sRig0.cables[1].restLen - sRig1.cables[1].restLen)).toBeLessThan(1e-4);
+
+    // 3. Lateen, junk, gaff, and sprit corners must not jump across the mast at 0° on either tack
+    for (const kind of ['lateen', 'junk', 'gaff', 'sprit'] as const) {
+      const bp = createStarterBlueprint('blank_hull');
+      const mast = createDefaultMastForHull(bp, 0);
+      bp.masts.push(mast);
+      const sailBp = createDefaultSailForMast(bp, kind, mast, 0);
+      bp.sails.push(sailBp);
+
+      const hull = buildHullAssemblyFromBlueprint(bp);
+      const rig = buildRigFromBlueprint(bp, hull.sampler, hull.mesh.triangleCount);
+      const spec = rig.sailPlan.sails[0];
+
+      for (const lee of [-1, 1] as const) {
+        const tSmall = createInitialBlueprintTrim(bp, lee * 0.1, 0);
+        tSmall.camberSign = lee;
+        const tZero = createInitialBlueprintTrim(bp, 0, 0);
+        tZero.camberSign = lee;
+        const cSmall = spec.evalCorners(tSmall);
+        const cZero = spec.evalCorners(tZero);
+        expect(Math.abs(cZero.luffHead.y - cSmall.luffHead.y), `${kind} lee=${lee} luffHead.y`).toBeLessThan(0.05);
+        expect(Math.abs(cZero.leechHead.y - cSmall.leechHead.y), `${kind} lee=${lee} leechHead.y`).toBeLessThan(0.05);
+      }
+    }
+  });
+
+  it('preserves exact slanted-forestay / raked-mast leech isometry, designed upper twist, boom vang, and jib fairlead car physics', () => {
+    const bp = createStarterBlueprint('sloop_modern');
+    const hull = buildHullAssemblyFromBlueprint(bp);
+    const rig = buildRigFromBlueprint(bp, hull.sampler, hull.mesh.triangleCount);
+    const { massItems } = buildBlueprintMassItems(bp, hull, rig.rigMass);
+    const mp = computeMassProperties(massItems);
+
+    const mainSpec = rig.sailPlan.sails.find((s) => s.kind === 'main')!;
+    const jibSpec = rig.sailPlan.sails.find((s) => s.kind === 'jib')!;
+
+    // 1. Exact 3D luff-axis isometry: head-to-clew leech length & foot length must stay invariant across 0° -> -50° ease!
+    const trim0 = createInitialBlueprintTrim(bp, 0, 0);
+    trim0.camberSign = -1;
+    const trim50 = createInitialBlueprintTrim(bp, -50, 0);
+    trim50.camberSign = -1;
+
+    for (const [label, sp] of [
+      ['main', mainSpec],
+      ['genoa', jibSpec],
+    ] as const) {
+      const c0 = sp.evalCorners(trim0);
+      const c50 = sp.evalCorners(trim50);
+      const leech0 = v3Len(v3Sub(c0.leechFoot, c0.luffHead));
+      const leech50 = v3Len(v3Sub(c50.leechFoot, c50.luffHead));
+      const foot0 = v3Len(v3Sub(c0.leechFoot, c0.luffFoot));
+      const foot50 = v3Len(v3Sub(c50.leechFoot, c50.luffFoot));
+      expect(Math.abs(leech50 - leech0), `${label} leech isometric`).toBeLessThan(1e-4);
+      expect(Math.abs(foot50 - foot0), `${label} foot isometric`).toBeLessThan(1e-4);
+    }
+
+    // 2. Designed Upper Twist (twistDeg) visibly twists upper chord on Bermudan main & Genoa while keeping foot unchanged
+    const bpFlat = createStarterBlueprint('sloop_modern');
+    const bpTwist = createStarterBlueprint('sloop_modern');
+    for (const s of bpFlat.sails) s.twistDeg = 0;
+    for (const s of bpTwist.sails) s.twistDeg = 16;
+    const rigFlat = buildRigFromBlueprint(bpFlat, hull.sampler, hull.mesh.triangleCount);
+    const rigTwist = buildRigFromBlueprint(bpTwist, hull.sampler, hull.mesh.triangleCount);
+    const tPrev = createInitialBlueprintTrim(bpFlat, -12, 0);
+    tPrev.camberSign = -1;
+    const mFlat = buildSailMesh(rigFlat.sailPlan, tPrev, 2);
+    const mTwist = buildSailMesh(rigTwist.sailPlan, tPrev, 2);
+
+    const chordAngleDeg = (mesh: ReturnType<typeof buildSailMesh>, sailIdx: number, ivFrac: number): number => {
+      const sr = mesh.clothTopology!.sails[sailIdx];
+      const iv = Math.round(sr.cNv * ivFrac);
+      const stride = sr.cNu + 1;
+      const iLuff = (sr.vertStart + iv * stride) * 3;
+      const iLeech = (sr.vertStart + iv * stride + sr.cNu) * 3;
+      const dx = mesh.positions[iLeech] - mesh.positions[iLuff];
+      const dy = mesh.positions[iLeech + 1] - mesh.positions[iLuff + 1];
+      return (Math.atan2(-dy, -dx) * 180) / Math.PI; // positive = leeward starboard (-Y)
+    };
+    // Foot angle identical at 0° vs 16° twist; upper chord (v=0.75) opens by > 8° when twistDeg=16°!
+    expect(Math.abs(chordAngleDeg(mTwist, 0, 0) - chordAngleDeg(mFlat, 0, 0))).toBeLessThan(0.1);
+    expect(chordAngleDeg(mTwist, 0, 0.75) - chordAngleDeg(mFlat, 0, 0.75)).toBeGreaterThan(8.0);
+    expect(chordAngleDeg(mTwist, 1, 0.75) - chordAngleDeg(mFlat, 1, 0.75)).toBeGreaterThan(8.0);
+
+    // 3. Boom Vang / Kicker: cable length invariant to boom yaw angle, and physically pulls boom down & closes twist!
+    const tV0 = createInitialBlueprintTrim(bp, 0, 0);
+    tV0.groupVangFrac = { main_sheet: 0.9 };
+    const tV65 = createInitialBlueprintTrim(bp, -65, 0);
+    tV65.groupVangFrac = { main_sheet: 0.9 };
+    const vangCable0 = mainSpec.evalRigging!(tV0).cables[3];
+    const vangCable65 = mainSpec.evalRigging!(tV65).cables[3];
+    expect(vangCable0.visualBoomFrac).toBeGreaterThan(0.2);
+    expect(Math.abs(vangCable65.restLen - vangCable0.restLen)).toBeLessThan(1e-5);
+
+    const runSloopFsi = (
+      mainSheetDeg: number,
+      jibSheetDeg: number,
+      vangFrac: number,
+      jibCarFrac: number,
+      windFromDeg: number,
+    ) => {
+      const trim = createInitialBlueprintTrim(bpFlat, -20, 0);
+      trim.camberSign = -1;
+      trim.groupAnglesDeg = { main_sheet: mainSheetDeg, jib_sheet: jibSheetDeg };
+      trim.groupVangFrac = { main_sheet: vangFrac, jib_sheet: vangFrac };
+      trim.groupJibCarFrac = { main_sheet: 0, jib_sheet: jibCarFrac };
+      trim.vangFrac = vangFrac;
+      trim.jibCarFrac = jibCarFrac;
+
+      const mesh = buildSailMesh(rigFlat.sailPlan, trim, 2);
+      const cloth = new SailClothCPU();
+      cloth.initFromMesh(mesh);
+      const aero = new AeroVlmCPU();
+      const st = createRigidBodyState(vec3(0, 0, 0), quatIdentity(), mp);
+      st.velCG = vec3(5.0 * KNOTS_TO_MS, 0, 0);
+      const wind = defaultWindConfig(20 * KNOTS_TO_MS, windFromDeg);
+      const aCfg = defaultAeroVlmConfig(true);
+      const cCfg = defaultSailClothConfig();
+      for (let k = 0; k < 50; k++) {
+        const a = aero.solve(mesh, st, mp, wind, aCfg, 0.02);
+        const c = cloth.step(rigFlat.sailPlan, trim, mesh, st, a.panelForces, 0.02, cCfg);
+        expect(c.allFinite).toBe(true);
+      }
+      const mainSr = mesh.clothTopology!.sails[0];
+      const jibSr = mesh.clothTopology!.sails[1];
+      return {
+        boomClewZ: mesh.positions[mainSr.vLeechFoot * 3 + 2],
+        mainTwistDeg: chordAngleDeg(mesh, 0, 0.75) - chordAngleDeg(mesh, 0, 0),
+        jibClewZ: mesh.positions[jibSr.vLeechFoot * 3 + 2],
+        jibTwistDeg: chordAngleDeg(mesh, 1, 0.75) - chordAngleDeg(mesh, 1, 0),
+      };
+    };
+
+    // Reaching at 45° mainsheet ease: hard Boom Vang (1.0) vs loose (0.0) pulls boom down & cuts upper mainsail twist!
+    const vangLoose = runSloopFsi(-45, -35, 0.0, 0.0, 95);
+    const vangHard = runSloopFsi(-45, -35, 1.0, 0.0, 95);
+    expect(vangHard.boomClewZ, 'hard vang pulls boom lower').toBeLessThan(vangLoose.boomClewZ - 0.15);
+    expect(vangHard.mainTwistDeg, 'hard vang reduces upper mainsail twist').toBeLessThan(vangLoose.mainTwistDeg - 3.0);
+
+    // Close-hauled: Genoa Fairlead Car forward (+1) vs aft (-1) pulls clew lower & reduces upper Genoa twist!
+    const carAft = runSloopFsi(-10, -10, 0.9, -1.0, 55);
+    const carFwd = runSloopFsi(-10, -10, 0.9, 1.0, 55);
+    expect(carFwd.jibClewZ, 'forward jib car pulls clew down').toBeLessThan(carAft.jibClewZ - 0.08);
+    expect(carFwd.jibTwistDeg, 'forward jib car reduces upper Genoa twist').toBeLessThan(carAft.jibTwistDeg - 2.0);
   });
 });

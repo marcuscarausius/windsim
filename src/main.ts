@@ -593,6 +593,12 @@ async function bootstrap(): Promise<void> {
             driveCtrl.sailTrim.yardBraceDeg += (targetTrim.yardBraceDeg - driveCtrl.sailTrim.yardBraceDeg) * alpha;
             driveCtrl.sailTrim.mainSheetDeg += (targetTrim.mainSheetDeg - driveCtrl.sailTrim.mainSheetDeg) * alpha;
             driveCtrl.sailTrim.jibSheetDeg += (targetTrim.jibSheetDeg - driveCtrl.sailTrim.jibSheetDeg) * alpha;
+            driveCtrl.sailTrim.vangFrac =
+              (driveCtrl.sailTrim.vangFrac ?? 0.75) +
+              ((targetTrim.vangFrac ?? 0.75) - (driveCtrl.sailTrim.vangFrac ?? 0.75)) * alpha;
+            driveCtrl.sailTrim.jibCarFrac =
+              (driveCtrl.sailTrim.jibCarFrac ?? 0) +
+              ((targetTrim.jibCarFrac ?? 0) - (driveCtrl.sailTrim.jibCarFrac ?? 0)) * alpha;
             driveCtrl.sailTrim.camberSign = targetTrim.camberSign;
           } else {
             // Manual sheet-ease mode: keep active leeward tack side aligned with apparent wind

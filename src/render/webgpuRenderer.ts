@@ -3,7 +3,7 @@ import { SimpleVisualMesh } from '../geometry/rigGeometry';
 import { BuiltSailMesh } from '../geometry/sailplan';
 import { mat4FromRotationTranslation } from '../math/mat';
 import { Quat, quatRotateVec3 } from '../math/quat';
-import { Vec3, v3Add, v3Normalize, v3Scale, v3Sub, vec3 } from '../math/vec3';
+import { Vec3, v3Add, v3Lerp, v3Normalize, v3Scale, v3Sub, vec3 } from '../math/vec3';
 import { AeroResult, WindConfig, evalTrueWindWorld } from '../physics/aeroVlmCpu';
 import { HydroResult } from '../physics/hydrostaticsCpu';
 import { KelvinWakeConfig } from '../physics/kelvinWakeCpu';
@@ -688,10 +688,11 @@ export class WebGPURenderer {
       }
     }
 
-    // Draw physical running rigging ropes (sheets, tacks, topping lifts, peak halyards, vangs!)
+    // Draw physical running rigging ropes (sheets, tacks, topping lifts, peak halyards, boom vangs!)
     if ((opts.showRiggingLines ?? true) && this.currentSailMesh?.clothTopology) {
+      const topo = this.currentSailMesh.clothTopology;
       const pos = this.currentSailMesh.positions;
-      for (const cable of this.currentSailMesh.clothTopology.cables) {
+      for (const cable of topo.cables) {
         if (cable.bilateral) continue; // Rigid booms & gaffs are already rendered as 3D timber/carbon spars
         const vi = cable.vertIdx * 3;
         const vLocal = vec3(pos[vi], pos[vi + 1], pos[vi + 2]);
@@ -701,11 +702,22 @@ export class WebGPURenderer {
           vLocal.z - cable.anchor.z,
         );
         const taut = dist >= cable.restLen * 0.96;
+        // Boom Vang / Kicker: render diagonally from mast base up to ~34% along the live boom!
+        let pAttachLocal = vLocal;
+        if (cable.visualBoomFrac !== undefined && cable.sailIndex < topo.sails.length) {
+          const ti = topo.sails[cable.sailIndex].vLuffFoot * 3;
+          const vTack = vec3(pos[ti], pos[ti + 1], pos[ti + 2]);
+          pAttachLocal = v3Lerp(vTack, vLocal, cable.visualBoomFrac);
+        }
         const pAnchorW = v3Add(hullOrigin, quatRotateVec3(state.quat, cable.anchor));
-        const pCornerW = v3Add(hullOrigin, quatRotateVec3(state.quat, vLocal));
-        // Warm taut hemp/spectra line vs muted slack lazy sheet
+        const pCornerW = v3Add(hullOrigin, quatRotateVec3(state.quat, pAttachLocal));
+        // Warm taut hemp/spectra line (amber-gold for taut boom vang) vs muted slack line
         if (taut) {
-          this.pushLine(pAnchorW, pCornerW, 0.88, 0.78, 0.54);
+          if (cable.visualBoomFrac !== undefined) {
+            this.pushLine(pAnchorW, pCornerW, 0.96, 0.72, 0.24);
+          } else {
+            this.pushLine(pAnchorW, pCornerW, 0.88, 0.78, 0.54);
+          }
         } else {
           this.pushLine(pAnchorW, pCornerW, 0.42, 0.46, 0.52);
         }

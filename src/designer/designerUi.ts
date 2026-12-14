@@ -217,7 +217,17 @@ export class DesignerUiController {
   private testRudderValEl: HTMLElement | null = null;
   private testGroupSliders = new Map<
     string,
-    { input: HTMLInputElement; valEl: HTMLElement; autoCheck: HTMLInputElement; controlKind: TrimControlKind }
+    {
+      input: HTMLInputElement;
+      valEl: HTMLElement;
+      autoCheck: HTMLInputElement;
+      controlKind: TrimControlKind;
+      minDeg: number;
+      vangInput?: HTMLInputElement;
+      vangValEl?: HTMLElement;
+      jibCarInput?: HTMLInputElement;
+      jibCarValEl?: HTMLElement;
+    }
   >();
   private testStability?: StabilitySummary;
 
@@ -394,9 +404,20 @@ export class DesignerUiController {
         if (activeEl !== refs.input) refs.input.value = String(Math.round(val));
         refs.valEl.textContent = `${val >= 0 ? '+' : ''}${val.toFixed(0)}°`;
       } else {
-        const mag = Math.abs(val);
+        const mag = Math.max(refs.minDeg, Math.abs(val));
         if (activeEl !== refs.input) refs.input.value = String(Math.round(mag));
-        refs.valEl.textContent = mag < 0.5 ? '0° Center' : `${mag.toFixed(0)}° · ${leeSide}`;
+        refs.valEl.textContent =
+          refs.minDeg === 0 && mag < 0.5 ? '0° Center' : `${mag.toFixed(0)}° · ${leeSide}`;
+        if (refs.vangInput && refs.vangValEl) {
+          const vp = Math.round((state.sailTrim.groupVangFrac?.[gid] ?? state.sailTrim.vangFrac ?? 0.75) * 100);
+          if (activeEl !== refs.vangInput) refs.vangInput.value = String(vp);
+          refs.vangValEl.textContent = vp < 3 ? '0% Loose' : vp > 97 ? '100% Hard' : `${vp}%`;
+        }
+        if (refs.jibCarInput && refs.jibCarValEl) {
+          const cp = Math.round((state.sailTrim.groupJibCarFrac?.[gid] ?? state.sailTrim.jibCarFrac ?? 0) * 100);
+          if (activeEl !== refs.jibCarInput) refs.jibCarInput.value = String(cp);
+          refs.jibCarValEl.textContent = Math.abs(cp) < 3 ? 'Mid' : cp > 0 ? `+${cp}% Fwd` : `${cp}% Aft`;
+        }
       }
     }
   }
@@ -1241,7 +1262,13 @@ export class DesignerUiController {
     // Shared Cloth & Aerodynamic Cut Parameters
     box.append(
       this.makeSlider('Broadseam Camber', 0.05, 0.25, 0.005, s.camberRatio, (v) => { s.camberRatio = v; triggerRig(); }, (v) => `${(v * 100).toFixed(1)}%`),
-      this.makeSlider('Upper Twist', 0, 18, 1, s.twistDeg, (v) => { s.twistDeg = v; triggerRig(); }, (v) => `${v.toFixed(0)}°`),
+    );
+    if (s.kind !== 'square' && s.kind !== 'spinnaker') {
+      box.appendChild(
+        this.makeSlider('Upper Twist', 0, 18, 1, s.twistDeg, (v) => { s.twistDeg = v; triggerRig(); }, (v) => `${v.toFixed(0)}°`),
+      );
+    }
+    box.appendChild(
       this.makeSlider('Cloth Weight (Flax↔Dacron)', 0.24, 0.78, 0.02, s.arealDensityKgM2, (v) => { s.arealDensityKgM2 = v; triggerRig(); }, (v) => `${v.toFixed(2)} kg/m²`),
     );
     if (s.kind !== 'square' && s.kind !== 'spinnaker' && s.kind !== 'jib') {
@@ -1523,6 +1550,8 @@ export class DesignerUiController {
       sailTrim: {
         ...this.testDrive.sailTrim,
         groupAnglesDeg: { ...(this.testDrive.sailTrim.groupAnglesDeg ?? {}) },
+        groupVangFrac: { ...(this.testDrive.sailTrim.groupVangFrac ?? {}) },
+        groupJibCarFrac: { ...(this.testDrive.sailTrim.groupJibCarFrac ?? {}) },
       },
     });
 
@@ -1616,12 +1645,21 @@ export class DesignerUiController {
 
           const curAngle = this.testDrive.sailTrim.groupAnglesDeg?.[g.id] ?? 0;
           const isBrace = g.controlKind === 'brace';
+          const groupSails = this.blueprint.sails.filter((s) => s.trimGroupId === g.id);
+          const isHeadsailGroup =
+            !isBrace &&
+            groupSails.length > 0 &&
+            groupSails.every((s) => s.kind === 'jib' || s.kind === 'spinnaker');
+          const hasBermudanMain = !isBrace && groupSails.some((s) => s.kind === 'main');
+          const hasJib = !isBrace && groupSails.some((s) => s.kind === 'jib');
+          const minDeg = isBrace ? -55 : isHeadsailGroup ? 8 : 0;
+          const maxDeg = isBrace ? 55 : 80;
           const sl = this.makeSliderWithRefs(
             isBrace ? 'Yard Brace' : 'Sheet Ease',
-            isBrace ? -55 : 0,
-            isBrace ? 55 : 80,
+            minDeg,
+            maxDeg,
             1,
-            isBrace ? curAngle : Math.abs(curAngle),
+            isBrace ? curAngle : Math.max(minDeg, Math.abs(curAngle)),
             (v) => {
               this.testDrive.groupAutoTrim[g.id] = false;
               autoChk.checked = false;
@@ -1631,19 +1669,85 @@ export class DesignerUiController {
                 this.testDrive.sailTrim.yardBraceDeg = v;
               } else {
                 const lee = this.testDrive.sailTrim.camberSign < 0 ? -1 : 1;
-                this.testDrive.sailTrim.groupAnglesDeg[g.id] = lee * v;
+                this.testDrive.sailTrim.groupAnglesDeg[g.id] = lee * Math.max(minDeg, v);
               }
               emitDrive();
             },
-            (v) => (isBrace ? `${v >= 0 ? '+' : ''}${v.toFixed(0)}°` : v < 0.5 ? '0° Center' : `${v.toFixed(0)}° · ${leeSide()}`),
+            (v) =>
+              isBrace
+                ? `${v >= 0 ? '+' : ''}${v.toFixed(0)}°`
+                : minDeg === 0 && v < 0.5
+                  ? '0° Center'
+                  : `${v.toFixed(0)}° · ${leeSide()}`,
           );
+
+          gBox.append(top, sl.wrap);
+          let vangInput: HTMLInputElement | undefined;
+          let vangValEl: HTMLElement | undefined;
+          let jibCarInput: HTMLInputElement | undefined;
+          let jibCarValEl: HTMLElement | undefined;
+
+          if (hasBermudanMain) {
+            const curVangPct = Math.round(
+              (this.testDrive.sailTrim.groupVangFrac?.[g.id] ?? this.testDrive.sailTrim.vangFrac ?? 0.75) * 100,
+            );
+            const vSl = this.makeSliderWithRefs(
+              'Boom Vang (Kicker)',
+              0,
+              100,
+              2,
+              curVangPct,
+              (v) => {
+                this.testDrive.groupAutoTrim[g.id] = false;
+                autoChk.checked = false;
+                if (!this.testDrive.sailTrim.groupVangFrac) this.testDrive.sailTrim.groupVangFrac = {};
+                this.testDrive.sailTrim.groupVangFrac[g.id] = v / 100;
+                this.testDrive.sailTrim.vangFrac = v / 100;
+                emitDrive();
+              },
+              (v) => (v < 3 ? '0% Loose' : v > 97 ? '100% Hard' : `${Math.round(v)}%`),
+            );
+            vangInput = vSl.input;
+            vangValEl = vSl.valEl;
+            gBox.appendChild(vSl.wrap);
+          }
+
+          if (hasJib) {
+            const curCarPct = Math.round(
+              (this.testDrive.sailTrim.groupJibCarFrac?.[g.id] ?? this.testDrive.sailTrim.jibCarFrac ?? 0) * 100,
+            );
+            const cSl = this.makeSliderWithRefs(
+              'Fairlead Car (Twist)',
+              -100,
+              100,
+              5,
+              curCarPct,
+              (v) => {
+                this.testDrive.groupAutoTrim[g.id] = false;
+                autoChk.checked = false;
+                if (!this.testDrive.sailTrim.groupJibCarFrac) this.testDrive.sailTrim.groupJibCarFrac = {};
+                this.testDrive.sailTrim.groupJibCarFrac[g.id] = v / 100;
+                this.testDrive.sailTrim.jibCarFrac = v / 100;
+                emitDrive();
+              },
+              (v) => (Math.abs(v) < 3 ? 'Mid' : v > 0 ? `+${Math.round(v)}% Fwd` : `${Math.round(v)}% Aft`),
+            );
+            jibCarInput = cSl.input;
+            jibCarValEl = cSl.valEl;
+            gBox.appendChild(cSl.wrap);
+          }
+
           this.testGroupSliders.set(g.id, {
             input: sl.input,
             valEl: sl.valEl,
             autoCheck: autoChk,
             controlKind: g.controlKind,
+            minDeg,
+            vangInput,
+            vangValEl,
+            jibCarInput,
+            jibCarValEl,
           });
-          gBox.append(top, sl.wrap);
           driveSec.appendChild(gBox);
         }
 

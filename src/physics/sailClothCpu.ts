@@ -162,6 +162,7 @@ export function updateDynamicRiggingCables(
         topo.cables[cursor].restLen = effLen;
         topo.cables[cursor].bilateral = bilateral;
         topo.cables[cursor].compliance = c.compliance ?? 6e-7;
+        topo.cables[cursor].visualBoomFrac = c.visualBoomFrac;
         if (outStartLens && cursor < outStartLens.length) {
           outStartLens[cursor] = startLen;
         }
