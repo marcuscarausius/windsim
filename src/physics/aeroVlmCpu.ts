@@ -19,6 +19,10 @@ import { RigidBodyState, getHullOriginWorld } from './rigidBody';
 export const AIR_DENSITY = 1.225; // kg/m^3 at 15 deg C, sea level
 const INV_4PI = 1 / (4 * Math.PI);
 export const MAX_WAKE_RINGS = 384;
+/** Fixed physical Vatistas (n=2) vortex-core radius (m) applied ONLY between distinct sails to guard filament crossings */
+const INTER_SAIL_VATISTAS_CORE_M = 0.14;
+/** Strictly short-range distance (m) below which nearly-coincident panels from distinct sails soften off-diagonal VLM coupling */
+const COINCIDENT_PANEL_DIST_M = 0.12;
 
 export interface WindConfig {
   /** True wind speed at 10 m reference height (m/s) */
@@ -361,8 +365,17 @@ export class SailFreeWakeManager {
 
 /**
  * Desingularized Biot-Savart induced velocity from unit-circulation straight vortex segment (p1 -> p2) at obs.
+ * Optional `physCoreM > 0` applies a length-independent Vatistas (n = 2) physical core radius (m)
+ * whose error decays as (r_c / d)^4 so non-overlapping sails remain >99.8% exact while crossing filaments stay bounded.
  */
-export function biotSavartSegment(obs: Vec3, p1: Vec3, p2: Vec3, coreRatio = 0.04, minCore = 0.0): Vec3 {
+export function biotSavartSegment(
+  obs: Vec3,
+  p1: Vec3,
+  p2: Vec3,
+  coreRatio = 0.04,
+  minCore = 0.0,
+  physCoreM = 0.0,
+): Vec3 {
   const r0x = p2.x - p1.x, r0y = p2.y - p1.y, r0z = p2.z - p1.z;
   const r1x = obs.x - p1.x, r1y = obs.y - p1.y, r1z = obs.z - p1.z;
   const r2x = obs.x - p2.x, r2y = obs.y - p2.y, r2z = obs.z - p2.z;
@@ -374,29 +387,43 @@ export function biotSavartSegment(obs: Vec3, p1: Vec3, p2: Vec3, coreRatio = 0.0
   const l2 = Math.hypot(r2x, r2y, r2z);
   if (l1 < 1e-7 || l2 < 1e-7) return vec3(0, 0, 0);
 
-  // c = r1 x r2
+  // c = r1 x r2 (|c| = l0 * d_perp)
   const cx = r1y * r2z - r1z * r2y;
   const cy = r1z * r2x - r1x * r2z;
   const cz = r1x * r2y - r1y * r2x;
   const cSq = cx * cx + cy * cy + cz * cz;
 
   const coreSq = coreRatio * coreRatio * l0Sq + minCore * minCore * l0Sq + 1e-5;
+  let denom = cSq + coreSq;
+  if (physCoreM > 0.0) {
+    const dSq = cSq / l0Sq;
+    const rc2 = physCoreM * physCoreM;
+    denom = Math.sqrt(dSq * dSq + rc2 * rc2) * l0Sq + coreSq;
+  }
   const dotTerm =
     (r0x * r1x + r0y * r1y + r0z * r1z) / l1 -
     (r0x * r2x + r0y * r2y + r0z * r2z) / l2;
 
-  const scale = (INV_4PI * dotTerm) / (cSq + coreSq);
+  const scale = (INV_4PI * dotTerm) / denom;
   return vec3(cx * scale, cy * scale, cz * scale);
 }
 
 /**
  * Induced velocity of a closed 4-segment vortex ring (r0 -> r1 -> r2 -> r3 -> r0) with unit circulation.
  */
-export function biotSavartRing(obs: Vec3, r0: Vec3, r1: Vec3, r2: Vec3, r3: Vec3, minCore = 0.0): Vec3 {
-  const v0 = biotSavartSegment(obs, r0, r1, 0.04, minCore);
-  const v1 = biotSavartSegment(obs, r1, r2, 0.04, minCore);
-  const v2 = biotSavartSegment(obs, r2, r3, 0.04, minCore);
-  const v3 = biotSavartSegment(obs, r3, r0, 0.04, minCore);
+export function biotSavartRing(
+  obs: Vec3,
+  r0: Vec3,
+  r1: Vec3,
+  r2: Vec3,
+  r3: Vec3,
+  minCore = 0.0,
+  physCoreM = 0.0,
+): Vec3 {
+  const v0 = biotSavartSegment(obs, r0, r1, 0.04, minCore, physCoreM);
+  const v1 = biotSavartSegment(obs, r1, r2, 0.04, minCore, physCoreM);
+  const v2 = biotSavartSegment(obs, r2, r3, 0.04, minCore, physCoreM);
+  const v3 = biotSavartSegment(obs, r3, r0, 0.04, minCore, physCoreM);
   return vec3(v0.x + v1.x + v2.x + v3.x, v0.y + v1.y + v2.y + v3.y, v0.z + v1.z + v2.z + v3.z);
 }
 
@@ -791,7 +818,9 @@ export class AeroVlmCPU {
 
       for (let j = 0; j < N; j++) {
         const gj = geoms[j];
-        let vInd = biotSavartRing(gi.colloc, gj.r0, gj.r1, gj.r2, gj.r3);
+        const sameSail = gj.sailIndex === gi.sailIndex;
+        const physCore = sameSail ? 0.0 : INTER_SAIL_VATISTAS_CORE_M;
+        let vInd = biotSavartRing(gi.colloc, gj.r0, gj.r1, gj.r2, gj.r3, 0.0, physCore);
         if (config.freeSurfaceMirror) {
           const vMir = biotSavartRing(
             gi.colloc,
@@ -802,7 +831,25 @@ export class AeroVlmCPU {
           );
           vInd = v3Add(vInd, vMir);
         }
-        A[row + j] = v3Dot(vInd, gi.normal);
+        let aij = v3Dot(vInd, gi.normal);
+        if (i === j) {
+          // Strictly short-range (< 12 cm) diagonal Tikhonov shift when another sail overlaps this panel:
+          // regularizes the singular antisymmetric (+/- gamma) mode without distorting the symmetric mode!
+          let maxProx = 0;
+          for (let k = 0; k < N; k++) {
+            const gk = geoms[k];
+            if (gk.sailIndex === gi.sailIndex) continue;
+            const dColloc = v3Len(v3Sub(gi.colloc, gk.colloc));
+            if (dColloc < COINCIDENT_PANEL_DIST_M) {
+              const p = 1 - dColloc / COINCIDENT_PANEL_DIST_M;
+              if (p > maxProx) maxProx = p;
+            }
+          }
+          if (maxProx > 0) {
+            aij *= 1 + 0.18 * maxProx * maxProx;
+          }
+        }
+        A[row + j] = aij;
       }
     }
 
@@ -855,7 +902,8 @@ export class AeroVlmCPU {
           vIndY += gJ * (s0.y + s1.y + s2.y);
           vIndZ += gJ * (s0.z + s1.z + s2.z);
         } else {
-          const vr = biotSavartRing(gi.boundMid, gj.r0, gj.r1, gj.r2, gj.r3);
+          const physCore = gj.sailIndex === gi.sailIndex ? 0.0 : INTER_SAIL_VATISTAS_CORE_M;
+          const vr = biotSavartRing(gi.boundMid, gj.r0, gj.r1, gj.r2, gj.r3, 0.0, physCore);
           vIndX += gJ * vr.x;
           vIndY += gJ * vr.y;
           vIndZ += gJ * vr.z;

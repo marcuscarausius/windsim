@@ -219,6 +219,13 @@ export class DesignerUiController {
   private inspectorMetricsEl: HTMLElement | null = null;
   private inspectorBudgetEl: HTMLElement | null = null;
   private inspectorGzCanvas: HTMLCanvasElement | null = null;
+  private lastDesignSnapshot: DesignInspectorSnapshot | null = null;
+
+  // Scrollbar preservation across in-place re-renders within the same mode & step
+  private leftPanelEl: HTMLElement | null = null;
+  private rightPanelEl: HTMLElement | null = null;
+  private lastRenderedMode: DesignerAppMode | null = null;
+  private lastRenderedStep: DesignStep | null = null;
 
   // Test Mode live refs
   private testTelemetryEl: HTMLElement | null = null;
@@ -268,7 +275,7 @@ export class DesignerUiController {
     this.selectedSailId = bp.sails[0]?.id ?? null;
     this.selectedStayId = bp.stays?.[0]?.id ?? null;
     this.cb.onSelectionChanged({ mastId: this.selectedMastId, sailId: this.selectedSailId, stayId: this.selectedStayId });
-    this.render();
+    this.render(undefined, true);
   }
 
   public setMode(
@@ -286,6 +293,7 @@ export class DesignerUiController {
   }
 
   public updateDesignInspector(snap: DesignInspectorSnapshot): void {
+    this.lastDesignSnapshot = snap;
     if (this.mode !== 'design') return;
     if (this.inspectorMetricsEl) {
       const dispT = snap.massProps.totalMassKg / 1000;
@@ -496,8 +504,17 @@ export class DesignerUiController {
     }
   }
 
-  private render(testMassItems?: MassItem[]): void {
+  private render(testMassItems?: MassItem[], resetScroll = false): void {
+    const preserveScroll =
+      !resetScroll &&
+      this.lastRenderedMode === this.mode &&
+      (this.mode !== 'design' || this.lastRenderedStep === this.step);
+    const prevLeftScroll = preserveScroll && this.leftPanelEl ? this.leftPanelEl.scrollTop : 0;
+    const prevRightScroll = preserveScroll && this.rightPanelEl ? this.rightPanelEl.scrollTop : 0;
+
     this.root.innerHTML = '';
+    this.leftPanelEl = null;
+    this.rightPanelEl = null;
     this.inspectorMetricsEl = null;
     this.inspectorBudgetEl = null;
     this.inspectorGzCanvas = null;
@@ -508,22 +525,37 @@ export class DesignerUiController {
     const topBar = this.buildTopBar();
     this.root.appendChild(topBar);
 
+    let left: HTMLElement;
+    let right: HTMLElement;
     if (this.mode === 'design') {
-      const left = this.buildDesignLeftPanel();
-      const right = this.buildDesignRightPanel();
+      left = this.buildDesignLeftPanel();
+      right = this.buildDesignRightPanel();
       const hint = document.createElement('div');
       hint.className = 'hint-bar';
       hint.textContent =
         'Shipyard Design Mode (No Physics) · Left-drag: Orbit · Right-drag / Shift+drag: Pan · Scroll: Zoom';
       this.root.append(left, right, hint);
     } else {
-      const left = this.buildTestLeftPanel();
-      const right = this.buildTestRightPanel(testMassItems ?? []);
+      left = this.buildTestLeftPanel();
+      right = this.buildTestRightPanel(testMassItems ?? []);
       const hint = document.createElement('div');
       hint.className = 'hint-bar';
       hint.textContent =
         'Sea Trials · A/D or ←/→: Rudder · Space: Center Rudder · Left-drag: Orbit · Scroll: Zoom';
       this.root.append(left, right, hint);
+    }
+
+    this.leftPanelEl = left;
+    this.rightPanelEl = right;
+    this.lastRenderedMode = this.mode;
+    this.lastRenderedStep = this.step;
+
+    if (this.mode === 'design' && this.lastDesignSnapshot) {
+      this.updateDesignInspector(this.lastDesignSnapshot);
+    }
+    if (preserveScroll) {
+      left.scrollTop = prevLeftScroll;
+      right.scrollTop = prevRightScroll;
     }
   }
 
@@ -1085,7 +1117,7 @@ export class DesignerUiController {
       const del = this.makeBtn('×', () => {
         bp.stays = (bp.stays ?? []).filter((x) => x.id !== st.id);
         for (const sl of bp.sails) {
-          if (sl.stayId === st.id) sl.stayId = undefined;
+          if (sl.stayId === st.id) sl.stayId = bp.stays[0]?.id;
         }
         if (this.selectedStayId === st.id) this.selectedStayId = bp.stays[0]?.id ?? null;
         this.cb.onSelectionChanged({
@@ -1427,8 +1459,18 @@ export class DesignerUiController {
           luffMount,
           (val) => {
             s.luffMount = val;
-            if (val === 'stay' && !s.stayId && (bp.stays?.length ?? 0) > 0) {
-              s.stayId = bp.stays![0].id;
+            if (val === 'stay') {
+              bp.stays ??= [];
+              if (bp.stays.length === 0) {
+                const st = createDefaultStayForHull(bp, 0);
+                bp.stays.push(st);
+                this.selectedStayId = st.id;
+              }
+              if (!s.stayId || !bp.stays.some((st) => st.id === s.stayId)) {
+                s.stayId = bp.stays[0].id;
+              }
+            } else if (val === 'flying') {
+              s.stayId = undefined;
             }
             triggerRig();
             this.render();
@@ -1441,70 +1483,92 @@ export class DesignerUiController {
           this.makeSlider('Tack Height (% Mast)', 0.04, 0.80, 0.02, s.zFootFrac, (v) => { s.zFootFrac = v; if (s.zHeadFrac < v + 0.14) s.zHeadFrac = Math.min(0.98, v + 0.14); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
           this.makeSlider('Head / Throat (% Mast)', 0.24, 0.98, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = Math.max(s.zFootFrac + 0.14, v); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
         );
-      } else {
+      } else if (luffMount === 'stay') {
         const stayList = bp.stays ?? [];
         if (stayList.length > 0) {
-          const stayOpts: Array<[string, string]> = [
-            ...stayList.map((st): [string, string] => [st.id, st.name]),
-            ['__legacy__', 'Custom / Legacy Tack Point'],
-          ];
+          const hasValidStay = !!s.stayId && stayList.some((st) => st.id === s.stayId);
+          const stayOpts: Array<[string, string]> = hasValidStay
+            ? stayList.map((st): [string, string] => [st.id, st.name])
+            : [['', '— Select Standing Stay —'], ...stayList.map((st): [string, string] => [st.id, st.name])];
           box.appendChild(
-            this.makeSelectRow('Standing Stay', stayOpts, s.stayId ?? '__legacy__', (val) => {
-              s.stayId = val === '__legacy__' ? undefined : val;
+            this.makeSelectRow('Standing Stay', stayOpts, hasValidStay ? s.stayId! : '', (val) => {
+              if (!val) return;
+              s.stayId = val;
               triggerRig();
               this.render();
             }),
           );
-        }
-        if (s.stayId && stayList.some((st) => st.id === s.stayId)) {
-          box.append(
-            this.makeSlider('Stay Foot Pos (%)', 0.0, 0.72, 0.02, s.stayFootFrac ?? 0.02, (v) => { s.stayFootFrac = v; if ((s.stayHeadFrac ?? 0.96) < v + 0.16) s.stayHeadFrac = Math.min(1.0, v + 0.16); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-            this.makeSlider('Stay Head Pos (%)', 0.20, 1.0, 0.02, s.stayHeadFrac ?? 0.96, (v) => { s.stayHeadFrac = Math.max((s.stayFootFrac ?? 0.02) + 0.16, v); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-          );
-        } else {
-          const tackOpts: Array<[SailTackTarget, string]> = [
-            ['bow', 'Bow Stem'],
-            ...(bp.bowsprit.enabled
-              ? ([
-                  ['bowspritTip', 'Bowsprit Tip'],
-                  ['bowspritMid', 'Bowsprit Midpoint'],
-                ] as Array<[SailTackTarget, string]>)
-              : []),
-            ...(bp.masts.length > 1 ? ([['mast', 'Forward Mast (Staysail)']] as Array<[SailTackTarget, string]>) : []),
-          ];
-          box.appendChild(
-            this.makeSelectRow<SailTackTarget>('Tack Attachment', tackOpts, s.tackTarget, (val) => {
-              s.tackTarget = val;
-              if (val === 'mast' && !s.tackMastId) {
-                s.tackMastId = bp.masts.find((m) => m.id !== s.mastId)?.id;
-              }
-              triggerRig();
-              this.render();
-            }),
-          );
-          if (s.tackTarget === 'mast') {
-            const otherMasts = bp.masts.filter((m) => m.id !== s.mastId);
-            if (otherMasts.length > 0) {
-              box.appendChild(
-                this.makeSelectRow(
-                  'Tack Mast',
-                  otherMasts.map((m) => [m.id, m.name]),
-                  s.tackMastId ?? otherMasts[0].id,
-                  (val) => {
-                    s.tackMastId = val;
-                    triggerRig();
-                  },
-                ),
-              );
-              box.appendChild(
-                this.makeSlider('Tack Height on Mast', 0.05, 0.65, 0.02, s.tackHeightFrac, (v) => { s.tackHeightFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-              );
-            }
+          if (hasValidStay) {
+            box.append(
+              this.makeSlider('Stay Foot Pos (%)', 0.0, 0.72, 0.02, s.stayFootFrac ?? 0.02, (v) => { s.stayFootFrac = v; if ((s.stayHeadFrac ?? 0.96) < v + 0.16) s.stayHeadFrac = Math.min(1.0, v + 0.16); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+              this.makeSlider('Stay Head Pos (%)', 0.20, 1.0, 0.02, s.stayHeadFrac ?? 0.96, (v) => { s.stayHeadFrac = Math.max((s.stayFootFrac ?? 0.02) + 0.16, v); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+            );
           }
-          box.appendChild(
-            this.makeSlider('Head Height (% Mast)', 0.35, 0.98, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-          );
+        } else {
+          const noStayRow = document.createElement('div');
+          noStayRow.className = 'btn-row';
+          noStayRow.style.marginBottom = '6px';
+          const addStayBtn = this.makeBtn('+ Create Standing Stay', () => {
+            bp.stays ??= [];
+            const st = createDefaultStayForHull(bp, bp.stays.length);
+            bp.stays.push(st);
+            s.stayId = st.id;
+            this.selectedStayId = st.id;
+            this.cb.onSelectionChanged({
+              mastId: this.selectedMastId,
+              sailId: this.selectedSailId,
+              stayId: this.selectedStayId,
+            });
+            triggerRig();
+            this.render();
+          });
+          noStayRow.appendChild(addStayBtn);
+          box.appendChild(noStayRow);
         }
+      } else {
+        // Flying luff (tack & head pinned only, e.g. Spinnaker / Gennaker)
+        const tackOpts: Array<[SailTackTarget, string]> = [
+          ['bow', 'Bow Stem'],
+          ...(bp.bowsprit.enabled
+            ? ([
+                ['bowspritTip', 'Bowsprit Tip'],
+                ['bowspritMid', 'Bowsprit Midpoint'],
+              ] as Array<[SailTackTarget, string]>)
+            : []),
+          ...(bp.masts.length > 1 ? ([['mast', 'Forward Mast (Staysail)']] as Array<[SailTackTarget, string]>) : []),
+        ];
+        box.appendChild(
+          this.makeSelectRow<SailTackTarget>('Tack Attachment', tackOpts, s.tackTarget, (val) => {
+            s.tackTarget = val;
+            if (val === 'mast' && !s.tackMastId) {
+              s.tackMastId = bp.masts.find((m) => m.id !== s.mastId)?.id;
+            }
+            triggerRig();
+            this.render();
+          }),
+        );
+        if (s.tackTarget === 'mast') {
+          const otherMasts = bp.masts.filter((m) => m.id !== s.mastId);
+          if (otherMasts.length > 0) {
+            box.appendChild(
+              this.makeSelectRow(
+                'Tack Mast',
+                otherMasts.map((m) => [m.id, m.name]),
+                s.tackMastId ?? otherMasts[0].id,
+                (val) => {
+                  s.tackMastId = val;
+                  triggerRig();
+                },
+              ),
+            );
+            box.appendChild(
+              this.makeSlider('Tack Height on Mast', 0.05, 0.65, 0.02, s.tackHeightFrac, (v) => { s.tackHeightFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+            );
+          }
+        }
+        box.appendChild(
+          this.makeSlider('Head Height (% Mast)', 0.35, 0.98, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+        );
       }
 
       box.appendChild(
@@ -1559,6 +1623,14 @@ export class DesignerUiController {
         );
         if (headSpar === 'none' && bp.masts.length > 0) {
           const aftDefault = bp.masts.find((m) => m.id !== s.mastId)?.id ?? s.mastId;
+          const sheetGroups = bp.trimGroups.filter((g) => g.controlKind === 'sheet');
+          const peakChOpts: Array<[string, string]> = [
+            ['', 'Same as Clew Sheet'],
+            ...sheetGroups.map((g): [string, string] => [g.id, g.name]),
+            ['__new__', '+ Create New Channel'],
+          ];
+          const curPeakCh =
+            s.peakTrimGroupId && sheetGroups.some((g) => g.id === s.peakTrimGroupId) ? s.peakTrimGroupId : '';
           box.append(
             this.makeSelectRow(
               'Peak Halyard Mast',
@@ -1570,6 +1642,21 @@ export class DesignerUiController {
               },
             ),
             this.makeSlider('Peak Halyard Height (%)', 0.35, 0.99, 0.01, s.peakHeightFrac ?? 0.96, (v) => { s.peakHeightFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+            this.makeSelectRow('Peak Halyard Channel', peakChOpts, curPeakCh, (val) => {
+              if (val === '__new__') {
+                const newId = `halyard_${Date.now().toString(36)}`;
+                bp.trimGroups.push({
+                  id: newId,
+                  name: `${s.name} Peak Halyard`,
+                  controlKind: 'sheet',
+                });
+                s.peakTrimGroupId = newId;
+              } else {
+                s.peakTrimGroupId = val || undefined;
+              }
+              triggerRig();
+              this.render();
+            }),
           );
         }
       }
@@ -1680,7 +1767,7 @@ export class DesignerUiController {
     const tgList = document.createElement('div');
     tgList.className = 'item-list';
     for (const g of bp.trimGroups) {
-      const count = bp.sails.filter((s) => s.trimGroupId === g.id).length;
+      const count = bp.sails.filter((s) => s.trimGroupId === g.id || s.peakTrimGroupId === g.id).length;
       const row = document.createElement('div');
       row.className = 'item-card';
       const inp = document.createElement('input');
@@ -2013,6 +2100,10 @@ export class DesignerUiController {
           const curAngle = this.testDrive.sailTrim.groupAnglesDeg?.[g.id] ?? 0;
           const isBrace = g.controlKind === 'brace';
           const groupSails = this.blueprint.sails.filter((s) => s.trimGroupId === g.id);
+          const isPeakHalyardOnly =
+            !isBrace &&
+            groupSails.length === 0 &&
+            this.blueprint.sails.some((s) => s.peakTrimGroupId === g.id);
           const isHeadsailGroup =
             !isBrace &&
             groupSails.length > 0 &&
@@ -2030,7 +2121,7 @@ export class DesignerUiController {
           const minDeg = isBrace ? -55 : isHeadsailGroup ? 8 : 0;
           const maxDeg = isBrace ? 55 : 80;
           const sl = this.makeSliderWithRefs(
-            isBrace ? 'Yard Brace' : 'Sheet Ease',
+            isBrace ? 'Yard Brace' : isPeakHalyardOnly ? 'Peak Halyard Ease' : 'Sheet Ease',
             minDeg,
             maxDeg,
             1,

@@ -162,7 +162,13 @@ function buildDesignOverlayLines(
       const c = v3Add(origin, sc.leechHead);
       const d = v3Add(origin, sc.luffHead);
       push(a, b, 1.0, 0.85, 0.20);
-      push(b, c, 1.0, 0.85, 0.20);
+      if (sc.leechClew) {
+        const cl = v3Add(origin, sc.leechClew);
+        push(b, cl, 1.0, 0.85, 0.20);
+        push(cl, c, 1.0, 0.85, 0.20);
+      } else {
+        push(b, c, 1.0, 0.85, 0.20);
+      }
       push(c, d, 1.0, 0.85, 0.20);
       push(d, a, 1.0, 0.85, 0.20);
     }

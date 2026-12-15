@@ -221,6 +221,8 @@ export interface CustomSailBlueprint {
   peakMastId?: string;
   /** Height fraction along peakMastId [0.25..0.99] */
   peakHeightFrac?: number;
+  /** Optional separate trim group ID for a sparless 4-sided sail's flying peak halyard (omitted = shares trimGroupId with clew sheet) */
+  peakTrimGroupId?: string;
   /** Clew sheeting lead geometry: centerline deck traveler, dual deck fairleads, or elevated mast block */
   clewLead?: SailClewLead;
   /** Target mast ID when clewLead === 'mastBlock' */

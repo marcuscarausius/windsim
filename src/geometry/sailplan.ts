@@ -12,7 +12,7 @@ export type SailKind =
   | 'spinnaker';
 
 export type SailEdgeName = 'luff' | 'leech' | 'head' | 'foot';
-export type SailCornerName = 'luffFoot' | 'leechFoot' | 'leechHead' | 'luffHead';
+export type SailCornerName = 'luffFoot' | 'leechFoot' | 'leechHead' | 'luffHead' | 'clew';
 export type SailLoadRouteMode = 'none' | 'clew' | 'clewAndPeak';
 
 export interface SailAttachmentSpec {
@@ -40,8 +40,15 @@ export interface SailAttachmentSpec {
   bellyMode?: 'forward' | 'lateral';
   /** Optional warp/weft CST membrane compliance (m^2/N) */
   stretchCompliance?: number;
-  /** Which narrow tip edge acts as a stiff bilateral plate ('head' = standard triangle, 'leech' = high-clew triangle, 'none' = 4-sided quad) */
-  headboardEdge?: 'head' | 'leech' | 'none';
+  /** Which narrow tip edge(s) act as stiff bilateral plates ('head' = standard triangle, 'foot' = pure inverted triangle, 'both' = mid-height high-clew triangle, 'none' = 4-sided quad) */
+  headboardEdge?: 'head' | 'foot' | 'both' | 'leech' | 'none';
+  /**
+   * Optional normalized span location [0..1] of the clew apex along u = 1 for high-clew / inverted
+   * triangular sails. When omitted or <= 0, the clew is at leechFoot (v = 0). When >= 0.90, the clew
+   * sits at leechHead (v = 1). When in (0, 0.90), the clew snaps to a coarse VLM grid row along u = 1
+   * so both Tack->Clew and Clew->Head act as full-span Kutta trailing edges!
+   */
+  clewVFrac?: number;
 }
 
 export interface SailTrimState {
@@ -133,18 +140,19 @@ export interface SailSpec {
   attachment?: SailAttachmentSpec;
   /** Optional assigned trim group ID (A18 generalization) */
   trimGroupId?: string;
-  /** Evaluate the 4 un-cambered hull-local corners (luffFoot, leechFoot, leechHead, luffHead) for current trim */
+  /** Evaluate the 4 un-cambered hull-local corners (plus optional mid-leech clew apex for high-clew triangles) for current trim */
   evalCorners: (trim: SailTrimState) => {
     luffFoot: Vec3;
     leechFoot: Vec3;
     leechHead: Vec3;
     luffHead: Vec3;
+    leechClew?: Vec3;
   };
   /** Optional running-rigging cable specs evaluated dynamically from current trim */
   evalRigging?: (trim: SailTrimState) => {
     /** Hull-local anchor points & max cable lengths for free sail corners */
     cables: Array<{
-      corner: 'luffFoot' | 'leechFoot' | 'leechHead' | 'luffHead';
+      corner: SailCornerName;
       anchor: Vec3;
       restLen: number;
       /** If true, enforces bilateral rigid spar length (boom / gaff) instead of unilateral rope */
@@ -196,7 +204,7 @@ export interface SailClothCable {
   /** Cloth vertex index attached to this sheet/tack/vang/spar cable */
   vertIdx: number;
   sailIndex: number;
-  corner: 'luffFoot' | 'leechFoot' | 'leechHead' | 'luffHead';
+  corner: SailCornerName;
   anchor: Vec3;
   restLen: number;
   bilateral: boolean;
@@ -229,12 +237,14 @@ export interface SailClothSailRange {
   vLeechFoot: number;
   vLeechHead: number;
   vLuffHead: number;
+  /** Active sheeted clew cloth vertex (equals vLeechFoot on standard sails, vAt(cNu, cIvClew) on high-clew sails) */
+  vClew: number;
   /** Characteristic chord/span scale for analytical air added-mass regularization (m) */
   charLength: number;
   arealDensity: number;
   /** Data-driven conservative load-path routing mode */
   loadRouteMode: SailLoadRouteMode;
-  /** Bitmask of rigged hardware corners (1=luffFoot, 2=leechFoot, 4=leechHead, 8=luffHead) */
+  /** Bitmask of rigged hardware corners (1=luffFoot, 2=leechFoot, 4=leechHead, 8=luffHead, 16=clew) */
   riggedCornerMask: number;
 }
 
@@ -1127,25 +1137,39 @@ export function createSailPlanForRig(rigStyle: 'frigate' | 'cutter' | 'sloop' | 
 }
 
 /**
- * Evaluate the smooth designed 3D cambered point on a sail at normalized (u, v) in [0..1].
+ * Evaluate the smooth designed 3D cambered point on a sail at normalized (u, vGrid) in [0..1],
+ * supporting both straight 4-corner leeches and full-span bent leeches (`corners.leechClew` at `vGridClew`).
  * Used both for initial cloth placement and for extracting the intrinsic broadseamed CST rest metric!
  */
 function evalDesignedCamberedPoint(
   sail: SailSpec,
-  corners: { luffFoot: Vec3; leechFoot: Vec3; leechHead: Vec3; luffHead: Vec3 },
+  corners: { luffFoot: Vec3; leechFoot: Vec3; leechHead: Vec3; luffHead: Vec3; leechClew?: Vec3 },
   bellyDir: Vec3,
   u: number,
-  v: number,
+  vGrid: number,
+  vLuff: number,
+  vGridClew: number,
+  vLuffClew: number,
 ): Vec3 {
-  const pLuff = v3Lerp(corners.luffFoot, corners.luffHead, v);
-  let pLeech = v3Lerp(corners.leechFoot, corners.leechHead, v);
+  const pLuff = v3Lerp(corners.luffFoot, corners.luffHead, vLuff);
+  let pLeech: Vec3;
+  if (corners.leechClew && vGridClew > 1e-4 && vGridClew < 1 - 1e-4) {
+    if (vGrid <= vGridClew) {
+      pLeech = v3Lerp(corners.leechFoot, corners.leechClew, vGrid / vGridClew);
+    } else {
+      pLeech = v3Lerp(corners.leechClew, corners.leechHead, (vGrid - vGridClew) / (1 - vGridClew));
+    }
+  } else {
+    pLeech = v3Lerp(corners.leechFoot, corners.leechHead, vGrid);
+  }
   let localBelly = bellyDir;
 
-  // Apply designed upper-span aerodynamic twist around the luff axis for luff-pinned sails without
-  // an articulated peak spar or high-clew point convergence.
+  // Apply designed upper-span aerodynamic twist around the luff axis above the sheeted clew
+  // for luff-pinned sails without an articulated peak spar.
   if (
     sail.twistRad > 1e-4 &&
-    v > 1e-4 &&
+    vLuff > vLuffClew + 1e-4 &&
+    vLuffClew < 0.99 &&
     sail.attachment?.headboardEdge !== 'leech' &&
     (sail.kind === 'main' || sail.kind === 'jib' || sail.kind === 'lateen')
   ) {
@@ -1155,14 +1179,15 @@ function evalDesignedCamberedPoint(
       const luffAxis = v3Scale(luffVec, 1 / luffLen);
       const chordVec = v3Sub(pLeech, pLuff);
       const twistSign = v3Dot(v3Cross(luffAxis, chordVec), bellyDir) >= 0 ? 1 : -1;
-      const twistAng = twistSign * sail.twistRad * Math.pow(v, 1.5);
+      const vAbove = (vLuff - vLuffClew) / Math.max(1e-4, 1 - vLuffClew);
+      const twistAng = twistSign * sail.twistRad * Math.pow(vAbove, 1.5);
       pLeech = rotAroundAxis3D(pLeech, pLuff, luffAxis, twistAng);
       localBelly = v3Sub(rotAroundAxis3D(v3Add(pLuff, bellyDir), pLuff, luffAxis, twistAng), pLuff);
     }
   }
 
   const localChord = v3Len(v3Sub(pLeech, pLuff));
-  const spanEnv = Math.sin(Math.PI * (0.12 + 0.76 * v));
+  const spanEnv = Math.sin(Math.PI * (0.12 + 0.76 * vLuff));
 
   const dp = sail.draftPos;
   let camberShape: number;
@@ -1225,7 +1250,8 @@ interface ResolvedSailAttachment {
   reversibleEdges: boolean;
   bellyMode: 'forward' | 'lateral';
   stretchCompliance: number;
-  headboardEdge: 'head' | 'leech' | 'none';
+  headboardEdge: 'head' | 'foot' | 'both' | 'leech' | 'none';
+  clewVFrac?: number;
 }
 
 const CORNER_BIT: Record<SailCornerName, number> = {
@@ -1233,6 +1259,7 @@ const CORNER_BIT: Record<SailCornerName, number> = {
   leechFoot: 2,
   leechHead: 4,
   luffHead: 8,
+  clew: 16,
 };
 
 function resolveSailAttachment(sail: SailSpec, footLen: number): ResolvedSailAttachment {
@@ -1300,6 +1327,7 @@ function resolveSailAttachment(sail: SailSpec, footLen: number): ResolvedSailAtt
     bellyMode: a?.bellyMode ?? (k === 'square' ? 'forward' : 'lateral'),
     stretchCompliance: a?.stretchCompliance ?? (k === 'square' ? 6.5e-6 : 4.2e-6),
     headboardEdge: a?.headboardEdge ?? (k === 'main' || k === 'jib' ? 'head' : 'none'),
+    clewVFrac: a?.clewVFrac,
   };
 }
 
@@ -1339,12 +1367,27 @@ export function buildSailMesh(
   for (let sIdx = 0; sIdx < plan.sails.length; sIdx++) {
     const sail = plan.sails[sIdx];
     const corners = sail.evalCorners(trim);
-    const { luffFoot, leechFoot, luffHead } = corners;
+    const { luffFoot, leechFoot, leechHead, luffHead, leechClew } = corners;
     const { nu, nv } = sail;
     const cNu = nu * sub;
     const cNv = nv * sub;
 
-    const footVec = v3Sub(leechFoot, luffFoot);
+    const rawClewV = sail.attachment?.clewVFrac;
+    const ivClew =
+      rawClewV === undefined
+        ? 0
+        : rawClewV >= 0.90
+          ? nv
+          : Math.max(0, Math.min(nv, Math.round(rawClewV * nv)));
+    const cIvClew = ivClew * sub;
+    const vGridClew = ivClew / nv;
+    const vLuffClew =
+      ivClew > 0 && ivClew < nv && rawClewV !== undefined
+        ? Math.max(0.12, Math.min(0.88, rawClewV))
+        : vGridClew;
+
+    const clewRef = leechClew ?? (ivClew === nv ? leechHead : leechFoot);
+    const footVec = v3Sub(clewRef, luffFoot);
     const footLen = v3Len(footVec);
     const att = resolveSailAttachment(sail, footLen);
     resolvedAttachments.push(att);
@@ -1365,15 +1408,23 @@ export function buildSailMesh(
 
     // 1. Build fine-grid vertices (cNu+1) x (cNv+1) with data-driven edge & corner pinning
     for (let iv = 0; iv <= cNv; iv++) {
-      const v = iv / cNv;
+      const vGrid = iv / cNv;
+      let vLuff = vGrid;
+      if (ivClew > 0 && ivClew < nv) {
+        if (vGrid <= vGridClew) {
+          vLuff = (vGrid / vGridClew) * vLuffClew;
+        } else {
+          vLuff = vLuffClew + ((vGrid - vGridClew) / (1 - vGridClew)) * (1 - vLuffClew);
+        }
+      }
       for (let iu = 0; iu <= cNu; iu++) {
         const u = iu / cNu;
-        const p = evalDesignedCamberedPoint(sail, corners, bellyDir, u, v);
+        const p = evalDesignedCamberedPoint(sail, corners, bellyDir, u, vGrid, vLuff, vGridClew, vLuffClew);
         posArr.push(p.x, p.y, p.z);
-        uvArr.push(u, v);
+        uvArr.push(u, vLuff);
         vertSailArr.push(sIdx);
         vertUArr.push(u);
-        vertVArr.push(v);
+        vertVArr.push(vLuff);
 
         let pinned = 0;
         if (
@@ -1388,7 +1439,8 @@ export function buildSailMesh(
           (iu === 0 && iv === 0 && att.pinnedCorners.has('luffFoot')) ||
           (iu === cNu && iv === 0 && att.pinnedCorners.has('leechFoot')) ||
           (iu === cNu && iv === cNv && att.pinnedCorners.has('leechHead')) ||
-          (iu === 0 && iv === cNv && att.pinnedCorners.has('luffHead'))
+          (iu === 0 && iv === cNv && att.pinnedCorners.has('luffHead')) ||
+          (iu === cNu && iv === cIvClew && att.pinnedCorners.has('clew'))
         ) {
           pinned = 1;
         }
@@ -1528,18 +1580,19 @@ export function buildSailMesh(
     };
 
     // 4a. Perimeter boltropes (stiff tension-only wire/hemp edges along luff, leech, foot, head;
-    //     narrow tip edge of triangular sails behaves as a bilateral headboard / clew-plate)
+    //     narrow tip edges of triangular/inverted-triangular sails behave as stiff bilateral boards)
     const boltropeComp = 1.2e-6;
     const leechComp = 7.5e-7;
-    const headBoardTop = att.headboardEdge === 'head';
+    const headBoardTop = att.headboardEdge === 'head' || att.headboardEdge === 'both';
+    const tackBoardBot = att.headboardEdge === 'foot' || att.headboardEdge === 'both';
     const clewBoardLeech = att.headboardEdge === 'leech';
     for (let iu = 0; iu < cNu; iu++) {
-      // Foot boltrope (iv = 0) & Head boltrope / headboard (iv = cNv)
-      addDist(vAt(iu, 0), vAt(iu + 1, 0), boltropeComp, 1, iu & 1);
+      // Foot boltrope / tack-board (iv = 0) & Head boltrope / headboard (iv = cNv)
+      addDist(vAt(iu, 0), vAt(iu + 1, 0), boltropeComp, tackBoardBot ? 0 : 1, iu & 1);
       addDist(vAt(iu, cNv), vAt(iu + 1, cNv), boltropeComp, headBoardTop ? 0 : 1, iu & 1);
     }
     for (let iv = 0; iv < cNv; iv++) {
-      // Luff boltrope (iu = 0) & taut Leech boltrope / clew-plate (iu = cNu)
+      // Luff boltrope (iu = 0) & taut Leech boltrope (iu = cNu)
       addDist(vAt(0, iv), vAt(0, iv + 1), boltropeComp, 1, 2 + (iv & 1));
       addDist(vAt(cNu, iv), vAt(cNu, iv + 1), leechComp, clewBoardLeech ? 0 : 1, 2 + (iv & 1));
     }
@@ -1547,20 +1600,21 @@ export function buildSailMesh(
     // 4b. 2-hop bending & batten constraints (stride-2 edges partitioned cleanly into 4 disjoint colors!)
     for (let iv = 0; iv <= cNv; iv++) {
       const isBatten = battenRows.has(iv);
-      const isHeadboard = headBoardTop && iv === cNv;
-      // Stiff fiberglass/wood battens & composite headboards keep airfoil arch; regular canvas wrinkles softly
+      const isHeadboard = (headBoardTop && iv === cNv) || (tackBoardBot && iv === 0);
+      // Stiff fiberglass/wood battens & composite headboards/tack-boards keep airfoil arch; regular canvas wrinkles softly
       const bendComp = isHeadboard ? 2.0e-5 : isBatten ? 3.0e-5 : 1.6e-3;
       const uni = isBatten || isHeadboard ? 0 : 1;
       for (let iu = 0; iu + 2 <= cNu; iu++) {
         addDist(vAt(iu, iv), vAt(iu + 2, iv), bendComp, uni, (iu >> 1) & 1);
       }
     }
-    // Vertical 2-hop (iv <-> iv+2): soft spanwise crease smoothing + bilateral clew-plate for high-clew sails (colors 2, 3)
+    // Vertical 2-hop (iv <-> iv+2): soft spanwise crease smoothing (skip sharp mid-leech clew kink at cIvClew)
     for (let iu = 0; iu <= cNu; iu++) {
       const isClewPlate = clewBoardLeech && iu === cNu;
       const vBendComp = isClewPlate ? 2.0e-5 : 2.2e-3;
       const vUni = isClewPlate ? 0 : 1;
       for (let iv = 0; iv + 2 <= cNv; iv++) {
+        if (iu === cNu && ivClew > 0 && ivClew < nv && iv + 1 === cIvClew) continue;
         addDist(vAt(iu, iv), vAt(iu, iv + 2), vBendComp, vUni, 2 + ((iv >> 1) & 1));
       }
     }
@@ -1635,27 +1689,67 @@ export function buildSailMesh(
           }
         }
       }
-      // Color 5: leech LRA tether from pinned masthead/throat/peak (0, cNv) to every free leech vertex (cNu, iv)
+      // Color 5: race-free leech LRA tethers from pinned luffHead / luffFoot to disjoint free leech vertices
       const iHead = vAt(0, cNv);
-      if (isPinnedArr[iHead]) {
-        for (let iv = 0; iv < cNv; iv++) {
-          const iLeech = vAt(cNu, iv);
-          if (isPinnedArr[iLeech]) continue;
-          const dLen = v3Len(v3Sub(pAt(iLeech), pAt(iHead))) * 1.002;
-          if (dLen > 1e-4) {
-            rawDistBuckets[5].push({ i0: iHead, i1: iLeech, restLen: dLen, compliance: lraComp, unilateral: 1, color: 5 });
+      const iTack = vAt(0, 0);
+      if (ivClew === 0) {
+        if (isPinnedArr[iHead]) {
+          for (let iv = 0; iv < cNv; iv++) {
+            const iLeech = vAt(cNu, iv);
+            if (isPinnedArr[iLeech]) continue;
+            const dLen = v3Len(v3Sub(pAt(iLeech), pAt(iHead))) * 1.002;
+            if (dLen > 1e-4) {
+              rawDistBuckets[5].push({ i0: iHead, i1: iLeech, restLen: dLen, compliance: lraComp, unilateral: 1, color: 5 });
+            }
+          }
+        }
+      } else if (ivClew === nv) {
+        // Pure inverted triangle: tether entire ascending Tack -> Clew leech directly to pinned luffFoot
+        if (isPinnedArr[iTack]) {
+          for (let iv = 1; iv <= cNv; iv++) {
+            const iLeech = vAt(cNu, iv);
+            if (isPinnedArr[iLeech]) continue;
+            const dLen = v3Len(v3Sub(pAt(iLeech), pAt(iTack))) * 1.002;
+            if (dLen > 1e-4) {
+              rawDistBuckets[5].push({ i0: iTack, i1: iLeech, restLen: dLen, compliance: lraComp, unilateral: 1, color: 5 });
+            }
+          }
+        }
+      } else {
+        // Bent full-span high-clew triangle: strictly disjoint subsets so each free vertex appears at most once!
+        // Lower aft edge (iv = 1 .. cIvClew - 1) -> pinned luffFoot; upper aft edge + clew (iv = cIvClew .. cNv - 1) -> pinned luffHead.
+        if (isPinnedArr[iTack]) {
+          for (let iv = 1; iv < cIvClew; iv++) {
+            const iLeech = vAt(cNu, iv);
+            if (isPinnedArr[iLeech]) continue;
+            const dLen = v3Len(v3Sub(pAt(iLeech), pAt(iTack))) * 1.004;
+            if (dLen > 1e-4) {
+              rawDistBuckets[5].push({ i0: iTack, i1: iLeech, restLen: dLen, compliance: lraComp, unilateral: 1, color: 5 });
+            }
+          }
+        }
+        if (isPinnedArr[iHead]) {
+          for (let iv = cIvClew; iv < cNv; iv++) {
+            const iLeech = vAt(cNu, iv);
+            if (isPinnedArr[iLeech]) continue;
+            const dLen = v3Len(v3Sub(pAt(iLeech), pAt(iHead))) * 1.004;
+            if (dLen > 1e-4) {
+              rawDistBuckets[5].push({ i0: iHead, i1: iLeech, restLen: dLen, compliance: lraComp, unilateral: 1, color: 5 });
+            }
           }
         }
       }
     }
 
     // 5. Running-rigging cables for free sail corners (sheets, tacks, clewlines, boom/gaff/sprit spars)
-    const cornerMap = {
+    const vClew = vAt(cNu, cIvClew);
+    const cornerMap: Record<SailCornerName, number> = {
       luffFoot: vAt(0, 0),
       leechFoot: vAt(cNu, 0),
       leechHead: vAt(cNu, cNv),
       luffHead: vAt(0, cNv),
-    } as const;
+      clew: vClew,
+    };
 
     if (sail.evalRigging) {
       const rig = sail.evalRigging(trim);
@@ -1717,6 +1811,7 @@ export function buildSailMesh(
       vLeechFoot: cornerMap.leechFoot,
       vLeechHead: cornerMap.leechHead,
       vLuffHead: cornerMap.luffHead,
+      vClew,
       charLength: Math.sqrt(Math.max(0.5, sailArea)),
       arealDensity: sail.arealDensityKgM2 ?? 0.45,
       loadRouteMode: att.loadRouteMode,
@@ -1771,14 +1866,18 @@ export function buildSailMesh(
       let extraMass = 0;
       if (i === sr.vLuffFoot) {
         extraMass = att.cornerMassKg.luffFoot ?? (sr.kind === 'square' ? 2.8 : 0);
+      } else if (i === sr.vClew && sr.vClew !== sr.vLeechFoot) {
+        extraMass = att.cornerMassKg.clew ?? (isLarge ? 2.5 : 0.7);
       } else if (i === sr.vLeechFoot) {
         extraMass =
           att.cornerMassKg.leechFoot ??
-          (sr.kind === 'main' || sr.kind === 'gaff' || sr.kind === 'junk'
-            ? isLarge ? 12.0 : 2.2
-            : sr.kind === 'square'
-              ? 2.8
-              : isLarge ? 2.5 : 0.7);
+          (sr.vClew !== sr.vLeechFoot
+            ? 0
+            : sr.kind === 'main' || sr.kind === 'gaff' || sr.kind === 'junk'
+              ? isLarge ? 12.0 : 2.2
+              : sr.kind === 'square'
+                ? 2.8
+                : isLarge ? 2.5 : 0.7);
       } else if (i === sr.vLeechHead) {
         extraMass =
           att.cornerMassKg.leechHead ??
@@ -1795,7 +1894,8 @@ export function buildSailMesh(
       (i === sr.vLuffFoot && (sr.riggedCornerMask & 1) !== 0) ||
       (i === sr.vLeechFoot && (sr.riggedCornerMask & 2) !== 0) ||
       (i === sr.vLeechHead && (sr.riggedCornerMask & 4) !== 0) ||
-      (i === sr.vLuffHead && (sr.riggedCornerMask & 8) !== 0);
+      (i === sr.vLuffHead && (sr.riggedCornerMask & 8) !== 0) ||
+      (i === sr.vClew && (sr.riggedCornerMask & 16) !== 0);
     addedMass[i] = (isRigCorner ? 0.14 : 0.55) * AIR_RHO * Math.min(sr.charLength, 6.0) * area;
   }
 

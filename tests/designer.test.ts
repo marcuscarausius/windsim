@@ -10,6 +10,7 @@ import {
   createDefaultMastForHull,
   createDefaultSailForMast,
   createInitialBlueprintTrim,
+  getActiveTrimGroups,
 } from '../src/designer/rigBuilder';
 import { STARTER_TEMPLATES, createStarterBlueprint } from '../src/designer/starterTemplates';
 import { HullFamily, MultihullLayout } from '../src/designer/vesselBlueprint';
@@ -443,10 +444,31 @@ describe('WindSim Shipyard Vessel Designer (Parametric Hulls, 8 Sail Types, Trim
     const fishC = topoAC.sails[2];
     expect(stayA.kind).toBe('jib');
     expect(fishC.kind).toBe('gaff');
-    // Fisherman (C) must have zero head spar track (sparless!) and flying peak halyard cable on leechHead
+    // Fisherman (C) must have zero head spar track (sparless!), independent sheet & peak halyard channels,
+    // and easing peak halyard changes ONLY leechHead restLen while leaving leechFoot sheet restLen untouched!
     expect(topoAC.sparTracks.some((tr) => tr.sailIndex === 2 && tr.vertIndices.length > 0)).toBe(false);
     expect(topoAC.cables.some((c) => c.sailIndex === 2 && c.corner === 'leechHead' && !c.bilateral)).toBe(true);
     expect(topoAC.cables.some((c) => c.sailIndex === 2 && c.corner === 'leechFoot' && !c.bilateral)).toBe(true);
+    const activeIds = getActiveTrimGroups(bpAC).map((g) => g.id);
+    expect(activeIds).toContain('fisherman_sheet');
+    expect(activeIds).toContain('fisherman_halyard');
+    const fishSpec = rigAC.sailPlan.sails[2];
+    const trimBase = {
+      ...trimAC,
+      groupAnglesDeg: { ...trimAC.groupAnglesDeg, fisherman_sheet: -15, fisherman_halyard: -15 },
+    };
+    const trimEasedPeak = {
+      ...trimAC,
+      groupAnglesDeg: { ...trimAC.groupAnglesDeg, fisherman_sheet: -15, fisherman_halyard: -55 },
+    };
+    const rigBase = fishSpec.evalRigging!(trimBase).cables;
+    const rigEasedPeak = fishSpec.evalRigging!(trimEasedPeak).cables;
+    const sheetBase = rigBase.find((c) => c.corner === 'leechFoot')!;
+    const sheetEased = rigEasedPeak.find((c) => c.corner === 'leechFoot')!;
+    const halBase = rigBase.find((c) => c.corner === 'leechHead')!;
+    const halEased = rigEasedPeak.find((c) => c.corner === 'leechHead')!;
+    expect(Math.abs(sheetEased.restLen - sheetBase.restLen), 'clew sheet unaffected by peak halyard ease').toBeLessThan(1e-6);
+    expect(halEased.restLen, 'peak halyard eases independently').toBeGreaterThan(halBase.restLen + 0.8);
     // Boomed Main Staysail (A) must have a bilateral boom cable + foot spar track
     expect(topoAC.cables.some((c) => c.sailIndex === 1 && c.bilateral)).toBe(true);
     expect(topoAC.sparTracks.some((tr) => tr.sailIndex === 1)).toBe(true);
@@ -483,11 +505,31 @@ describe('WindSim Shipyard Vessel Designer (Parametric Hulls, 8 Sail Types, Trim
     const meshAB = buildSailMesh(rigAB.sailPlan, trimAB, 2);
     const topSpec = rigAB.sailPlan.sails[3];
     const topCorners = topSpec.evalCorners(trimAB);
-    // High-clew shape: luff span >> trailing clew-plate span, and clew is elevated well above tack!
+    const topRange = meshAB.clothTopology!.sails[3];
+    // Full-span bent-leech high-clew shape:
+    // - u = 1 trailing edge spans nearly the full vertical luff height (zero corner bunching!)
+    // - active clew vertex vClew is elevated well above tack and carries the mast-block sheet cable!
     const luffSpan = v3Len(v3Sub(topCorners.luffHead, topCorners.luffFoot));
-    const clewSpan = v3Len(v3Sub(topCorners.leechHead, topCorners.leechFoot));
-    expect(luffSpan).toBeGreaterThan(clewSpan * 4);
-    expect(topCorners.leechFoot.z).toBeGreaterThan(topCorners.luffFoot.z + 1.5);
+    const leechSpan = v3Len(v3Sub(topCorners.leechHead, topCorners.leechFoot));
+    expect(leechSpan, 'u=1 trailing edge spans full vertical height').toBeGreaterThan(luffSpan * 0.78);
+    const clewPosZ = meshAB.positions[topRange.vClew * 3 + 2];
+    expect(clewPosZ, 'active clew vertex is elevated high above tack').toBeGreaterThan(topCorners.luffFoot.z + 1.5);
+    expect(
+      meshAB.clothTopology!.cables.some((c) => c.sailIndex === 3 && c.vertIdx === topRange.vClew && !c.bilateral),
+      'mast-block sheet cable attaches directly to active vClew vertex',
+    ).toBe(true);
+
+    // Verify GPU race-free LRA invariant on Color 4 & Color 5 (i0 pinned, no duplicate free i1 per color)
+    const topoAB = meshAB.clothTopology!;
+    for (const color of [4, 5]) {
+      const seenFree = new Set<number>();
+      for (let k = topoAB.distColorOffsets[color]; k < topoAB.distColorOffsets[color + 1]; k++) {
+        const dc = topoAB.distConstraints[k];
+        expect(topoAB.isPinned[dc.i0], `LRA color ${color} i0 must be pinned`).toBe(1);
+        expect(seenFree.has(dc.i1), `LRA color ${color} must not repeat free vertex ${dc.i1}`).toBe(false);
+        seenFree.add(dc.i1);
+      }
+    }
 
     const clothAB = new SailClothCPU();
     clothAB.initFromMesh(meshAB);
@@ -501,5 +543,42 @@ describe('WindSim Shipyard Vessel Designer (Parametric Hulls, 8 Sail Types, Trim
     expect(lastClothAB.allFinite).toBe(true);
     expect(lastClothAB.maxClothSpeed).toBeLessThan(18);
     expect(lastAeroAB.sailForceWorld.x).toBeGreaterThan(800);
+
+    // Verify UVLM free-vortex wake ribbons shed across the full vertical span of the high-clew sail
+    // (not bunched at one corner!)
+    const tePanelsAll = meshAB.panels.filter((p) => p.isTrailingEdge);
+    const topRibbonZs: number[] = [];
+    for (let tIdx = 0; tIdx < tePanelsAll.length; tIdx++) {
+      if (tePanelsAll[tIdx].sailIndex === 3 && tIdx < lastAeroAB.wakeRibbons.length) {
+        const startPt = lastAeroAB.wakeRibbons[tIdx].points[0];
+        if (startPt) topRibbonZs.push(startPt.z);
+      }
+    }
+    expect(topRibbonZs.length).toBe(topSpec.nv);
+    const wakeSpanZ = Math.max(...topRibbonZs) - Math.min(...topRibbonZs);
+    expect(wakeSpanZ, 'high-clew UVLM wake ribbons span > 65% of luff height').toBeGreaterThan(luffSpan * 0.65);
+
+    // Also verify pure upside-down / inverted triangle (clewHeightFrac = 0.96 -> ivClew = nv, headboardEdge = 'foot')
+    const bpInv = createStarterBlueprint('schooner_cherubini_48');
+    bpInv.sails = bpInv.sails.filter((s) => s.id !== 'schooner_fisherman');
+    const invSail = createComposableSailPreset(bpInv, 'topmast_staysail', foreMast, bpInv.sails.length);
+    invSail.clewHeightFrac = 0.96;
+    bpInv.sails.push(invSail);
+    const rigInv = buildRigFromBlueprint(bpInv, hullAC.sampler, hullAC.mesh.triangleCount);
+    const meshInv = buildSailMesh(rigInv.sailPlan, trimAB, 2);
+    const invSpec = rigInv.sailPlan.sails[3];
+    const invRange = meshInv.clothTopology!.sails[3];
+    expect(invSpec.attachment?.headboardEdge).toBe('foot');
+    expect(invRange.vClew).toBe(invRange.vLeechHead);
+    const clothInv = new SailClothCPU();
+    clothInv.initFromMesh(meshInv);
+    const aeroInv = new AeroVlmCPU();
+    let resInv = clothInv.step(rigInv.sailPlan, trimAB, meshInv, stateAC, null, 0.02, cCfg);
+    for (let k = 0; k < 15; k++) {
+      const aInv = aeroInv.solve(meshInv, stateAC, mpAC, wind, aCfg, 0.02);
+      resInv = clothInv.step(rigInv.sailPlan, trimAB, meshInv, stateAC, aInv.panelForces, 0.02, cCfg);
+    }
+    expect(resInv.allFinite).toBe(true);
+    expect(resInv.maxClothSpeed).toBeLessThan(18);
   });
 });

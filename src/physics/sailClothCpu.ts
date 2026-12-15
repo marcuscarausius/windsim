@@ -238,8 +238,8 @@ export function distributeAeroForcesToCloth(
           addNode(sr.vLeechFoot, fl.x, fl.y, fl.z, vMag, cornerShare * (1.0 - peakFrac));
           addNode(sr.vLeechHead, fl.x, fl.y, fl.z, vMag, cornerShare * peakFrac);
         } else {
-          // Bermudan main, jib, lateen, junk, or spinnaker: transmit clew load path directly to clew hardware
-          addNode(sr.vLeechFoot, fl.x, fl.y, fl.z, vMag, cornerShare);
+          // Bermudan main, jib, lateen, junk, spinnaker, or high-clew: transmit clew load path directly to active clew hardware
+          addNode(sr.vClew, fl.x, fl.y, fl.z, vMag, cornerShare);
         }
       }
 
@@ -280,7 +280,8 @@ export function distributeAeroForcesToCloth(
       ((i === sr.vLuffFoot && (sr.riggedCornerMask & 1) !== 0) ||
         (i === sr.vLeechFoot && (sr.riggedCornerMask & 2) !== 0) ||
         (i === sr.vLeechHead && (sr.riggedCornerMask & 4) !== 0) ||
-        (i === sr.vLuffHead && (sr.riggedCornerMask & 8) !== 0));
+        (i === sr.vLuffHead && (sr.riggedCornerMask & 8) !== 0) ||
+        (i === sr.vClew && (sr.riggedCornerMask & 16) !== 0));
     // Strong Robin normal damping on thin interior cloth (kills 35 kt flutter cleanly!),
     // paired with sail-area-proportional critical damping on rigged clew/peak hardware so
     // booms & jibs swing immediately to taut sheet stops at 16 kt without ringing at 35 kt!

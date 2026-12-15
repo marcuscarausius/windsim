@@ -102,6 +102,14 @@ export const STARTER_TEMPLATES: StarterTemplateEntry[] = [
           spreaders: true,
         },
       ],
+      stays: [
+        {
+          id: 'stay_sloop_forestay',
+          name: 'Bow Forestay',
+          from: { kind: 'bow' },
+          to: { kind: 'mast', mastId: 'main_mast', zFrac: 0.93 },
+        },
+      ],
       trimGroups: [
         { id: 'main_sheet', name: 'Main Sheet', controlKind: 'sheet' },
         { id: 'jib_sheet', name: 'Genoa Sheet', controlKind: 'sheet' },
@@ -150,6 +158,10 @@ export const STARTER_TEMPLATES: StarterTemplateEntry[] = [
           twistDeg: 6,
           arealDensityKgM2: 0.34,
           battenCount: 0,
+          luffMount: 'stay',
+          stayId: 'stay_sloop_forestay',
+          stayFootFrac: 0.0,
+          stayHeadFrac: 1.0,
         },
       ],
       mass: {
@@ -267,7 +279,8 @@ export const STARTER_TEMPLATES: StarterTemplateEntry[] = [
       trimGroups: [
         { id: 'main_sheet', name: 'Main Sheet', controlKind: 'sheet' },
         { id: 'staysail_sheet', name: 'Main Staysail', controlKind: 'sheet' },
-        { id: 'fisherman_sheet', name: 'Fisherman Staysail', controlKind: 'sheet' },
+        { id: 'fisherman_sheet', name: 'Fisherman Sheet', controlKind: 'sheet' },
+        { id: 'fisherman_halyard', name: 'Fisherman Peak Halyard', controlKind: 'sheet' },
         { id: 'genoa_sheet', name: 'Genoa Sheet', controlKind: 'sheet' },
       ],
       sails: [
@@ -333,6 +346,7 @@ export const STARTER_TEMPLATES: StarterTemplateEntry[] = [
           kind: 'gaff',
           mastId: 'fore_mast',
           trimGroupId: 'fisherman_sheet',
+          peakTrimGroupId: 'fisherman_halyard',
           zFootFrac: 0.34,
           zHeadFrac: 0.94,
           footLength: 3.9,
@@ -478,6 +492,14 @@ export const STARTER_TEMPLATES: StarterTemplateEntry[] = [
           spreaders: false,
         },
       ],
+      stays: [
+        {
+          id: 'stay_brig_forestay',
+          name: 'Bowsprit Forestay',
+          from: { kind: 'bowspritTip' },
+          to: { kind: 'mast', mastId: 'fore_mast', zFrac: 0.84 },
+        },
+      ],
       trimGroups: [
         { id: 'fore_yards', name: 'Fore Yards (Brace)', controlKind: 'brace' },
         { id: 'main_yards', name: 'Main Yards (Brace)', controlKind: 'brace' },
@@ -616,6 +638,10 @@ export const STARTER_TEMPLATES: StarterTemplateEntry[] = [
           twistDeg: 6,
           arealDensityKgM2: 0.50,
           battenCount: 0,
+          luffMount: 'stay',
+          stayId: 'stay_brig_forestay',
+          stayFootFrac: 0.0,
+          stayHeadFrac: 1.0,
         },
       ],
       mass: {
@@ -980,6 +1006,14 @@ export const STARTER_TEMPLATES: StarterTemplateEntry[] = [
           spreaders: false,
         },
       ],
+      stays: [
+        {
+          id: 'stay_barge_forestay',
+          name: 'Bowsprit Forestay',
+          from: { kind: 'bowspritTip' },
+          to: { kind: 'mast', mastId: 'barge_mast', zFrac: 0.88 },
+        },
+      ],
       trimGroups: [
         { id: 'sprit_sheet', name: 'Spritsail Sheet', controlKind: 'sheet' },
         { id: 'barge_jib', name: 'Foresail / Jib Sheet', controlKind: 'sheet' },
@@ -1028,6 +1062,10 @@ export const STARTER_TEMPLATES: StarterTemplateEntry[] = [
           twistDeg: 6,
           arealDensityKgM2: 0.44,
           battenCount: 0,
+          luffMount: 'stay',
+          stayId: 'stay_barge_forestay',
+          stayFootFrac: 0.0,
+          stayHeadFrac: 1.0,
         },
       ],
       mass: {

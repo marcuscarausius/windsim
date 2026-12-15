@@ -12,6 +12,7 @@ import { v3Add, vec3 } from '../src/math/vec3';
 import {
   AIR_DENSITY,
   AeroVlmCPU,
+  biotSavartSegment,
   defaultAeroVlmConfig,
   defaultWindConfig,
 } from '../src/physics/aeroVlmCpu';
@@ -222,5 +223,81 @@ describe('3D Vortex-Ring Lattice (VLM) & Sail Aerodynamics', () => {
     // Should remain bounded in position, velocity, and angular rate (no NaN or explosion)
     expect(Math.hypot(state.velCG.x, state.velCG.y, state.velCG.z)).toBeLessThan(20);
     expect(Math.hypot(state.omega.x, state.omega.y, state.omega.z)).toBeLessThan(5);
+  });
+
+  it('guards overlapping/coincident sails with Vatistas (n=2) inter-sail core without perturbing separated slots', () => {
+    // 1. Verify length-independent Vatistas (n=2) kernel accuracy at tight 0.6 m Genoa-Main slot
+    //    even on an 80 m steady wake leg!
+    const p1 = vec3(0, 0, 0);
+    const p2Long = vec3(-80, 0, 0);
+    const obsSlot = vec3(-10, 0.6, 0);
+    const vExact = biotSavartSegment(obsSlot, p1, p2Long, 0.04, 0.0, 0.0);
+    const vVat = biotSavartSegment(obsSlot, p1, p2Long, 0.04, 0.0, 0.14);
+    const magExact = Math.hypot(vExact.x, vExact.y, vExact.z);
+    const magVat = Math.hypot(vVat.x, vVat.y, vVat.z);
+    expect(magVat / magExact, 'Vatistas 0.14m core stays >99.5% exact at 0.6m slot even on 80m wake').toBeGreaterThan(0.995);
+    expect(magVat / magExact).toBeLessThanOrEqual(1.0);
+
+    // Verify filament-crossing peak at d = 0.03 m is strongly bounded (no 1/r explosion)
+    const obsCross = vec3(-1.0, 0.03, 0);
+    const p2Short = vec3(-2.0, 0, 0);
+    const vCrossExact = biotSavartSegment(obsCross, p1, p2Short, 0.04, 0.0, 0.0);
+    const vCrossVat = biotSavartSegment(obsCross, p1, p2Short, 0.04, 0.0, 0.14);
+    expect(Math.hypot(vCrossVat.x, vCrossVat.y, vCrossVat.z)).toBeLessThan(
+      Math.hypot(vCrossExact.x, vCrossExact.y, vCrossExact.z) * 0.45,
+    );
+
+    // 2. Verify two nearly-coincident overlapping sails (1 cm apart) solve without +/- gamma checkerboard blow-up!
+    const makeWingsPlan = (count: number, gapY: number): VesselSailPlan => ({
+      rigStyle: 'none',
+      rigWindageArea: 0,
+      rigWindageZ: 0,
+      buildSpars: () => ({ positions: new Float32Array(0), normals: new Float32Array(0), indices: new Uint32Array(0) }),
+      sails: Array.from({ length: count }, (_, idx) => ({
+        id: `wing_${idx}`,
+        name: `Wing ${idx}`,
+        kind: 'main' as const,
+        nu: 3,
+        nv: 4,
+        camberRatio: 0.08,
+        draftPos: 0.4,
+        twistRad: 0,
+        evalCorners: () => ({
+          luffFoot: vec3(1.5, idx * gapY, 2.0),
+          leechFoot: vec3(-1.5, idx * gapY, 2.0),
+          leechHead: vec3(-1.5, idx * gapY, 8.0),
+          luffHead: vec3(1.5, idx * gapY, 8.0),
+        }),
+      })),
+    });
+
+    const singleMesh = buildSailMesh(makeWingsPlan(1, 0), defaultSailTrim());
+    const overlapMesh = buildSailMesh(makeWingsPlan(2, 0.01), defaultSailTrim());
+    const mp = computeMassProperties([
+      { id: 'w', name: 'Hull', category: 'hull', massKg: 1000, position: vec3(0, 0, 0), size: vec3(5, 2, 1), enabled: true },
+    ]);
+    const state = createRigidBodyState(vec3(0, 0, 0), quatIdentity(), mp);
+    const wind = defaultWindConfig(9.0, 14); // 14 deg AoA (attached lifting flow)
+    const cfg = defaultAeroVlmConfig(false);
+    cfg.enableWindShadow = false;
+    cfg.enableRigWindage = false;
+
+    const singleRes = new AeroVlmCPU().solve(singleMesh, state, mp, wind, cfg);
+    const overlapRes = new AeroVlmCPU().solve(overlapMesh, state, mp, wind, cfg);
+
+    let maxSingleG = 0;
+    for (let i = 0; i < singleRes.gammas.length; i++) maxSingleG = Math.max(maxSingleG, Math.abs(singleRes.gammas[i]));
+    let maxOverlapG = 0;
+    let signFlips = 0;
+    const expectedSign = Math.sign(singleRes.gammas[0] || 1);
+    for (let i = 0; i < overlapRes.gammas.length; i++) {
+      const g = overlapRes.gammas[i];
+      expect(Number.isFinite(g)).toBe(true);
+      maxOverlapG = Math.max(maxOverlapG, Math.abs(g));
+      if (Math.abs(g) > maxSingleG * 0.2 && Math.sign(g) !== expectedSign) signFlips++;
+    }
+    // Circulation stays well-behaved (bounded near single-wing magnitude, zero large +/- sign-flip spikes!)
+    expect(maxOverlapG).toBeLessThan(maxSingleG * 1.4);
+    expect(signFlips).toBe(0);
   });
 });

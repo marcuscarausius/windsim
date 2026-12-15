@@ -18,7 +18,7 @@ npm run dev     # Start Vite dev server:
                 #   Sailboat sim:     http://localhost:5173/index.html
                 #   Shipyard builder: http://localhost:5173/designer.html
                 #   Global NWP:       http://localhost:5173/weather.html
-npm test        # Run all 10 Vitest suites (42 tests: 29 sailing + 8 designer + 5 NWP)
+npm test        # Run all 10 Vitest suites (43 tests: 30 sailing + 8 designer + 5 NWP)
 npm run build   # Strict tsc --noEmit + multi-page Vite production build
 npm run deploy  # Build dist/ and publish to GitHub Pages (gh-pages branch)
 ```
@@ -64,5 +64,5 @@ Read **[ARCHITECTURE.md](./ARCHITECTURE.md)** (Sailboat), **[SHIP_DESIGNER.md](.
 ## Verification Standard Before Finishing Changes
 
 1. Run `npm run build` (`tsc --noEmit && vite build`) — must pass with 0 errors.
-2. Run `npm test` — all 42+ unit tests across Sailboat, Shipyard Designer, and NWP suites must pass.
+2. Run `npm test` — all 43+ unit tests across Sailboat, Shipyard Designer, and NWP suites must pass.
 3. For GPU/visual/shader changes, verify live in a WebGPU browser (`http://localhost:5173/designer.html`, `index.html`, and/or `weather.html`) with **0 console/WebGPU/WGSL errors** and confirm **CPU vs. GPU parity** remains tight (`< 1e-3%` on `ps`, `< 5e-3%` on `v` in NWP; `< 1e-2%` on Hydro/UVLM/Cloth in Sailboat/Shipyard).

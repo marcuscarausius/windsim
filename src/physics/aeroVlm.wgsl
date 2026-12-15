@@ -4,6 +4,8 @@
 
 const INV_4PI: f32 = 0.07957747154594767;
 const PI: f32 = 3.14159265358979323846;
+const INTER_SAIL_VATISTAS_CORE_M: f32 = 0.14;
+const COINCIDENT_PANEL_DIST_M: f32 = 0.12;
 
 const V_STRIDE: u32 = 256u;
 const S_GAMMA: u32 = 0u * V_STRIDE;
@@ -75,7 +77,7 @@ struct AeroWGReduce {
 @group(0) @binding(7) var<storage, read_write> panelForces: array<vec4<f32>>;
 @group(0) @binding(8) var<storage, read> wakeRings: array<WakeRingGPU>;
 
-fn biotSavartSegmentCore(obs: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, minCore: f32) -> vec3<f32> {
+fn biotSavartSegmentFull(obs: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, minCore: f32, physCoreM: f32) -> vec3<f32> {
   let r0 = p2 - p1;
   let l0Sq = dot(r0, r0);
   if (l0Sq < 1e-10) { return vec3<f32>(0.0); }
@@ -89,24 +91,44 @@ fn biotSavartSegmentCore(obs: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, minCore: 
   let c = cross(r1, r2);
   let cSq = dot(c, c);
   let coreSq = (0.04 * 0.04 + minCore * minCore) * l0Sq + 1e-5;
+  var denom = cSq + coreSq;
+  if (physCoreM > 0.0) {
+    let dSq = cSq / l0Sq;
+    let rc2 = physCoreM * physCoreM;
+    denom = sqrt(dSq * dSq + rc2 * rc2) * l0Sq + coreSq;
+  }
   let dotTerm = dot(r0, r1) / l1 - dot(r0, r2) / l2;
-  let sc = (INV_4PI * dotTerm) / (cSq + coreSq);
+  let sc = (INV_4PI * dotTerm) / denom;
   return c * sc;
 }
 
+fn biotSavartSegmentCore(obs: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, minCore: f32) -> vec3<f32> {
+  return biotSavartSegmentFull(obs, p1, p2, minCore, 0.0);
+}
+
 fn biotSavartSegment(obs: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>) -> vec3<f32> {
-  return biotSavartSegmentCore(obs, p1, p2, 0.0);
+  return biotSavartSegmentFull(obs, p1, p2, 0.0, 0.0);
 }
 
 fn biotSavartRingCore(obs: vec3<f32>, r0: vec3<f32>, r1: vec3<f32>, r2: vec3<f32>, r3: vec3<f32>, minCore: f32) -> vec3<f32> {
-  return biotSavartSegmentCore(obs, r0, r1, minCore)
-       + biotSavartSegmentCore(obs, r1, r2, minCore)
-       + biotSavartSegmentCore(obs, r2, r3, minCore)
-       + biotSavartSegmentCore(obs, r3, r0, minCore);
+  return biotSavartSegmentFull(obs, r0, r1, minCore, 0.0)
+       + biotSavartSegmentFull(obs, r1, r2, minCore, 0.0)
+       + biotSavartSegmentFull(obs, r2, r3, minCore, 0.0)
+       + biotSavartSegmentFull(obs, r3, r0, minCore, 0.0);
+}
+
+fn biotSavartRingPhys(obs: vec3<f32>, r0: vec3<f32>, r1: vec3<f32>, r2: vec3<f32>, r3: vec3<f32>, physCoreM: f32) -> vec3<f32> {
+  return biotSavartSegmentFull(obs, r0, r1, 0.0, physCoreM)
+       + biotSavartSegmentFull(obs, r1, r2, 0.0, physCoreM)
+       + biotSavartSegmentFull(obs, r2, r3, 0.0, physCoreM)
+       + biotSavartSegmentFull(obs, r3, r0, 0.0, physCoreM);
 }
 
 fn biotSavartRing(obs: vec3<f32>, r0: vec3<f32>, r1: vec3<f32>, r2: vec3<f32>, r3: vec3<f32>) -> vec3<f32> {
-  return biotSavartRingCore(obs, r0, r1, r2, r3, 0.0);
+  return biotSavartSegmentFull(obs, r0, r1, 0.0, 0.0)
+       + biotSavartSegmentFull(obs, r1, r2, 0.0, 0.0)
+       + biotSavartSegmentFull(obs, r2, r3, 0.0, 0.0)
+       + biotSavartSegmentFull(obs, r3, r0, 0.0, 0.0);
 }
 
 fn mirrorZ(v: vec3<f32>) -> vec3<f32> {
@@ -210,11 +232,14 @@ fn assembleVlmMatrix(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.y;
   if (i >= activeN || j >= activeN) { return; }
 
-  let colloc = panels[i].colloc_area.xyz;
-  let ni = panels[i].normal_pad.xyz;
+  let pi = panels[i];
+  let colloc = pi.colloc_area.xyz;
+  let ni = pi.normal_pad.xyz;
   let pj = panels[j];
+  let sameSail = i32(pi.boundMid_sail.w + 0.5) == i32(pj.boundMid_sail.w + 0.5);
+  let physCore = select(INTER_SAIL_VATISTAS_CORE_M, 0.0, sameSail);
 
-  var vInd = biotSavartRing(colloc, pj.r0_pad.xyz, pj.r1_pad.xyz, pj.r2_pad.xyz, pj.r3_pad.xyz);
+  var vInd = biotSavartRingPhys(colloc, pj.r0_pad.xyz, pj.r1_pad.xyz, pj.r2_pad.xyz, pj.r3_pad.xyz, physCore);
   if (u.flags.y > 0.5) {
     vInd = vInd + biotSavartRing(
       colloc,
@@ -225,7 +250,25 @@ fn assembleVlmMatrix(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
   }
 
-  let aij = dot(vInd, ni);
+  var aij = dot(vInd, ni);
+  if (i == j) {
+    // Strictly short-range (< 12 cm) diagonal Tikhonov shift when another sail overlaps this panel:
+    // regularizes the singular antisymmetric (+/- gamma) mode without distorting the symmetric mode!
+    let mySail = i32(pi.boundMid_sail.w + 0.5);
+    var maxProx: f32 = 0.0;
+    for (var k: u32 = 0u; k < activeN; k = k + 1u) {
+      let pk = panels[k];
+      if (i32(pk.boundMid_sail.w + 0.5) == mySail) { continue; }
+      let dColloc = length(colloc - pk.colloc_area.xyz);
+      if (dColloc < COINCIDENT_PANEL_DIST_M) {
+        let p = 1.0 - dColloc / COINCIDENT_PANEL_DIST_M;
+        if (p > maxProx) { maxProx = p; }
+      }
+    }
+    if (maxProx > 0.0) {
+      aij = aij * (1.0 + 0.18 * maxProx * maxProx);
+    }
+  }
   matA[i * activeN + j] = aij;
   if (i == j) {
     if (abs(aij) > 1e-5) {
@@ -540,7 +583,9 @@ fn computeSailForces(
         let s2 = biotSavartSegment(bMid, pj.r2_pad.xyz, pj.r3_pad.xyz);
         vInd = vInd + (s0 + s1 + s2) * gJ;
       } else {
-        vInd = vInd + biotSavartRing(bMid, pj.r0_pad.xyz, pj.r1_pad.xyz, pj.r2_pad.xyz, pj.r3_pad.xyz) * gJ;
+        let sameSail = i32(pi.boundMid_sail.w + 0.5) == i32(pj.boundMid_sail.w + 0.5);
+        let physCore = select(INTER_SAIL_VATISTAS_CORE_M, 0.0, sameSail);
+        vInd = vInd + biotSavartRingPhys(bMid, pj.r0_pad.xyz, pj.r1_pad.xyz, pj.r2_pad.xyz, pj.r3_pad.xyz, physCore) * gJ;
       }
       if (useMir) {
         vInd = vInd + biotSavartRing(

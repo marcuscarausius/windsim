@@ -3,6 +3,7 @@ import {
   RigCapsule,
   SailAttachmentSpec,
   SailClothTopology,
+  SailCornerName,
   SailKind,
   SailSpec,
   SailTrimState,
@@ -67,7 +68,7 @@ export interface CompiledRigResult {
   /** Resolved 3D corners of each sail at initialTrim (for Design Mode selection highlighting) */
   sailPreviewCorners: Map<
     string,
-    { luffFoot: Vec3; leechFoot: Vec3; leechHead: Vec3; luffHead: Vec3 }
+    { luffFoot: Vec3; leechFoot: Vec3; leechHead: Vec3; luffHead: Vec3; leechClew?: Vec3 }
   >;
 }
 
@@ -407,7 +408,7 @@ export function buildRigFromBlueprint(
     mast: ResolvedMastGeom;
     sailBp: CustomSailBlueprint;
     evalStatic: (trim: SailTrimState) => { p0: Vec3; p1: Vec3; r0: number; r1: number };
-    trackLiveCorners?: { startCorner: 'luffFoot' | 'luffHead' | 'snotter'; endCorner: 'leechFoot' | 'leechHead'; snotterPt?: Vec3; r0: number; r1: number };
+    trackLiveCorners?: { startCorner: 'luffFoot' | 'luffHead' | 'snotter'; endCorner: 'leechFoot' | 'leechHead' | 'clew'; snotterPt?: Vec3; r0: number; r1: number };
   }
 
   const sailSpecs: SailSpec[] = [];
@@ -538,7 +539,7 @@ export function buildRigFromBlueprint(
         const headClear = mast.radiusAtFrac(zH) + (headSpar === 'gaff' ? 0.06 : 0.05);
         tack = vec3(pTackMast.x - tackClear, mastY, pTackMast.z);
         head = vec3(pHeadMast.x - headClear, mastY, pHeadMast.z);
-      } else if (s.stayId && stayMap.has(s.stayId)) {
+      } else if (luffMount === 'stay' && s.stayId && stayMap.has(s.stayId)) {
         const st = stayMap.get(s.stayId)!;
         const sf = clamp(s.stayFootFrac ?? 0.02, 0, 0.78);
         const sh = clamp(Math.max(sf + 0.14, s.stayHeadFrac ?? 0.96), 0.18, 1.0);
@@ -571,7 +572,6 @@ export function buildRigFromBlueprint(
 
       const luffVec = v3Sub(head, tack);
       const luffLen = Math.max(0.8, v3Len(luffVec));
-      const luffAxisBase = v3Scale(luffVec, 1 / luffLen);
       const luffY = tack.y;
 
       // Resolve optional aft sheet-block mast (for high-clew topmast staysails & Fisherman staysails!)
@@ -591,6 +591,8 @@ export function buildRigFromBlueprint(
 
       let clewBase: Vec3;
       let peakBase: Vec3 | undefined;
+      let highClewVFrac: number | undefined;
+      let highClewRow = 0;
       const snotterPt = vec3(tack.x, luffY, tack.z + Math.min(0.65, Math.max(0.2, (head.z - tack.z) * 0.14)));
 
       if (sailCut === 'highClew') {
@@ -600,10 +602,10 @@ export function buildRigFromBlueprint(
         }
         const chFrac = clamp(s.clewHeightFrac ?? 0.72, 0.15, 1.15);
         const clewZ = Math.max(sampler.deckZAt(clewX, luffY) + 0.45, tack.z + (head.z - tack.z) * chFrac);
-        const clewCenter = vec3(clewX, luffY, clewZ);
-        const margin = Math.max(0.24, luffLen * 0.03);
-        clewBase = v3Sub(clewCenter, v3Scale(luffAxisBase, margin));
-        peakBase = v3Add(clewCenter, v3Scale(luffAxisBase, margin));
+        clewBase = vec3(clewX, luffY, clewZ);
+        const actualFrac = (clewZ - tack.z) / Math.max(0.5, head.z - tack.z);
+        highClewVFrac = actualFrac;
+        highClewRow = actualFrac >= 0.90 ? nv : Math.max(0, Math.min(nv, Math.round(actualFrac * nv)));
       } else if (sailCut === 'quad') {
         const headLen = Math.max(1.0, s.headLength);
         const peakAngRad = (clamp(s.peakAngleDeg, 6, 62) * Math.PI) / 180;
@@ -663,6 +665,14 @@ export function buildRigFromBlueprint(
         );
       })();
 
+      const tipStubAlong = (fromPt: Vec3, toPt: Vec3): Vec3 => {
+        const edge = v3Sub(toPt, fromPt);
+        const edgeLen = v3Len(edge);
+        if (edgeLen < 1e-4) return fromPt;
+        const stubLen = Math.min(edgeLen * 0.25, clamp(edgeLen * 0.06, 0.18, 0.45));
+        return v3Add(fromPt, v3Scale(edge, stubLen / edgeLen));
+      };
+
       const evalCorners = (trim: SailTrimState) => {
         const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, s.kind);
         const reef = readGroupReef(trim, s.trimGroupId);
@@ -674,15 +684,47 @@ export function buildRigFromBlueprint(
         const phi = luffRotAngleForAzimuth(v3Sub(clewReef, tack), luffAxis, theta);
         const clewRot = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
 
+        if (sailCut === 'highClew') {
+          if (highClewRow === nv) {
+            // Pure upside-down / inverted triangle: tack-board stub at v = 0, full clew at v = 1, full-span ascending leech on u = 1
+            return {
+              luffFoot: tack,
+              leechFoot: tipStubAlong(tack, clewRot),
+              leechHead: clewRot,
+              luffHead: headPos,
+            };
+          }
+          if (highClewRow === 0) {
+            return {
+              luffFoot: tack,
+              leechFoot: clewRot,
+              leechHead: tipStubAlong(headPos, clewRot),
+              luffHead: headPos,
+            };
+          }
+          // Full-span bent-leech high-clew triangle: tack-board at v = 0, head-board at v = 1, clew apex at vGrid = highClewRow / nv along u = 1
+          return {
+            luffFoot: tack,
+            leechFoot: tipStubAlong(tack, clewRot),
+            leechClew: clewRot,
+            leechHead: tipStubAlong(headPos, clewRot),
+            luffHead: headPos,
+          };
+        }
+
         let peakRot: Vec3;
-        if (sailCut === 'highClew' && peakBase) {
-          const peakReef = v3Lerp(tack, peakBase, 0.25 + 0.75 * reefScale);
-          peakRot = rotAroundAxis3D(peakReef, tack, luffAxis, phi);
-        } else if (sailCut === 'quad' && peakBase) {
+        if (sailCut === 'quad' && peakBase) {
           const peakReef = v3Lerp(tack, peakBase, reefScale);
-          const thetaSign = Math.abs(theta) > 1e-6 ? Math.sign(theta) : (isLeewardPort(sheetDeg, trim) ? -1 : 1);
-          const twistPhi = phi + thetaSign * twistRad;
-          peakRot = rotAroundAxis3D(peakReef, tack, luffAxis, twistPhi);
+          if (headSpar === 'none' && s.peakTrimGroupId) {
+            const peakDeg = readGroupAngleDeg(trim, s.peakTrimGroupId, s.kind);
+            const peakTheta = -(peakDeg * Math.PI) / 180;
+            const peakPhi = luffRotAngleForAzimuth(v3Sub(peakReef, tack), luffAxis, peakTheta);
+            peakRot = rotAroundAxis3D(peakReef, tack, luffAxis, peakPhi);
+          } else {
+            const thetaSign = Math.abs(theta) > 1e-6 ? Math.sign(theta) : (isLeewardPort(sheetDeg, trim) ? -1 : 1);
+            const twistPhi = phi + thetaSign * twistRad;
+            peakRot = rotAroundAxis3D(peakReef, tack, luffAxis, twistPhi);
+          }
         } else {
           const hbFrac = luffMount === 'mast' ? 0.06 : 0.065;
           const hbBase = v3Add(headPos, vec3((clewReef.x - tack.x) * hbFrac, 0, 0));
@@ -691,6 +733,8 @@ export function buildRigFromBlueprint(
 
         return { luffFoot: tack, leechFoot: clewRot, leechHead: peakRot, luffHead: headPos };
       };
+
+      const clewCorner: SailCornerName = sailCut === 'highClew' ? 'clew' : 'leechFoot';
 
       const evalRigging = (trim: SailTrimState) => {
         const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, s.kind);
@@ -707,7 +751,7 @@ export function buildRigFromBlueprint(
         const targetClew = rotAroundAxis3D(clewReef, tack, luffAxis, phi);
 
         const cables: Array<{
-          corner: 'luffFoot' | 'leechFoot' | 'leechHead' | 'luffHead';
+          corner: SailCornerName;
           anchor: Vec3;
           restLen: number;
           bilateral?: boolean;
@@ -719,7 +763,7 @@ export function buildRigFromBlueprint(
         if (s.hasBoom) {
           const boomLen = v3Len(v3Sub(clewReef, tack));
           cables.push({
-            corner: 'leechFoot',
+            corner: clewCorner,
             anchor: tack,
             restLen: boomLen,
             bilateral: true,
@@ -736,7 +780,7 @@ export function buildRigFromBlueprint(
               : 0.10;
           const topLiftLen = v3Len(v3Sub(clewReef, topLiftAnchor)) + topLiftSlack;
           cables.push({
-            corner: 'leechFoot',
+            corner: clewCorner,
             anchor: topLiftAnchor,
             restLen: topLiftLen,
             bilateral: false,
@@ -753,7 +797,7 @@ export function buildRigFromBlueprint(
           );
           const sheetLen = Math.max(0.35, v3Len(v3Sub(targetClew, blockAnchor)));
           cables.push({
-            corner: 'leechFoot',
+            corner: clewCorner,
             anchor: blockAnchor,
             restLen: sheetLen,
             bilateral: false,
@@ -785,14 +829,14 @@ export function buildRigFromBlueprint(
           const lazyLen = activeLen + 3.2 * halfSpread + 3.0;
           cables.push(
             {
-              corner: 'leechFoot',
+              corner: clewCorner,
               anchor: portLead,
               restLen: activeOnPort ? activeLen : lazyLen,
               bilateral: false,
               compliance: 1.2e-6,
             },
             {
-              corner: 'leechFoot',
+              corner: clewCorner,
               anchor: stbdLead,
               restLen: activeOnPort ? lazyLen : activeLen,
               bilateral: false,
@@ -804,7 +848,7 @@ export function buildRigFromBlueprint(
           const travAnchor = vec3(travX, luffY, travZ);
           const sheetLen = Math.max(0.38, v3Len(v3Sub(targetClew, travAnchor)));
           cables.push({
-            corner: 'leechFoot',
+            corner: clewCorner,
             anchor: travAnchor,
             restLen: sheetLen,
             bilateral: false,
@@ -850,8 +894,17 @@ export function buildRigFromBlueprint(
             );
           } else {
             // Sparless 4-sided sail (e.g. Fisherman Staysail): flying peak halyard to masthead!
-            const phiSign = Math.abs(theta) > 1e-6 ? Math.sign(theta) : (isLeewardPort(sheetDeg, trim) ? -1 : 1);
-            const targetPeak = rotAroundAxis3D(peakReef, tack, luffAxis, phi + phiSign * twistRad);
+            // Uses independent peakTrimGroupId when assigned, or follows clew sheet + twistRad when shared.
+            let targetPeak: Vec3;
+            if (s.peakTrimGroupId) {
+              const peakDeg = readGroupAngleDeg(trim, s.peakTrimGroupId, s.kind);
+              const peakTheta = -(peakDeg * Math.PI) / 180;
+              const peakPhi = luffRotAngleForAzimuth(v3Sub(peakReef, tack), luffAxis, peakTheta);
+              targetPeak = rotAroundAxis3D(peakReef, tack, luffAxis, peakPhi);
+            } else {
+              const phiSign = Math.abs(theta) > 1e-6 ? Math.sign(theta) : (isLeewardPort(sheetDeg, trim) ? -1 : 1);
+              targetPeak = rotAroundAxis3D(peakReef, tack, luffAxis, phi + phiSign * twistRad);
+            }
             const peakHalLen = Math.max(0.35, v3Len(v3Sub(targetPeak, peakHalyardMastAnchor)));
             cables.push({
               corner: 'leechHead',
@@ -871,24 +924,27 @@ export function buildRigFromBlueprint(
       if (headSpar === 'gaff') {
         sparTracks.push({ edge: 'head', looseMaxSag: 0.0 });
       }
-      if (s.hasBoom) {
+      if (s.hasBoom && !(sailCut === 'highClew' && highClewRow > 0)) {
         sparTracks.push({
           edge: 'foot',
           looseMaxSag: Math.max(0.12, footLen * (sailCut === 'triangle' ? 0.065 : 0.06)),
         });
       }
       const isQuad = sailCut === 'quad';
+      const highClewBoard: SailAttachmentSpec['headboardEdge'] =
+        highClewRow === nv ? 'foot' : highClewRow === 0 ? 'head' : 'both';
       const attachment: SailAttachmentSpec = {
         pinnedEdges: luffMount === 'flying' ? [] : ['luff'],
         pinnedCorners: luffMount === 'flying' ? ['luffHead', 'luffFoot'] : [],
         sparTracks,
         lraMode: luffMount === 'flying' ? 'fromPinnedCorners' : 'fromLuff',
         loadRouteMode: isQuad ? 'clewAndPeak' : 'clew',
-        riggedCorners: isQuad ? ['leechFoot', 'leechHead'] : ['leechFoot'],
+        riggedCorners: isQuad ? ['leechFoot', 'leechHead'] : [clewCorner],
         reversibleEdges: false,
         bellyMode: 'lateral',
         stretchCompliance: s.kind === 'spinnaker' ? 5.5e-6 : 4.2e-6,
-        headboardEdge: sailCut === 'triangle' ? 'head' : sailCut === 'highClew' ? 'leech' : 'none',
+        headboardEdge: sailCut === 'triangle' ? 'head' : sailCut === 'highClew' ? highClewBoard : 'none',
+        clewVFrac: sailCut === 'highClew' ? highClewVFrac : undefined,
       };
 
       sailSpecs.push({
@@ -920,9 +976,15 @@ export function buildRigFromBlueprint(
           sailBp: s,
           evalStatic: (trim) => {
             const c = evalCorners(trim);
-            return { p0: c.luffFoot, p1: c.leechFoot, r0: boomR, r1: boomR * 0.74 };
+            const clewPt = c.leechClew ?? (sailCut === 'highClew' && highClewRow === nv ? c.leechHead : c.leechFoot);
+            return { p0: c.luffFoot, p1: clewPt, r0: boomR, r1: boomR * 0.74 };
           },
-          trackLiveCorners: { startCorner: 'luffFoot', endCorner: 'leechFoot', r0: boomR, r1: boomR * 0.74 },
+          trackLiveCorners: {
+            startCorner: 'luffFoot',
+            endCorner: sailCut === 'highClew' ? 'clew' : 'leechFoot',
+            r0: boomR,
+            r1: boomR * 0.74,
+          },
         });
       }
       if (headSpar === 'gaff') {
@@ -1250,7 +1312,12 @@ export function buildRigFromBlueprint(
                 const idx = (tc.startCorner === 'luffFoot' ? sr.vLuffFoot : sr.vLuffHead) * 3;
                 return vec3(livePositions[idx], livePositions[idx + 1], livePositions[idx + 2]);
               })();
-        const eIdx = (tc.endCorner === 'leechFoot' ? sr.vLeechFoot : sr.vLeechHead) * 3;
+        const eIdx =
+          (tc.endCorner === 'clew'
+            ? sr.vClew
+            : tc.endCorner === 'leechFoot'
+              ? sr.vLeechFoot
+              : sr.vLeechHead) * 3;
         const p1 = vec3(livePositions[eIdx], livePositions[eIdx + 1], livePositions[eIdx + 2]);
         appendTaperedSpar(positions, normals, indices, p0, p1, tc.r0, tc.r1);
       } else {
@@ -1338,35 +1405,29 @@ export function buildRigFromBlueprint(
   let totalAreaCalc = 0;
   const sailPreviewCorners = new Map<
     string,
-    { luffFoot: Vec3; leechFoot: Vec3; leechHead: Vec3; luffHead: Vec3 }
+    { luffFoot: Vec3; leechFoot: Vec3; leechHead: Vec3; luffHead: Vec3; leechClew?: Vec3 }
   >();
 
   for (let i = 0; i < sailSpecs.length; i++) {
     const sp = sailSpecs[i];
     const c = sp.evalCorners(neutralTrim);
     sailPreviewCorners.set(sp.id, c);
-    // Split quad into 2 triangles for exact area & centroid
-    const a1 = 0.5 * v3Len(v3Cross(v3Sub(c.leechFoot, c.luffFoot), v3Sub(c.leechHead, c.luffFoot)));
-    const a2 = 0.5 * v3Len(v3Cross(v3Sub(c.leechHead, c.luffFoot), v3Sub(c.luffHead, c.luffFoot)));
-    const area = a1 + a2;
-    const cent1 = vec3(
-      (c.luffFoot.x + c.leechFoot.x + c.leechHead.x) / 3,
-      (c.luffFoot.y + c.leechFoot.y + c.leechHead.y) / 3,
-      (c.luffFoot.z + c.leechFoot.z + c.leechHead.z) / 3,
-    );
-    const cent2 = vec3(
-      (c.luffFoot.x + c.leechHead.x + c.luffHead.x) / 3,
-      (c.luffFoot.y + c.leechHead.y + c.luffHead.y) / 3,
-      (c.luffFoot.z + c.leechHead.z + c.luffHead.z) / 3,
-    );
-    const cent =
-      area > 1e-5
-        ? vec3(
-            (cent1.x * a1 + cent2.x * a2) / area,
-            (cent1.y * a1 + cent2.y * a2) / area,
-            (cent1.z * a1 + cent2.z * a2) / area,
-          )
-        : cent1;
+    // Fan polygon (4-gon or 5-gon with bent high-clew apex) from luffFoot for exact area & 3D centroid
+    const ring = c.leechClew
+      ? [c.leechFoot, c.leechClew, c.leechHead, c.luffHead]
+      : [c.leechFoot, c.leechHead, c.luffHead];
+    let area = 0;
+    let cxAcc = 0, cyAcc = 0, czAcc = 0;
+    for (let t = 0; t + 1 < ring.length; t++) {
+      const p1 = ring[t];
+      const p2 = ring[t + 1];
+      const triArea = 0.5 * v3Len(v3Cross(v3Sub(p1, c.luffFoot), v3Sub(p2, c.luffFoot)));
+      area += triArea;
+      cxAcc += triArea * ((c.luffFoot.x + p1.x + p2.x) / 3);
+      cyAcc += triArea * ((c.luffFoot.y + p1.y + p2.y) / 3);
+      czAcc += triArea * ((c.luffFoot.z + p1.z + p2.z) / 3);
+    }
+    const cent = area > 1e-5 ? vec3(cxAcc / area, cyAcc / area, czAcc / area) : c.luffFoot;
     totalAreaCalc += area;
     ceXAcc += area * cent.x;
     ceYAcc += area * cent.y;
@@ -1516,11 +1577,18 @@ export function computeBlueprintAutoTrim(
     } else {
       // Check predominant sail type in this sheet group for subtle aerodynamic tuning
       const members = bp.sails.filter((s) => s.trimGroupId === g.id);
+      const peakMembers = bp.sails.filter((s) => s.peakTrimGroupId === g.id);
+      const isPeakOnlyGroup = members.length === 0 && peakMembers.length > 0;
       const isHeadsailGroup =
         members.length > 0 &&
         members.every((m) => resolveSailClewLead(m) === 'deckFairleads' && (m.kind === 'jib' || m.kind === 'spinnaker'));
       const isSpinnakerOnly = members.length > 0 && members.every((m) => m.kind === 'spinnaker');
-      if (isSpinnakerOnly) {
+      if (isPeakOnlyGroup) {
+        const meanTwist =
+          peakMembers.reduce((acc, m) => acc + clamp(m.twistDeg, 0, 22), 0) / peakMembers.length;
+        const peakMag = clamp(Math.abs(base.mainSheetDeg) + meanTwist, 0, 78);
+        groupAnglesDeg[g.id] = leeSign * peakMag;
+      } else if (isSpinnakerOnly) {
         const spMag = clamp(24 + (absAwaDeg - 60) * 0.55, 22, 74);
         groupAnglesDeg[g.id] = leeSign * spMag;
       } else if (isHeadsailGroup) {
@@ -1545,7 +1613,11 @@ export function computeBlueprintAutoTrim(
  * Return the list of TrimGroups that actually have at least one sail assigned (or all groups for editing).
  */
 export function getActiveTrimGroups(bp: VesselBlueprint): TrimGroupBlueprint[] {
-  const used = new Set(bp.sails.map((s) => s.trimGroupId));
+  const used = new Set<string>();
+  for (const s of bp.sails) {
+    used.add(s.trimGroupId);
+    if (s.peakTrimGroupId) used.add(s.peakTrimGroupId);
+  }
   return bp.trimGroups.filter((g) => used.has(g.id));
 }
 
@@ -1624,6 +1696,21 @@ export function createDefaultSailForMast(
 
   if (kind === 'jib') {
     const groupId = ensureGroup('sheet', 'headsails', 'Headsails / Jibs');
+    bp.stays ??= [];
+    let stay = bp.stays.find(
+      (st) =>
+        (st.to.kind === 'mast' && st.to.mastId === mast.id && st.from.kind !== 'mast') ||
+        (st.from.kind === 'mast' && st.from.mastId === mast.id && st.to.kind !== 'mast'),
+    ) ?? bp.stays[0];
+    if (!stay) {
+      stay = {
+        id: `stay_${Date.now().toString(36)}_${bp.stays.length}`,
+        name: bp.bowsprit.enabled ? 'Bowsprit Forestay' : 'Bow Forestay',
+        from: { kind: bp.bowsprit.enabled ? 'bowspritTip' : 'bow' },
+        to: { kind: 'mast', mastId: mast.id, zFrac: 0.92 },
+      };
+      bp.stays.push(stay);
+    }
     return {
       id,
       name: `Jib #${index + 1}`,
@@ -1645,6 +1732,10 @@ export function createDefaultSailForMast(
       twistDeg: 6,
       arealDensityKgM2: 0.38,
       battenCount: 0,
+      luffMount: 'stay',
+      stayId: stay.id,
+      stayFootFrac: 0.02,
+      stayHeadFrac: 0.98,
     };
   }
 
@@ -1956,14 +2047,16 @@ export function createComposableSailPreset(
     };
   }
 
-  // (C) Sparless 4-Sided Fisherman Staysail: luff on foremast, flying peak halyard to mainmast head, clew to mainmast mid-block!
-  const groupId = ensureGroup('fisherman_sheet', 'Fisherman Staysail');
+  // (C) Sparless 4-Sided Fisherman Staysail: luff on foremast, independent flying peak halyard to mainmast head & clew sheet to mainmast mid-block!
+  const groupId = ensureGroup('fisherman_sheet', 'Fisherman Sheet');
+  const peakGroupId = ensureGroup('fisherman_halyard', 'Fisherman Peak Halyard');
   return {
     id,
     name: `Fisherman Staysail #${index + 1}`,
     kind: 'gaff',
     mastId: fwdMast.id,
     trimGroupId: groupId,
+    peakTrimGroupId: peakGroupId,
     zFootFrac: 0.32,
     zHeadFrac: 0.94,
     footLength: Math.round(clamp(mastSpan * 0.86, 2.2, L * 0.38) * 10) / 10,

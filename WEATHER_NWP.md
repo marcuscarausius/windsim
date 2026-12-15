@@ -181,7 +181,7 @@ Do **not** break these when extending the NWP solver or shaders:
 
 ### Verified Test & Live WebGPU Baselines
 - **`npm run build`:** Clean `tsc --noEmit && vite build` (`~590 ms`) for `index.html`, `designer.html`, and `weather.html`.
-- **`npm test`:** **10/10 suites, 42/42 tests passing**, including:
+- **`npm test`:** **10/10 suites, 43/43 tests passing**, including:
   - Cubed-sphere exact spherical area ($< 10^{-6}$) & exact edge reciprocity, 2nd-order WLS gradient & exact parallel transport.
   - Exact lake-at-rest over a steep 3,500 m Gaussian mountain (`< 0.01 kt` spurious wind, mass drift `< 10^{-6}`).
   - Exact 3D Williamson Test Case 2 solid-body rotation (`30 m/s` jet held within `< 1%`, mass drift `< 10^{-6}`).
