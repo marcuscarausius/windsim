@@ -16,9 +16,9 @@ WindSim Shipyard separates **vessel authoring** from **live physics sea trials**
 ```mermaid
 flowchart LR
     subgraph Design["Design Mode (Shipyard — No Physics)"]
-        S1["Step 1: Hull & Keel\n(3 Hull Families · Mono/Cat/Tri · Hull Material)"] --> S2["Step 2: Masts & Stays\n(Arbitrary Masts · Bowsprit · Standing Stays)"]
-        S2 --> S3["Step 3: Sails\n(8 Sail Types · Composable Staysails)"]
-        S3 --> S4["Step 4: Trim & Mass\n(Named Trim Channels · Auto/Manual Ballast)"]
+        S1["Step 1: Hull & Keel\n(Blueprints · 3 Families · Mono/Cat/Tri · Hull Material)"] --> S2["Step 2: Masts & Stays\n(Arbitrary Masts · Bowsprit · Standing Stays)"]
+        S2 --> S3["Step 3: Sails\n(8 Sail Types · Composable Staysails · Target Mast)"]
+        S3 --> S4["Step 4: Trim & Mass\n(Named Trim Channels · Auto/Manual Ballast · Cargo)"]
         S1 -.-> Inspect["Live Naval Inspector\nGM0, GZ(phi), CE vs CLR, GPU Budgets"]
         S2 -.-> Inspect
         S3 -.-> Inspect
@@ -29,7 +29,7 @@ flowchart LR
 ```
 
 ### Key UX & Lifecycle Properties
-1. **Initial State (`mode = 'design'`):** Opens centered on a stationary vessel (`blank_hull` by default, with 7 additional rigged starter templates available) in Step 1 (`Hull & Keel`). No physics stepping occurs; the ocean waterplane is hidden (`hideWater: true`) and replaced by a studio waterline metric grid (`z = 0`), hull axis arrows, `CG`/`CB`/`CE`/`CLR` balance markers, and active mast/stay/sail selection highlights.
+1. **Initial State (`mode = 'design'`):** Opens centered on a stationary vessel (`blank_hull` by default, with 7 additional rigged starter templates available) in Step 1 (`Hull & Keel`). The 4-step navigation tabs (`Hull & Keel`, `Masts & Stays`, `Sails`, `Trim & Mass`) remain anchored directly beneath the Shipyard header across all steps; **Starting Blueprint & Save / Load** and **Hull Material** live in Step 1, **Masts & Bowsprit** and **Standing Stays** live in Step 2, **Static Rig Articulation Preview**, multi-mast **Target Mast** selection, and sail authoring live in Step 3, and **Sail Trim Control Channels**, **Keel Ballast**, and **Custom Cargo, Cannons & Crew** live in Step 4. No physics stepping occurs; the ocean waterplane is hidden (`hideWater: true`) and replaced by a studio waterline metric grid (`z = 0`), hull axis arrows, `CG`/`CB`/`CE`/`CLR` balance markers, and active mast/stay/sail selection highlights.
 2. **Coalesced Live Rebuilds:** Rapid slider drags set a single dirty-level flag (`pendingDesignDirty: 'hull' | 'rig' | 'mass'`) that flushes once per `requestAnimationFrame`:
    - `'hull'`: rebuilds watertight hull + appendages → re-uploads to `hydroGPU` & `wakeGPU` → rebuilds rig/sails & mass → recomputes calm-water stability & waterline metrics → rebinds `renderer.setVesselMeshes(...)`.
    - `'rig'`: rebuilds masts/sails/spars & rig mass → updates `renderer.updateRigAndSailMeshes(...)` → recomputes stability & waterline metrics.
