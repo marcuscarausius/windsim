@@ -40,7 +40,7 @@ import {
 } from './vesselBlueprint';
 
 export type DesignerAppMode = 'design' | 'test';
-export type DesignStep = 'hull' | 'rig' | 'trimMass';
+export type DesignStep = 'hull' | 'masts' | 'sails' | 'trimMass';
 
 export interface DesignViewOptions {
   showGrid: boolean;
@@ -267,6 +267,14 @@ export class DesignerUiController {
     this.render();
   }
 
+  private emitSelection(): void {
+    this.cb.onSelectionChanged({
+      mastId: this.selectedMastId,
+      sailId: this.selectedSailId,
+      stayId: this.selectedStayId,
+    });
+  }
+
   public setBlueprint(bp: VesselBlueprint, templateId?: string, autoConfirmHull = false): void {
     this.blueprint = bp;
     if (templateId) this.activeTemplateId = templateId;
@@ -274,7 +282,7 @@ export class DesignerUiController {
     this.selectedMastId = bp.masts[0]?.id ?? null;
     this.selectedSailId = bp.sails[0]?.id ?? null;
     this.selectedStayId = bp.stays?.[0]?.id ?? null;
-    this.cb.onSelectionChanged({ mastId: this.selectedMastId, sailId: this.selectedSailId, stayId: this.selectedStayId });
+    this.emitSelection();
     this.render(undefined, true);
   }
 
@@ -618,7 +626,52 @@ export class DesignerUiController {
       </div>
     `;
 
-    // Template & JSON Save/Load bar
+    // 4-step Designer Stepper (Step 1 Hull required first!)
+    const tabs = document.createElement('div');
+    tabs.className = 'step-tabs';
+    const stepDefs: Array<{ id: DesignStep; num: string; label: string; tip: string }> = [
+      { id: 'hull', num: 'Step 1', label: 'Hull & Keel', tip: 'Hull Family, Layout, Material, Keel & Rudder' },
+      { id: 'masts', num: 'Step 2', label: 'Masts & Stays', tip: 'Masts, Bowsprit & Standing Stays' },
+      { id: 'sails', num: 'Step 3', label: 'Sails', tip: 'Add & Configure Sails and Rigging Leads' },
+      { id: 'trimMass', num: 'Step 4', label: 'Trim & Mass', tip: 'Sail Trim Control Channels, Ballast & Cargo' },
+    ];
+    for (const sd of stepDefs) {
+      const b = document.createElement('button');
+      const isLocked = !this.hullConfirmed && sd.id !== 'hull';
+      b.className = `step-tab ${this.step === sd.id ? 'active' : ''} ${isLocked ? 'locked' : ''}`;
+      b.innerHTML = `<span class="step-num">${sd.num}</span><span>${sd.label}</span>`;
+      b.title = isLocked ? 'Confirm your hull shape in Step 1 first' : sd.tip;
+      b.addEventListener('click', () => {
+        if (isLocked) {
+          this.hullConfirmed = true;
+        }
+        this.step = sd.id;
+        this.render();
+        this.cb.onBlueprintChanged('rig');
+      });
+      tabs.appendChild(b);
+    }
+    panel.appendChild(tabs);
+
+    if (this.step === 'hull') {
+      this.appendHullStepContent(panel);
+    } else if (this.step === 'masts') {
+      this.appendMastsStaysStepContent(panel);
+    } else if (this.step === 'sails') {
+      this.appendSailsStepContent(panel);
+    } else {
+      this.appendTrimMassStepContent(panel);
+    }
+
+    return panel;
+  }
+
+  private appendHullStepContent(panel: HTMLElement): void {
+    const h = this.blueprint.hull;
+    const k = this.blueprint.keel;
+    const r = this.blueprint.rudder;
+
+    // Template & JSON Save/Load bar (Step 1 only)
     const tplSec = document.createElement('div');
     tplSec.className = 'section';
     tplSec.innerHTML = `<div class="section-title">Starting Blueprint & Save / Load</div>`;
@@ -660,52 +713,10 @@ export class DesignerUiController {
     tplSec.append(tplSel, ioRow);
     panel.appendChild(tplSec);
 
-    // 3-step Designer Stepper (Step 1 Hull required first!)
-    const tabs = document.createElement('div');
-    tabs.className = 'step-tabs';
-    const stepDefs: Array<{ id: DesignStep; num: string; label: string }> = [
-      { id: 'hull', num: 'Step 1', label: 'Hull & Keel' },
-      { id: 'rig', num: 'Step 2', label: 'Masts & Sails' },
-      { id: 'trimMass', num: 'Step 3', label: 'Trim & Mass' },
-    ];
-    for (const sd of stepDefs) {
-      const b = document.createElement('button');
-      const isLocked = !this.hullConfirmed && sd.id !== 'hull';
-      b.className = `step-tab ${this.step === sd.id ? 'active' : ''} ${isLocked ? 'locked' : ''}`;
-      b.innerHTML = `<span class="step-num">${sd.num}</span><span>${sd.label}</span>`;
-      b.title = isLocked ? 'Confirm your hull shape in Step 1 first' : sd.label;
-      b.addEventListener('click', () => {
-        if (isLocked) {
-          this.hullConfirmed = true;
-        }
-        this.step = sd.id;
-        this.render();
-        this.cb.onBlueprintChanged('rig');
-      });
-      tabs.appendChild(b);
-    }
-    panel.appendChild(tabs);
-
-    if (this.step === 'hull') {
-      this.appendHullStepContent(panel);
-    } else if (this.step === 'rig') {
-      this.appendRigStepContent(panel);
-    } else {
-      this.appendTrimMassStepContent(panel);
-    }
-
-    return panel;
-  }
-
-  private appendHullStepContent(panel: HTMLElement): void {
-    const h = this.blueprint.hull;
-    const k = this.blueprint.keel;
-    const r = this.blueprint.rudder;
-
-    // 1. Parametrization Family & Multihull Layout
+    // 1. Parametrization Family, Multihull Layout & Hull Material
     const famSec = document.createElement('div');
     famSec.className = 'section';
-    famSec.innerHTML = `<div class="section-title">1. Hull Parametrization & Layout</div>`;
+    famSec.innerHTML = `<div class="section-title">Hull Parametrization, Layout & Material</div>`;
 
     const famRow = this.makeSelectRow<HullFamily>(
       'Hull Family',
@@ -743,7 +754,19 @@ export class DesignerUiController {
       },
     );
 
-    famSec.append(famRow, layoutRow);
+    const matRow = this.makeSelectRow<HullMaterial>(
+      'Hull Material',
+      (Object.keys(HULL_MATERIAL_SPECS) as HullMaterial[]).map((key) => [key, HULL_MATERIAL_SPECS[key].label]),
+      h.material,
+      (val) => {
+        h.material = val;
+        this.cb.onBlueprintChanged('hull');
+        this.render();
+      },
+    );
+    matRow.title = HULL_MATERIAL_SPECS[h.material].hullColorHint;
+
+    famSec.append(famRow, layoutRow, matRow);
     panel.appendChild(famSec);
 
     // 2. Principal Dimensions
@@ -895,17 +918,17 @@ export class DesignerUiController {
     const nextBtn = document.createElement('button');
     nextBtn.className = 'next-step-btn';
     nextBtn.textContent = this.hullConfirmed
-      ? 'Continue to Step 2: Masts & Sails →'
-      : 'Confirm Hull Shape & Add Masts/Sails →';
+      ? 'Continue to Step 2: Masts & Stays →'
+      : 'Confirm Hull Shape & Add Masts/Stays →';
     nextBtn.addEventListener('click', () => {
       this.hullConfirmed = true;
-      this.step = 'rig';
-      // If blank hull has zero masts, kindly add a starter Mainmast so user can add sails right away!
+      this.step = 'masts';
+      // If blank hull has zero masts, kindly add a starter Mainmast so user can rig stays & sails right away!
       if (this.blueprint.masts.length === 0) {
         const m = createDefaultMastForHull(this.blueprint, 0);
         this.blueprint.masts.push(m);
         this.selectedMastId = m.id;
-        this.cb.onSelectionChanged({ mastId: this.selectedMastId, sailId: this.selectedSailId });
+        this.emitSelection();
         this.cb.onBlueprintChanged('rig');
       }
       this.render();
@@ -913,41 +936,9 @@ export class DesignerUiController {
     panel.appendChild(nextBtn);
   }
 
-  private appendRigStepContent(panel: HTMLElement): void {
+  private appendMastsStaysStepContent(panel: HTMLElement): void {
     const bp = this.blueprint;
     const triggerRig = () => this.cb.onBlueprintChanged('rig');
-
-    // Static Rig Trim Preview (swing booms & brace yards right inside VAB!)
-    const prevSec = document.createElement('div');
-    prevSec.className = 'section';
-    prevSec.innerHTML = `<div class="section-title">Static Rig Articulation Preview</div>`;
-    prevSec.append(
-      this.makeSlider(
-        'Preview Yard Brace',
-        -50,
-        50,
-        2,
-        this.designViewOpts.previewBraceDeg,
-        (v) => {
-          this.designViewOpts.previewBraceDeg = v;
-          this.cb.onDesignViewOptionsChanged({ ...this.designViewOpts });
-        },
-        (v) => `${v >= 0 ? '+' : ''}${v.toFixed(0)}°`,
-      ),
-      this.makeSlider(
-        'Preview Sheet Ease',
-        -70,
-        70,
-        2,
-        this.designViewOpts.previewSheetDeg,
-        (v) => {
-          this.designViewOpts.previewSheetDeg = v;
-          this.cb.onDesignViewOptionsChanged({ ...this.designViewOpts });
-        },
-        (v) => `${v >= 0 ? '+' : ''}${v.toFixed(0)}°`,
-      ),
-    );
-    panel.appendChild(prevSec);
 
     // Masts & Bowsprit Section
     const mastSec = document.createElement('div');
@@ -961,7 +952,7 @@ export class DesignerUiController {
       const m = createDefaultMastForHull(bp, bp.masts.length);
       bp.masts.push(m);
       this.selectedMastId = m.id;
-      this.cb.onSelectionChanged({ mastId: this.selectedMastId, sailId: this.selectedSailId });
+      this.emitSelection();
       triggerRig();
       this.render();
     });
@@ -1010,11 +1001,7 @@ export class DesignerUiController {
         if (this.selectedMastId === m.id) this.selectedMastId = bp.masts[0]?.id ?? null;
         if (!bp.sails.some((s) => s.id === this.selectedSailId)) this.selectedSailId = bp.sails[0]?.id ?? null;
         if (!bp.stays?.some((st) => st.id === this.selectedStayId)) this.selectedStayId = bp.stays?.[0]?.id ?? null;
-        this.cb.onSelectionChanged({
-          mastId: this.selectedMastId,
-          sailId: this.selectedSailId,
-          stayId: this.selectedStayId,
-        });
+        this.emitSelection();
         triggerRig();
         this.render();
       });
@@ -1024,11 +1011,7 @@ export class DesignerUiController {
       card.appendChild(acts);
       card.addEventListener('click', () => {
         this.selectedMastId = m.id;
-        this.cb.onSelectionChanged({
-          mastId: this.selectedMastId,
-          sailId: this.selectedSailId,
-          stayId: this.selectedStayId,
-        });
+        this.emitSelection();
         this.render();
       });
       mastList.appendChild(card);
@@ -1080,11 +1063,7 @@ export class DesignerUiController {
       const st = createDefaultStayForHull(bp, bp.stays!.length);
       bp.stays!.push(st);
       this.selectedStayId = st.id;
-      this.cb.onSelectionChanged({
-        mastId: this.selectedMastId,
-        sailId: this.selectedSailId,
-        stayId: this.selectedStayId,
-      });
+      this.emitSelection();
       triggerRig();
       this.render();
     });
@@ -1120,11 +1099,7 @@ export class DesignerUiController {
           if (sl.stayId === st.id) sl.stayId = bp.stays[0]?.id;
         }
         if (this.selectedStayId === st.id) this.selectedStayId = bp.stays[0]?.id ?? null;
-        this.cb.onSelectionChanged({
-          mastId: this.selectedMastId,
-          sailId: this.selectedSailId,
-          stayId: this.selectedStayId,
-        });
+        this.emitSelection();
         triggerRig();
         this.render();
       });
@@ -1134,11 +1109,7 @@ export class DesignerUiController {
       card.appendChild(acts);
       card.addEventListener('click', () => {
         this.selectedStayId = st.id;
-        this.cb.onSelectionChanged({
-          mastId: this.selectedMastId,
-          sailId: this.selectedSailId,
-          stayId: this.selectedStayId,
-        });
+        this.emitSelection();
         this.render();
       });
       stayList.appendChild(card);
@@ -1151,10 +1122,79 @@ export class DesignerUiController {
     }
     panel.appendChild(staySec);
 
+    // Next-Step CTA -> Step 3: Sails
+    const nextBtn = document.createElement('button');
+    nextBtn.className = 'next-step-btn';
+    nextBtn.textContent = 'Continue to Step 3: Sails →';
+    nextBtn.addEventListener('click', () => {
+      this.step = 'sails';
+      this.render();
+    });
+    panel.appendChild(nextBtn);
+  }
+
+  private appendSailsStepContent(panel: HTMLElement): void {
+    const bp = this.blueprint;
+    const triggerRig = () => this.cb.onBlueprintChanged('rig');
+
+    // Static Rig Trim Preview (swing booms & brace yards right inside VAB!)
+    const prevSec = document.createElement('div');
+    prevSec.className = 'section';
+    prevSec.innerHTML = `<div class="section-title">Static Rig Articulation Preview</div>`;
+    prevSec.append(
+      this.makeSlider(
+        'Preview Yard Brace',
+        -50,
+        50,
+        2,
+        this.designViewOpts.previewBraceDeg,
+        (v) => {
+          this.designViewOpts.previewBraceDeg = v;
+          this.cb.onDesignViewOptionsChanged({ ...this.designViewOpts });
+        },
+        (v) => `${v >= 0 ? '+' : ''}${v.toFixed(0)}°`,
+      ),
+      this.makeSlider(
+        'Preview Sheet Ease',
+        -70,
+        70,
+        2,
+        this.designViewOpts.previewSheetDeg,
+        (v) => {
+          this.designViewOpts.previewSheetDeg = v;
+          this.cb.onDesignViewOptionsChanged({ ...this.designViewOpts });
+        },
+        (v) => `${v >= 0 ? '+' : ''}${v.toFixed(0)}°`,
+      ),
+    );
+    panel.appendChild(prevSec);
+
     // Sails Section (Flexible 8-Archetype + Composable Staysail Builder!)
     const sailSec = document.createElement('div');
     sailSec.className = 'section';
     sailSec.innerHTML = `<div class="section-title">Sails (${bp.sails.length}) — Add Any Sail Type</div>`;
+
+    if (bp.masts.length > 1) {
+      const curTargetMastId = bp.masts.some((m) => m.id === this.selectedMastId)
+        ? this.selectedMastId!
+        : bp.masts[0].id;
+      sailSec.appendChild(
+        this.makeSelectRow(
+          'Target Mast',
+          bp.masts.map((m) => [m.id, m.name]),
+          curTargetMastId,
+          (val) => {
+            this.selectedMastId = val;
+            this.emitSelection();
+          },
+        ),
+      );
+    } else if (bp.masts.length === 0) {
+      const note = document.createElement('div');
+      note.className = 'subtitle';
+      note.textContent = 'No masts stepped yet — adding a sail will auto-step a Mainmast (or configure masts in Step 2).';
+      sailSec.appendChild(note);
+    }
 
     const addGrid = document.createElement('div');
     addGrid.className = 'add-sail-grid';
@@ -1179,11 +1219,7 @@ export class DesignerUiController {
         const newSail = createDefaultSailForMast(bp, kind, targetMast, bp.sails.length);
         bp.sails.push(newSail);
         this.selectedSailId = newSail.id;
-        this.cb.onSelectionChanged({
-          mastId: this.selectedMastId,
-          sailId: this.selectedSailId,
-          stayId: this.selectedStayId,
-        });
+        this.emitSelection();
         triggerRig();
         this.render();
       });
@@ -1206,11 +1242,7 @@ export class DesignerUiController {
         bp.sails.push(newSail);
         this.selectedSailId = newSail.id;
         this.selectedStayId = newSail.stayId ?? this.selectedStayId;
-        this.cb.onSelectionChanged({
-          mastId: this.selectedMastId,
-          sailId: this.selectedSailId,
-          stayId: this.selectedStayId,
-        });
+        this.emitSelection();
         triggerRig();
         this.render();
       });
@@ -1244,7 +1276,7 @@ export class DesignerUiController {
         };
         bp.sails.push(copy);
         this.selectedSailId = copy.id;
-        this.cb.onSelectionChanged({ mastId: this.selectedMastId, sailId: this.selectedSailId });
+        this.emitSelection();
         triggerRig();
         this.render();
       });
@@ -1254,7 +1286,7 @@ export class DesignerUiController {
       const del = this.makeBtn('×', () => {
         bp.sails = bp.sails.filter((x) => x.id !== s.id);
         if (this.selectedSailId === s.id) this.selectedSailId = bp.sails[0]?.id ?? null;
-        this.cb.onSelectionChanged({ mastId: this.selectedMastId, sailId: this.selectedSailId });
+        this.emitSelection();
         triggerRig();
         this.render();
       });
@@ -1265,7 +1297,7 @@ export class DesignerUiController {
       card.appendChild(acts);
       card.addEventListener('click', () => {
         this.selectedSailId = s.id;
-        this.cb.onSelectionChanged({ mastId: this.selectedMastId, sailId: this.selectedSailId });
+        this.emitSelection();
         this.render();
       });
       sailList.appendChild(card);
@@ -1278,6 +1310,16 @@ export class DesignerUiController {
       sailSec.appendChild(this.buildSailEditorBox(selSail, triggerRig));
     }
     panel.appendChild(sailSec);
+
+    // Next-Step CTA -> Step 4: Trim & Mass
+    const nextBtn = document.createElement('button');
+    nextBtn.className = 'next-step-btn';
+    nextBtn.textContent = 'Continue to Step 4: Trim & Mass →';
+    nextBtn.addEventListener('click', () => {
+      this.step = 'trimMass';
+      this.render();
+    });
+    panel.appendChild(nextBtn);
   }
 
   private buildStayEditorBox(st: StayBlueprint, triggerRig: () => void): HTMLElement {
@@ -1514,11 +1556,7 @@ export class DesignerUiController {
             bp.stays.push(st);
             s.stayId = st.id;
             this.selectedStayId = st.id;
-            this.cb.onSelectionChanged({
-              mastId: this.selectedMastId,
-              sailId: this.selectedSailId,
-              stayId: this.selectedStayId,
-            });
+            this.emitSelection();
             triggerRig();
             this.render();
           });
@@ -1799,23 +1837,10 @@ export class DesignerUiController {
     tgSec.appendChild(tgList);
     panel.appendChild(tgSec);
 
-    // 2. Material & Ballast (A19)
+    // 2. Keel Ballast (A19 — Hull Material now lives in Step 1: Hull & Keel)
     const matSec = document.createElement('div');
     matSec.className = 'section';
-    matSec.innerHTML = `<div class="section-title">Hull Material & Keel Ballast (Auto-Derived Mass)</div>`;
-
-    matSec.appendChild(
-      this.makeSelectRow<HullMaterial>(
-        'Construction',
-        (Object.keys(HULL_MATERIAL_SPECS) as HullMaterial[]).map((k) => [k, HULL_MATERIAL_SPECS[k].label]),
-        bp.hull.material,
-        (val) => {
-          bp.hull.material = val;
-          this.cb.onBlueprintChanged('hull');
-          this.render();
-        },
-      ),
-    );
+    matSec.innerHTML = `<div class="section-title">Keel Ballast (Auto-Derived Mass)</div>`;
 
     matSec.appendChild(
       this.makeCheckbox('Auto-Balance Ballast to Design Waterline', bp.mass.autoBallast, (checked) => {

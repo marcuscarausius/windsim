@@ -16,11 +16,13 @@ WindSim Shipyard separates **vessel authoring** from **live physics sea trials**
 ```mermaid
 flowchart LR
     subgraph Design["Design Mode (Shipyard — No Physics)"]
-        S1["Step 1: Hull & Keel\n(3 Hull Families · Mono/Cat/Tri)"] --> S2["Step 2: Masts & Sails\n(Arbitrary Masts · 8 Sail Types)"]
-        S2 --> S3["Step 3: Trim & Mass\n(Named Trim Channels · Auto/Manual Ballast)"]
+        S1["Step 1: Hull & Keel\n(3 Hull Families · Mono/Cat/Tri · Hull Material)"] --> S2["Step 2: Masts & Stays\n(Arbitrary Masts · Bowsprit · Standing Stays)"]
+        S2 --> S3["Step 3: Sails\n(8 Sail Types · Composable Staysails)"]
+        S3 --> S4["Step 4: Trim & Mass\n(Named Trim Channels · Auto/Manual Ballast)"]
         S1 -.-> Inspect["Live Naval Inspector\nGM0, GZ(phi), CE vs CLR, GPU Budgets"]
         S2 -.-> Inspect
         S3 -.-> Inspect
+        S4 -.-> Inspect
     end
     Design -->|"Launch Sea Trials ▶"| Test["Sea Trials Mode\n(Live 5-Solver WebGPU/CPU Physics\n+ Dynamic Multi-Channel Trim HUD)"]
     Test -->|"◀ Return to Designer"| Design
@@ -45,7 +47,7 @@ flowchart LR
 | [src/designer/hullBuilder.ts](src/designer/hullBuilder.ts) | Parametric hull generators (`classic`, `wigley`, `hardChine`), multihull assembly (`monohull`, `catamaran`, `trimaran`), guaranteed-non-intersecting keel/rudder placement, Gauss-divergence design waterline volume & CLR estimator, and geometry-derived mass/ballast compiler (`buildBlueprintMassItems`). |
 | [src/designer/rigBuilder.ts](src/designer/rigBuilder.ts) | Arbitrary 3D mast, bowsprit & standing-stay resolver, unified composable fore-and-aft + 8-archetype sail compiler, adaptive GPU mesh budget allocator, geometry-derived rig mass/windage, area-weighted 3D Center of Effort (`ceLocal`), generalized multi-group Auto-Trim (`computeBlueprintAutoTrim`), and smart part/stay/staysail factories (`createDefaultMastForHull`, `createDefaultStayForHull`, `createDefaultSailForMast`, `createComposableSailPreset`). |
 | [src/designer/starterTemplates.ts](src/designer/starterTemplates.ts) | 8 ready-to-sail or blank starter blueprints showcasing all hull families, multihull layouts, sail archetypes, composable staysail schooner rigs (`Cherubini 48 Staysail Schooner`), and multi-channel trim groups. |
-| [src/designer/designerUi.ts](src/designer/designerUi.ts) | Dual-mode UI controller: top mode bar (vessel name, `Launch Sea Trials ▶` / `◀ Return to Designer`, cross-page links), Design Mode 3-step workbench (with Standing Stays & Composable Sail editor) & Naval Architecture Inspector, and Sea Trials Mode dynamic multi-group trim HUD & telemetry. |
+| [src/designer/designerUi.ts](src/designer/designerUi.ts) | Dual-mode UI controller: top mode bar (vessel name, `Launch Sea Trials ▶` / `◀ Return to Designer`, cross-page links), Design Mode 4-step workbench (`Hull & Keel`, `Masts & Stays`, `Sails`, `Trim & Mass`) & Naval Architecture Inspector, and Sea Trials Mode dynamic multi-group trim HUD & telemetry. |
 | [src/designer/designerMain.ts](src/designer/designerMain.ts) | Application entry point, Design Mode studio overlay builder (`buildDesignOverlayLines`), coalesced rebuild loop, `enterTestMode()` / `enterDesignMode()` transitions, and 5-solver Sea Trials physics + 4-solver parity runner. |
 | [src/designer/designer.css](src/designer/designer.css) | Dedicated top-band layout (`padding-top: 62px` so the mode bar never overlaps side panels), stepper tabs, item cards, budget bars, and trim-group boxes. |
 | [tests/designer.test.ts](tests/designer.test.ts) | 8 Vitest integration tests covering watertightness/stability across all templates & hull matrices, twin catamaran rudder BEM yaw torque, coupled UVLM + XPBD Cloth FSI for all 8 sail types, independent multi-group bracing, GPU budget allocation & honest rig-mass stability scaling, `0°` tack continuity across both tacks, slanted-luff leech isometry / designed upper twist / boom vang / fairlead car physics, and Cherubini 48 Staysail Schooner composable rigs (`boomed_staysail`, `topmast_staysail`, sparless `fisherman_staysail`). |
