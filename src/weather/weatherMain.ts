@@ -217,12 +217,13 @@ async function bootstrap(): Promise<void> {
   let resolution: GridResolution = 64;
   let renderOpts: GlobeRenderOptions = {
     vizMode: 0,
+    windLevel: 0,
     showClouds: true,
     showIsobars: true,
     showDayNight: true,
     showGraticule: true,
     showStreamlines: true,
-    showStormGlow: true,
+    showPrecip: true,
     streamlineCount: DEFAULT_STREAMLINES,
     streamlineLength: DEFAULT_STREAMLINE_LENGTH,
   };
@@ -275,6 +276,26 @@ async function bootstrap(): Promise<void> {
     cachedDiag2d = null;
   }
 
+  function makePreviewSummary(
+    g: CubedSphereGrid,
+    s: GeneratedPlanetSurface,
+    res: GridResolution,
+  ) {
+    return {
+      actualOceanFraction: s.actualOceanFraction,
+      maxVisualElevM: s.maxVisualElevM,
+      gridN: res,
+      numCells: g.numCells,
+      meanDxKm: g.meanDxM / 1000.0,
+      continentCountActual: s.continentCountActual,
+      islandCountActual: s.islandCountActual,
+      landmassCount: s.landmassCount,
+      landSpreadScore: s.landSpreadScore,
+      northLandFraction: s.northLandFraction,
+      latLandBins: s.latLandBins,
+    };
+  }
+
   function applyLandmassPreview(newParams: PlanetParams, newRes: GridResolution): void {
     teardownAtmosphere();
     params = { ...newParams };
@@ -284,18 +305,8 @@ async function bootstrap(): Promise<void> {
     surface = generatePlanetSurface(grid, params);
     renderer.bindPreview(grid, surface);
 
-    let maxVisualElevM = 0;
-    for (let c = 0; c < surface.visualElevM.length; c++) {
-      if (surface.visualElevM[c] > maxVisualElevM) maxVisualElevM = surface.visualElevM[c];
-    }
-
     hud.setAtmosphereActive(false);
-    hud.updatePreviewSummary({
-      actualOceanFraction: surface.actualOceanFraction,
-      maxVisualElevM,
-      gridN: resolution,
-      numCells: grid.numCells,
-    });
+    hud.updatePreviewSummary(makePreviewSummary(grid, surface, resolution));
     if (probeDir) {
       hud.updateProbe(buildPreviewProbeData(probeDir, grid, surface));
     }
@@ -335,17 +346,7 @@ async function bootstrap(): Promise<void> {
     resolution = newRes;
     grid = getOrBuildGrid(resolution, params.radiusM);
     surface = generatePlanetSurface(grid, params);
-
-    let maxVisualElevM = 0;
-    for (let c = 0; c < surface.visualElevM.length; c++) {
-      if (surface.visualElevM[c] > maxVisualElevM) maxVisualElevM = surface.visualElevM[c];
-    }
-    hud.updatePreviewSummary({
-      actualOceanFraction: surface.actualOceanFraction,
-      maxVisualElevM,
-      gridN: resolution,
-      numCells: grid.numCells,
-    });
+    hud.updatePreviewSummary(makePreviewSummary(grid, surface, resolution));
 
     // Initialize realistic balanced climate on CPU, then upload once to GPU
     const cpuInit = new NwpCpuSolver(grid, params, {

@@ -18,9 +18,40 @@ import { GeneratedPlanetSurface } from './planetGenerator';
 import globeShadersWgsl from './globeShaders.wgsl?raw';
 import globeParticlesWgsl from './globeParticles.wgsl?raw';
 
-export type WeatherVizMode = 0 | 1 | 2 | 3 | 4 | 5 | 6;
-// 0 = Composite Weather, 1 = 10m Wind, 2 = MSLP & Isobars,
-// 3 = CAPE & Thunderstorms, 4 = Precipitation (ITCZ), 5 = Surface Temp, 6 = 500 hPa Jet
+export type WeatherVizMode = 0 | 1 | 2 | 3 | 4;
+// 0 = Composite Weather (Terrain + Clouds + Precipitation + Isobars)
+// 1 = Wind (selectable 10 m surface or any of the 12 model levels k=11..0)
+// 2 = MSLP & Isobars
+// 3 = CAPE & Thunderstorms
+// 4 = Surface Temp
+
+export interface WindLevelDef {
+  /** Slider index: 0 = 10 m surface, 1..12 = simulation level k = 12 - level */
+  readonly level: number;
+  /** Simulation vertical level index k (0 = top stratosphere, 11 = surface PBL), or null for 10 m */
+  readonly modelK: number | null;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly maxKt: number;
+  readonly advectScale: number;
+  readonly trailBase: number;
+}
+
+export const WIND_LEVEL_DEFS: readonly WindLevelDef[] = [
+  { level: 0,  modelK: null, label: '10 m Surface',           shortLabel: '10 m',    maxKt: 52, advectScale: 0.0045, trailBase: 0.0023 },
+  { level: 1,  modelK: 11,   label: 'L11 · ~995 hPa (PBL)',   shortLabel: '995 hPa', maxKt: 52, advectScale: 0.0045, trailBase: 0.0023 },
+  { level: 2,  modelK: 10,   label: 'L10 · ~955 hPa (0.5 km)',shortLabel: '955 hPa', maxKt: 55, advectScale: 0.0042, trailBase: 0.0021 },
+  { level: 3,  modelK: 9,    label: 'L9 · ~901 hPa (1.0 km)', shortLabel: '901 hPa', maxKt: 58, advectScale: 0.0039, trailBase: 0.0020 },
+  { level: 4,  modelK: 8,    label: 'L8 · ~832 hPa (Trade Inv)', shortLabel: '832 hPa', maxKt: 62, advectScale: 0.0036, trailBase: 0.0018 },
+  { level: 5,  modelK: 7,    label: 'L7 · ~748 hPa (2.5 km)', shortLabel: '748 hPa', maxKt: 66, advectScale: 0.0033, trailBase: 0.0016 },
+  { level: 6,  modelK: 6,    label: 'L6 · ~648 hPa (3.6 km)', shortLabel: '648 hPa', maxKt: 72, advectScale: 0.0029, trailBase: 0.0014 },
+  { level: 7,  modelK: 5,    label: 'L5 · ~533 hPa (500 Jet)',shortLabel: '533 hPa', maxKt: 78, advectScale: 0.0024, trailBase: 0.0012 },
+  { level: 8,  modelK: 4,    label: 'L4 · ~414 hPa (7.0 km)', shortLabel: '414 hPa', maxKt: 86, advectScale: 0.0020, trailBase: 0.0010 },
+  { level: 9,  modelK: 3,    label: 'L3 · ~299 hPa (Upper Jet)', shortLabel: '299 hPa', maxKt: 94, advectScale: 0.0017, trailBase: 0.0009 },
+  { level: 10, modelK: 2,    label: 'L2 · ~196 hPa (Outflow)',shortLabel: '196 hPa', maxKt: 96, advectScale: 0.0017, trailBase: 0.0009 },
+  { level: 11, modelK: 1,    label: 'L1 · ~110 hPa (Tropopause)', shortLabel: '110 hPa', maxKt: 88, advectScale: 0.0020, trailBase: 0.0010 },
+  { level: 12, modelK: 0,    label: 'L0 · ~45 hPa (Stratosphere)', shortLabel: '45 hPa', maxKt: 80, advectScale: 0.0023, trailBase: 0.0011 },
+];
 
 export const MIN_STREAMLINES = 20_000;
 export const MAX_STREAMLINES = 160_000;
@@ -32,12 +63,15 @@ const TRAIL_POINTS = TRAIL_SEGMENTS + 1;
 
 export interface GlobeRenderOptions {
   vizMode: WeatherVizMode;
+  /** Selected wind altitude level in Wind mode: 0 = 10 m surface, 1..12 = simulation level k = 12 - windLevel */
+  windLevel: number;
   showClouds: boolean;
   showIsobars: boolean;
   showDayNight: boolean;
   showGraticule: boolean;
   showStreamlines: boolean;
-  showStormGlow: boolean;
+  /** Radar-style precipitation overlay in Composite mode */
+  showPrecip: boolean;
   streamlineCount: number;
   streamlineLength: number;
 }
@@ -363,6 +397,11 @@ export class GlobeRenderer {
           visibility: GPUShaderStage.FRAGMENT,
           buffer: { type: 'read-only-storage' },
         },
+        {
+          binding: 5,
+          visibility: GPUShaderStage.FRAGMENT,
+          buffer: { type: 'read-only-storage' },
+        },
       ],
     });
 
@@ -606,6 +645,7 @@ export class GlobeRenderer {
           { binding: 2, resource: { buffer: this.visualElevBuf! } },
           { binding: 3, resource: { buffer: this.previewSurfBuf! } },
           { binding: 4, resource: { buffer: this.previewDiagBuf! } },
+          { binding: 5, resource: { buffer: this.previewDiagBuf! } },
         ],
       });
     }
@@ -627,6 +667,7 @@ export class GlobeRenderer {
         { binding: 2, resource: { buffer: this.visualElevBuf! } },
         { binding: 3, resource: { buffer: gpuSolver.surfPoolBuffer } },
         { binding: 4, resource: { buffer: gpuSolver.diag2dBuffer } },
+        { binding: 5, resource: { buffer: gpuSolver.statePoolBuffer } },
       ],
     });
 
@@ -699,7 +740,12 @@ export class GlobeRenderer {
     const { viewProj, eye } = this.camera.getViewProj(aspect);
     const preview = this.isPreviewMode;
     const activeVizMode = preview ? 0 : options.vizMode;
-    const useJet500 = !preview && activeVizMode === 6;
+    const activeWindLevel =
+      !preview && activeVizMode === 1
+        ? Math.max(0, Math.min(WIND_LEVEL_DEFS.length - 1, Math.round(options.windLevel)))
+        : 0;
+    const windDef = WIND_LEVEL_DEFS[activeWindLevel];
+    const windRampScale = 52.0 / windDef.maxKt;
     const activeParticles = Math.max(
       MIN_STREAMLINES,
       Math.min(MAX_STREAMLINES, Math.round(options.streamlineCount)),
@@ -717,8 +763,7 @@ export class GlobeRenderer {
       if (options.showIsobars) bitmask |= 2;
       if (options.showDayNight) bitmask |= 4;
       if (options.showGraticule) bitmask |= 8;
-      if (options.showStormGlow) bitmask |= 16;
-      if (useJet500) bitmask |= 32;
+      if (options.showPrecip) bitmask |= 16;
     }
 
     // Upload GlobeUniforms (160B)
@@ -735,11 +780,11 @@ export class GlobeRenderer {
     u32[28] = this.boundGridN;
     u32[29] = activeVizMode;
     u32[30] = bitmask;
-    u32[31] = activeParticles;
+    u32[31] = activeWindLevel;
     f32[32] = dtFrame;
     f32[33] = this.animTimeSec;
     f32[34] = axialTiltRad;
-    f32[35] = useJet500 ? 0.0022 : 0.0042;
+    f32[35] = windRampScale;
     this.device.queue.writeBuffer(this.globeUniformBuf, 0, uBuf);
 
     // Upload ParticleUniforms (32B)
@@ -749,12 +794,12 @@ export class GlobeRenderer {
       const pf32 = new Float32Array(pBuf);
       pu32[0] = this.boundGridN;
       pu32[1] = activeParticles;
-      pu32[2] = useJet500 ? 1 : 0;
+      pu32[2] = activeWindLevel;
       pu32[3] = this.frameCounter;
       pf32[4] = dtFrame;
       pf32[5] = this.animTimeSec;
-      pf32[6] = useJet500 ? 0.0022 : 0.0045;
-      pf32[7] = (useJet500 ? 0.0011 : 0.0023) * lenScale;
+      pf32[6] = windDef.advectScale;
+      pf32[7] = windDef.trailBase * lenScale;
       this.device.queue.writeBuffer(this.particleUniformBuf, 0, pBuf);
     }
 
@@ -827,7 +872,12 @@ export class GlobeRenderer {
 
     const preview = this.isPreviewMode;
     const activeVizMode = preview ? 0 : options.vizMode;
-    const useJet500 = !preview && activeVizMode === 6;
+    const activeWindLevel =
+      !preview && activeVizMode === 1
+        ? Math.max(0, Math.min(WIND_LEVEL_DEFS.length - 1, Math.round(options.windLevel)))
+        : 0;
+    const windDef = WIND_LEVEL_DEFS[activeWindLevel];
+    const windRampScale = 52.0 / windDef.maxKt;
     const activeParticles = Math.max(
       MIN_STREAMLINES,
       Math.min(MAX_STREAMLINES, Math.round(options.streamlineCount)),
@@ -860,8 +910,7 @@ export class GlobeRenderer {
       if (options.showIsobars) bitmask |= 2;
       if (options.showDayNight) bitmask |= 4;
       if (options.showGraticule) bitmask |= 8;
-      if (options.showStormGlow) bitmask |= 16;
-      if (useJet500) bitmask |= 32;
+      if (options.showPrecip) bitmask |= 16;
     }
 
     const uBuf = new ArrayBuffer(160);
@@ -877,11 +926,11 @@ export class GlobeRenderer {
     u32[28] = this.boundGridN;
     u32[29] = activeVizMode;
     u32[30] = bitmask;
-    u32[31] = activeParticles;
+    u32[31] = activeWindLevel;
     f32[32] = 0.016;
     f32[33] = this.animTimeSec;
     f32[34] = axialTiltRad;
-    f32[35] = useJet500 ? 0.0022 : 0.0042;
+    f32[35] = windRampScale;
     this.device.queue.writeBuffer(this.globeUniformBuf, 0, uBuf);
 
     if (canDrawStreams) {
@@ -890,12 +939,12 @@ export class GlobeRenderer {
       const pf32 = new Float32Array(pBuf);
       pu32[0] = this.boundGridN;
       pu32[1] = activeParticles;
-      pu32[2] = useJet500 ? 1 : 0;
+      pu32[2] = activeWindLevel;
       pu32[3] = this.frameCounter;
       pf32[4] = 0.016;
       pf32[5] = this.animTimeSec;
-      pf32[6] = useJet500 ? 0.0022 : 0.0045;
-      pf32[7] = (useJet500 ? 0.0011 : 0.0023) * lenScale;
+      pf32[6] = windDef.advectScale;
+      pf32[7] = windDef.trailBase * lenScale;
       this.device.queue.writeBuffer(this.particleUniformBuf, 0, pBuf);
     }
 

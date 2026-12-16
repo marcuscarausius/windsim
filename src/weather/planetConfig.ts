@@ -80,13 +80,144 @@ export interface PlanetParams {
   oceanFraction: number;
   /** Maximum continental mountain elevation (m). Default = 3600 */
   maxMountainM: number;
-  /** Number of tectonic plates for continent/archipelago layout [5..14] */
+  /** Number of tectonic plates partitioning the sphere [6..20]. Default = 12 */
   numPlates: number;
+  /** Target number of continental nuclei [1..10]. Default = 5 */
+  continentCount: number;
+  /** Global continental distribution uniformity [0 = clustered/Pangaea .. 1 = maximally even]. Default = 0.78 */
+  continentSpread: number;
+  /** Coastline warp and fractal irregularity [0..1]. Default = 0.60 */
+  coastRoughness: number;
+  /** Density & land-share of scattered mid-ocean hotspot chains and seamount islands [0..1]. Default = 0.60 */
+  islandDensity: number;
+  /** Strength of emergent oceanic–oceanic convergent volcanic island arcs [0..1]. Default = 0.55 */
+  islandArcStrength: number;
+  /** Characteristic angular scale multiplier for ocean islands [0.6..1.8]. Default = 1.0 */
+  islandScale: number;
   /** True = full 24-hour rotating sun (diurnal heating/breezes); False = diurnal-mean */
   diurnalCycle: boolean;
   /** Starting day of year [0..yearDays). 0 = Northern Spring Equinox */
   initialDayOfYear: number;
 }
+
+export type PlanetLandmassFields = Pick<
+  PlanetParams,
+  | 'oceanFraction'
+  | 'maxMountainM'
+  | 'numPlates'
+  | 'continentCount'
+  | 'continentSpread'
+  | 'coastRoughness'
+  | 'islandDensity'
+  | 'islandArcStrength'
+  | 'islandScale'
+>;
+
+export interface PlanetLandmassPreset {
+  readonly id: string;
+  readonly label: string;
+  readonly summary: string;
+  readonly fields: PlanetLandmassFields;
+}
+
+export const PLANET_LANDMASS_PRESETS: readonly PlanetLandmassPreset[] = [
+  {
+    id: 'ocean95',
+    label: 'Ocean World (95%)',
+    summary: 'Vast sailing oceans with spread mini-continents & scattered island chains',
+    fields: {
+      oceanFraction: 0.95,
+      maxMountainM: 3600,
+      numPlates: 14,
+      continentCount: 5,
+      continentSpread: 0.78,
+      coastRoughness: 0.62,
+      islandDensity: 0.60,
+      islandArcStrength: 0.55,
+      islandScale: 1.0,
+    },
+  },
+  {
+    id: 'earthlike',
+    label: 'Earth-Like (68%)',
+    summary: 'Well-distributed continents across both hemispheres plus volcanic archipelagos',
+    fields: {
+      oceanFraction: 0.68,
+      maxMountainM: 3800,
+      numPlates: 15,
+      continentCount: 6,
+      continentSpread: 0.78,
+      coastRoughness: 0.66,
+      islandDensity: 0.55,
+      islandArcStrength: 0.55,
+      islandScale: 1.0,
+    },
+  },
+  {
+    id: 'archipelago',
+    label: 'Archipelago (82%)',
+    summary: 'Fractured islands, long hotspot chains, and active subduction arcs',
+    fields: {
+      oceanFraction: 0.82,
+      maxMountainM: 3200,
+      numPlates: 16,
+      continentCount: 6,
+      continentSpread: 0.86,
+      coastRoughness: 0.78,
+      islandDensity: 0.92,
+      islandArcStrength: 0.85,
+      islandScale: 0.95,
+    },
+  },
+  {
+    id: 'balanced',
+    label: 'Even Continents (60%)',
+    summary: 'Maximally balanced continental distribution spanning all ocean basins',
+    fields: {
+      oceanFraction: 0.60,
+      maxMountainM: 3600,
+      numPlates: 16,
+      continentCount: 6,
+      continentSpread: 0.96,
+      coastRoughness: 0.58,
+      islandDensity: 0.45,
+      islandArcStrength: 0.45,
+      islandScale: 1.05,
+    },
+  },
+  {
+    id: 'pangaea',
+    label: 'Supercontinent (66%)',
+    summary: 'Clustered Pangaea landmass facing a wide Panthalassa ocean',
+    fields: {
+      oceanFraction: 0.66,
+      maxMountainM: 4400,
+      numPlates: 10,
+      continentCount: 4,
+      continentSpread: 0.05,
+      coastRoughness: 0.62,
+      islandDensity: 0.35,
+      islandArcStrength: 0.45,
+      islandScale: 0.95,
+    },
+  },
+  {
+    id: 'aquaplanet',
+    label: '100% Aquaplanet',
+    summary: 'Pure deep-ocean benchmark world with zero land or coastlines',
+    fields: {
+      oceanFraction: 1.0,
+      maxMountainM: 3600,
+      numPlates: 12,
+      continentCount: 5,
+      continentSpread: 0.78,
+      coastRoughness: 0.60,
+      islandDensity: 0.0,
+      islandArcStrength: 0.0,
+      islandScale: 1.0,
+    },
+  },
+];
 
 export function computeScaledOceanDepth(yearDays: number): number {
   // Earth effective tropical/subtropical mixed-layer thermal inertia (~28 m over 365.25 d)
@@ -109,7 +240,13 @@ export function createDefaultPlanetParams(seed = 1337): PlanetParams {
     autoScaleOceanDepth: true,
     oceanFraction: 0.95,
     maxMountainM: 3600,
-    numPlates: 9,
+    numPlates: 14,
+    continentCount: 5,
+    continentSpread: 0.78,
+    coastRoughness: 0.62,
+    islandDensity: 0.60,
+    islandArcStrength: 0.55,
+    islandScale: 1.0,
     diurnalCycle: true,
     initialDayOfYear: 0,
   };
@@ -133,9 +270,15 @@ export function randomizePlanetParams(
 ): PlanetParams {
   const rng = makeRng(seed);
   const axialTiltDeg = +(17.0 + rng() * 12.0).toFixed(1); // 17° to 29°
-  const oceanFraction = +(0.60 + rng() * 0.16).toFixed(2); // 60% to 76% ocean
+  const oceanFraction = +(0.60 + rng() * 0.22).toFixed(2); // 60% to 82% ocean
   const maxMountainM = Math.round(2400 + rng() * 2000);
-  const numPlates = 6 + Math.floor(rng() * 7); // 6 to 12 plates
+  const numPlates = 10 + Math.floor(rng() * 7); // 10 to 16 plates
+  const continentCount = 4 + Math.floor(rng() * 4); // 4 to 7 continents
+  const continentSpread = +(0.60 + rng() * 0.30).toFixed(2);
+  const coastRoughness = +(0.45 + rng() * 0.35).toFixed(2);
+  const islandDensity = +(0.40 + rng() * 0.45).toFixed(2);
+  const islandArcStrength = +(0.35 + rng() * 0.45).toFixed(2);
+  const islandScale = +(0.85 + rng() * 0.35).toFixed(2);
   const yearDays = baseYearDays;
   return {
     seed,
@@ -149,6 +292,12 @@ export function randomizePlanetParams(
     oceanFraction,
     maxMountainM,
     numPlates,
+    continentCount,
+    continentSpread,
+    coastRoughness,
+    islandDensity,
+    islandArcStrength,
+    islandScale,
     diurnalCycle: true,
     initialDayOfYear: 0,
   };

@@ -1,14 +1,14 @@
 // WindSim Global NWP 3D Globe Visualizer & GPU Wind Streamlines (WGSL)
 // Zero-copy reads from NWP compute buffers (cellGeom, surfPool, diag2d, statePool).
-// Strictly <= 4 storage buffers per stage.
+// Strictly <= 5 storage buffers per stage (<= 8 WebGPU limit).
 
 struct GlobeUniforms {
   viewProj: mat4x4<f32>,
   eyePos: vec4<f32>,        // xyz = camera eye, w = planet radius (render units = 1.0)
   sunDir: vec4<f32>,        // xyz = subsolar unit vec, w = declRad
   probeDir: vec4<f32>,      // xyz = clicked probe unit vec, w = probeActive (0 or 1)
-  flags: vec4<u32>,         // x = N (grid res), y = vizMode, z = bitmask, w = numParticles
-  animParams: vec4<f32>,    // x = dtFrame, y = timeSec, z = axialTiltRad, w = windScale
+  flags: vec4<u32>,         // x = N (grid res), y = vizMode (0..4), z = bitmask, w = windLevel (0=10m, 1..12=k=12-lvl)
+  animParams: vec4<f32>,    // x = dtFrame, y = timeSec, z = axialTiltRad, w = windRampScale (52 / maxKt)
 };
 
 // Bitmask flags.z:
@@ -16,8 +16,7 @@ struct GlobeUniforms {
 //   bit 1 (2u):  showIsobars
 //   bit 2 (4u):  showDayNight
 //   bit 3 (8u):  showGraticule
-//   bit 4 (16u): showStormGlow
-//   bit 5 (32u): streamlineJet500 (1 = 500 hPa wind, 0 = 10 m surface wind)
+//   bit 4 (16u): showPrecip (precipitation radar overlay in Composite mode)
 //   bit 6 (64u): isPreviewMode (landmass preview before atmosphere is built)
 
 @group(0) @binding(0) var<uniform> gu: GlobeUniforms;
@@ -25,6 +24,7 @@ struct GlobeUniforms {
 @group(0) @binding(2) var<storage, read> visualElev: array<f32>;
 @group(0) @binding(3) var<storage, read> surfPool: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> diag2d: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> statePool: array<vec4<f32>>;
 
 // Inverse cubed-sphere projection: unit dir -> (face, fi, fj) in [0, N]
 struct FaceSample {
@@ -260,8 +260,10 @@ fn fsPlanet(in: PlanetVSOut) -> @location(0) vec4<f32> {
   let showIsobars = (mask & 2u) != 0u;
   let showDayNight = (mask & 4u) != 0u;
   let showGraticule = (mask & 8u) != 0u;
-  let showStormGlow = (mask & 16u) != 0u;
+  let showPrecip = (mask & 16u) != 0u;
   let isPreview = (mask & 64u) != 0u;
+  let windLevel = gu.flags.w;
+  let windRampScale = gu.animParams.w;
 
   let bc = lookupBilinear(rHat, nU);
   let elev = bilerpF32(
@@ -294,7 +296,6 @@ fn fsPlanet(in: PlanetVSOut) -> @location(0) vec4<f32> {
   let stormIdx = d1.z;
   let precipMmDay = d1.w;
   let cloudFrac = d2.x;
-  let v500Kt = d2.z * 1.943844;
   let tSfcC = s2.y - 273.15;
   let soilWet = clamp(s2.z / 120.0, 0.0, 1.0);
 
@@ -328,8 +329,18 @@ fn fsPlanet(in: PlanetVSOut) -> @location(0) vec4<f32> {
   // Select overlay color
   var baseCol = naturalCol;
   if (vizMode == 1u) {
-    // 10 m Surface Wind Speed (subtle brightness/desaturation distinction on land)
-    let wc = windColor(wind10Kt);
+    // Wind Speed at selected altitude level (0 = 10 m surface, 1..12 = model layer k = 12 - windLevel)
+    var windKt = wind10Kt;
+    if (windLevel > 0u && !isPreview) {
+      let k = min(11u, 12u - windLevel);
+      let v00 = statePool[(bc.c00 * 12u + k) * 2u].xyz;
+      let v10 = statePool[(bc.c10 * 12u + k) * 2u].xyz;
+      let v01 = statePool[(bc.c01 * 12u + k) * 2u].xyz;
+      let v11 = statePool[(bc.c11 * 12u + k) * 2u].xyz;
+      let vLvl = mix(mix(v00, v10, bc.wx), mix(v01, v11, bc.wx), bc.wy);
+      windKt = length(vLvl) * 1.943844;
+    }
+    let wc = windColor(windKt * windRampScale);
     baseCol = mix(wc * 0.94, mix(landCol, wc, 0.62) * 1.08, isLand);
   } else if (vizMode == 2u) {
     // MSLP & Pressure Systems (subtle terrain relief tint on land without washing out red lows / silver highs)
@@ -353,15 +364,8 @@ fn fsPlanet(in: PlanetVSOut) -> @location(0) vec4<f32> {
     let capeLine = (1.0 - smoothstep(fwCape * 0.55, fwCape * 1.45, distCape)) * smoothstep(820.0, 960.0, cape);
     baseCol = mix(baseCol, vec3<f32>(0.05, 0.03, 0.09), capeLine * 0.34);
   } else if (vizMode == 4u) {
-    // Precipitation / ITCZ Rainband
-    let pc = precipColor(precipMmDay);
-    baseCol = mix(naturalCol * 0.48, pc, smoothstep(0.3, 4.0, precipMmDay) * 0.90);
-  } else if (vizMode == 5u) {
     // Surface Temperature (SST & Land Diurnal Wave)
     baseCol = mix(tempColor(tSfcC) * 0.94, tempColor(tSfcC) * 1.06, isLand);
-  } else if (vizMode == 6u) {
-    // 500 hPa Jet Stream
-    baseCol = mix(naturalCol * 0.42, windColor(v500Kt * 0.72), smoothstep(10.0, 35.0, v500Kt) * 0.90);
   }
 
   // Crisp coastline delineation (both in Composite and on data overlays)
@@ -441,13 +445,11 @@ fn fsPlanet(in: PlanetVSOut) -> @location(0) vec4<f32> {
     baseCol = mix(baseCol, vec3<f32>(0.50, 0.99, 1.00), line65 * 0.96);
   }
 
-  // Convective thunderstorm highlight in Composite mode (steady physical intensity, no synthetic wave)
-  if (showStormGlow && vizMode == 0u && stormIdx > 0.28) {
-    let glow = smoothstep(0.28, 0.85, stormIdx);
-    let core = smoothstep(0.62, 0.92, stormIdx);
-    var stormCol = mix(vec3<f32>(1.0, 0.58, 0.14), vec3<f32>(0.98, 0.24, 0.78), glow);
-    stormCol = mix(stormCol, vec3<f32>(1.0, 0.94, 0.98), core * 0.45);
-    baseCol = mix(baseCol, stormCol, glow * 0.62);
+  // Radar-style Precipitation overlay in Composite mode (Blue -> Green -> Yellow -> Red rain rates)
+  if (showPrecip && vizMode == 0u && precipMmDay > 0.35) {
+    let pc = precipColor(precipMmDay);
+    let pAlpha = smoothstep(0.35, 4.5, precipMmDay) * 0.80;
+    baseCol = mix(baseCol, pc, pAlpha);
   }
 
   // Screen-space anti-aliased 4 hPa MSLP isobar contours
@@ -559,9 +561,10 @@ fn vsWindStream(@builtin(vertex_index) vIdx: u32) -> StreamVSOut {
   let fracHead = 1.0 - f32(ptIdx) / f32(STREAM_SEGS);
   let tailFade = 0.08 + 0.92 * fracHead * fracHead;
 
-  // Crisp luminous streamline colors (white-cyan trades -> bright gold/magenta gales)
-  var col = mix(vec3<f32>(0.76, 0.94, 1.0), vec3<f32>(1.0, 0.96, 0.52), smoothstep(12.0, 26.0, speedKt));
-  col = mix(col, vec3<f32>(1.0, 0.38, 0.78), smoothstep(26.0, 42.0, speedKt));
+  // Crisp luminous streamline colors (white-cyan trades -> bright gold/magenta gales & jet cores)
+  let scaledKt = speedKt * gu.animParams.w;
+  var col = mix(vec3<f32>(0.76, 0.94, 1.0), vec3<f32>(1.0, 0.96, 0.52), smoothstep(12.0, 26.0, scaledKt));
+  col = mix(col, vec3<f32>(1.0, 0.38, 0.78), smoothstep(26.0, 42.0, scaledKt));
 
   var out: StreamVSOut;
   out.clipPos = gu.viewProj * vec4<f32>(worldPos, 1.0);

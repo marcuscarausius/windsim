@@ -363,3 +363,99 @@ describe('Full Moist NWP Physics: Trade Winds, Seasonal ITCZ, Diurnal Cycle & CA
     }
   });
 });
+
+describe('Procedural Spherical Landmass & Ocean Island Generator', () => {
+  it('distributes continents more uniformly across the globe at high spread vs clustered Pangaea', () => {
+    const grid = buildCubedSphereGrid(48, 6_371_000);
+    const seeds = [101, 202, 303, 404, 505, 606, 707, 808];
+
+    let sumEvenSpread = 0;
+    let sumClusterSpread = 0;
+    let sumEvenCont = 0;
+
+    for (const seed of seeds) {
+      const pEven = createDefaultPlanetParams(seed);
+      pEven.oceanFraction = 0.68;
+      pEven.numPlates = 13;
+      pEven.continentCount = 6;
+      pEven.continentSpread = 0.90;
+      pEven.islandDensity = 0.50;
+      pEven.islandArcStrength = 0.50;
+      const sEven = generatePlanetSurface(grid, pEven);
+      expect(Math.abs(sEven.actualOceanFraction - 0.68)).toBeLessThan(0.005);
+      sumEvenSpread += sEven.landSpreadScore;
+      sumEvenCont += sEven.continentCountActual;
+
+      const pCluster = createDefaultPlanetParams(seed);
+      pCluster.oceanFraction = 0.68;
+      pCluster.numPlates = 10;
+      pCluster.continentCount = 4;
+      pCluster.continentSpread = 0.05;
+      pCluster.islandDensity = 0.15;
+      pCluster.islandArcStrength = 0.15;
+      const sCluster = generatePlanetSurface(grid, pCluster);
+      expect(Math.abs(sCluster.actualOceanFraction - 0.68)).toBeLessThan(0.005);
+      sumClusterSpread += sCluster.landSpreadScore;
+    }
+
+    const avgEvenSpread = sumEvenSpread / seeds.length;
+    const avgClusterSpread = sumClusterSpread / seeds.length;
+    expect(avgEvenSpread).toBeGreaterThan(0.75);
+    expect(avgEvenSpread).toBeGreaterThan(avgClusterSpread + 0.18);
+    expect(sumEvenCont / seeds.length).toBeGreaterThanOrEqual(3.5);
+  });
+
+  it('generates abundant separate ocean islands and respects exact 0%-100% ocean coverage invariants', () => {
+    const grid = buildCubedSphereGrid(48, 6_371_000);
+
+    // Compare Earth-like world with and without scattered ocean islands & volcanic arcs
+    const pNoIsl = createDefaultPlanetParams(1337);
+    pNoIsl.oceanFraction = 0.72;
+    pNoIsl.islandDensity = 0.0;
+    pNoIsl.islandArcStrength = 0.0;
+    const sNoIsl = generatePlanetSurface(grid, pNoIsl);
+
+    const pWithIsl = createDefaultPlanetParams(1337);
+    pWithIsl.oceanFraction = 0.72;
+    pWithIsl.islandDensity = 0.80;
+    pWithIsl.islandArcStrength = 0.75;
+    const sWithIsl = generatePlanetSurface(grid, pWithIsl);
+
+    expect(Math.abs(sWithIsl.actualOceanFraction - 0.72)).toBeLessThan(0.005);
+    expect(sWithIsl.islandCountActual).toBeGreaterThanOrEqual(15);
+    expect(sWithIsl.landmassCount).toBeGreaterThan(sNoIsl.landmassCount + 10);
+
+    // Default 95% Ocean World should still distribute land across multiple islands/mini-continents
+    const pOcean95 = createDefaultPlanetParams(1337);
+    const sOcean95 = generatePlanetSurface(grid, pOcean95);
+    expect(Math.abs(sOcean95.actualOceanFraction - 0.95)).toBeLessThan(0.005);
+    expect(sOcean95.landmassCount).toBeGreaterThanOrEqual(12);
+    expect(sOcean95.landSpreadScore).toBeGreaterThan(0.60);
+
+    // Pure 100% Aquaplanet: zero land, strictly deep bathymetry <= -900 m
+    const pAqua = createDefaultPlanetParams(1337);
+    pAqua.oceanFraction = 1.0;
+    pAqua.islandDensity = 1.0;
+    pAqua.islandArcStrength = 1.0;
+    const sAqua = generatePlanetSurface(grid, pAqua);
+    expect(sAqua.actualOceanFraction).toBe(1.0);
+    expect(sAqua.landmassCount).toBe(0);
+    let maxAquaElev = -Infinity;
+    for (let c = 0; c < grid.numCells; c++) {
+      if (sAqua.visualElevM[c] > maxAquaElev) maxAquaElev = sAqua.visualElevM[c];
+    }
+    expect(maxAquaElev).toBeLessThanOrEqual(-899.9);
+
+    // Pure 0% Dry World: zero ocean
+    const pDry = createDefaultPlanetParams(1337);
+    pDry.oceanFraction = 0.0;
+    const sDry = generatePlanetSurface(grid, pDry);
+    expect(sDry.actualOceanFraction).toBe(0.0);
+
+    // Determinism check
+    const sRepeat = generatePlanetSurface(grid, pWithIsl);
+    expect(sRepeat.landmassCount).toBe(sWithIsl.landmassCount);
+    expect(sRepeat.visualElevM[0]).toBe(sWithIsl.visualElevM[0]);
+    expect(sRepeat.visualElevM[grid.numCells - 1]).toBe(sWithIsl.visualElevM[grid.numCells - 1]);
+  });
+});

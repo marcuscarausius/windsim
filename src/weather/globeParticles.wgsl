@@ -1,5 +1,5 @@
 // GPU Compute Advection for Curved Multi-Segment Spherical Wind Streamlines (WGSL)
-// Reads live 10 m wind (diag2d) or 500 hPa jet wind (statePool slot 0, k=5) zero-copy.
+// Reads live 10 m wind (diag2d) or any of the 12 vertical model levels (statePool slot 0, k=0..11) zero-copy.
 // Computes 4 smoothly curved tangent segments (5 trail points) per particle.
 // Strictly 4 storage buffers (<= 8 WebGPU limit).
 
@@ -8,7 +8,7 @@ const TRAIL_PTS: u32 = 5u;
 struct ParticleUniforms {
   gridN: u32,
   numParticles: u32,
-  useJet500: u32,
+  windLevel: u32,  // 0 = 10 m surface (diag2d); 1..12 = simulation level k = 12 - windLevel (statePool)
   frameIndex: u32,
   dtFrame: f32,
   timeSec: f32,
@@ -130,11 +130,12 @@ fn lookupBilinear(d: vec3<f32>, nU: u32) -> BilinearCells {
 fn sampleWindTangent(pos: vec3<f32>) -> vec3<f32> {
   let bc = lookupBilinear(pos, pu.gridN);
   var w: vec3<f32>;
-  if (pu.useJet500 != 0u) {
-    let v00 = statePool[(bc.c00 * 12u + 5u) * 2u].xyz;
-    let v10 = statePool[(bc.c10 * 12u + 5u) * 2u].xyz;
-    let v01 = statePool[(bc.c01 * 12u + 5u) * 2u].xyz;
-    let v11 = statePool[(bc.c11 * 12u + 5u) * 2u].xyz;
+  if (pu.windLevel > 0u) {
+    let k = min(11u, 12u - pu.windLevel);
+    let v00 = statePool[(bc.c00 * 12u + k) * 2u].xyz;
+    let v10 = statePool[(bc.c10 * 12u + k) * 2u].xyz;
+    let v01 = statePool[(bc.c01 * 12u + k) * 2u].xyz;
+    let v11 = statePool[(bc.c11 * 12u + k) * 2u].xyz;
     w = mix(mix(v00, v10, bc.wx), mix(v01, v11, bc.wx), bc.wy);
   } else {
     let v00 = diag2d[bc.c00 * 4u].xyz;
