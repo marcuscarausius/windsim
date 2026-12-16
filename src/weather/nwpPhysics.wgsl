@@ -24,6 +24,8 @@ const L_VAPOR: f32 = 2501000.0;
 const GRAVITY: f32 = 9.80665;
 const STEFAN_BOLTZMANN: f32 = 5.670374e-8;
 const P_REF: f32 = 100000.0;
+const RHO_WATER: f32 = 1025.0;
+const CP_WATER: f32 = 3990.0;
 
 struct PhysUniforms {
   numCells: u32,
@@ -37,11 +39,11 @@ struct PhysUniforms {
   sunZ: f32,
   sinDecl: f32,
   cosDecl: f32,
-  cOcean: f32,
+  hOceanBase: f32,
   cLand: f32,
   kOceanDiff: f32,
   baroDtHr: f32,
-  pad2: f32,
+  hOceanStorm: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: PhysUniforms;
@@ -247,7 +249,9 @@ fn stepColumnPhysics(@builtin(global_invocation_id) gid: vec3<u32>) {
   let ps = s2.x;
   var tSfc = s2.y;
   var wSoil = s2.z;
-  let ocnDiffRate = surfPool[3u * u.numCells + c].x;
+  let scratchIdx = 3u * u.numCells + c;
+  var sc3 = surfPool[scratchIdx];
+  let ocnDiffRate = sc3.x;
   let wMaxSoil: f32 = 150.0;
 
   var pEdge: array<f32, 13>;
@@ -420,8 +424,8 @@ fn stepColumnPhysics(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   var z0 = baseZ0;
   if (landFrac < 0.5) {
-    // True Charnock ocean roughness with Powell/Donelan high-wind saturation cap
-    z0 = clamp(0.00012 + 2.6e-6 * vSfcMag * vSfcMag, 0.00012, 0.0024);
+    // True Charnock ocean roughness with Powell/Donelan gale-force saturation cap
+    z0 = clamp(0.00012 + 2.4e-6 * vSfcMag * vSfcMag, 0.00012, 0.0016);
   }
   let lnZ = log(zSfc / z0);
   let cdNeutral = (0.4 / lnZ) * (0.4 / lnZ);
@@ -448,16 +452,19 @@ fn stepColumnPhysics(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let cDrag = cdNeutral * stabDrag;
-  // Over land, aerodynamic roughness for heat/moisture is ~0.1 * z0m (Garratt 1992 / ECMWF),
-  // preserving realistic 24h diurnal land heating on the finer 139 m surface layer;
-  // over ocean, keep WISHE-ready Ck/Cd ~ 1.12-1.25.
+  // Over land, aerodynamic roughness for heat/moisture is ~0.1 * z0m (Garratt 1992 / ECMWF);
+  // over ocean, keep WISHE-ready Ck/Cd = 1.12 in trades rising smoothly to ~1.34 in gales/TCs
+  // via sea-spray enthalpy transfer as momentum drag saturates.
   var cHeat: f32;
   if (landFrac >= 0.5) {
     let lnZh = lnZ + 2.302585;
     let cdHeatNeutral = (0.4 / lnZh) * (0.4 / lnZh);
     cHeat = min(0.025, cdHeatNeutral * stabHeat);
   } else {
-    cHeat = min(0.025, 1.12 * cdNeutral * stabHeat);
+    let spT = clamp((vSfcMag - 12.0) / 14.0, 0.0, 1.0);
+    let sprayBoost = spT * spT * (3.0 - 2.0 * spT);
+    let ckRatio = 1.12 + 0.22 * sprayBoost;
+    cHeat = min(0.025, ckRatio * cdNeutral * stabHeat);
   }
   let rhoSfc = ps / (R_DRY * max(200.0, tAir[K_SFC] * (1.0 + 0.608 * qAir[K_SFC])));
   var evapBeta: f32 = 1.0;
@@ -569,13 +576,23 @@ fn stepColumnPhysics(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let cin = select(0.0, cinRaw, hasPosBuoy);
 
-  // 5b. Entraining Plume Lift (sensitive to free-tropospheric humidity & trade inversion)
+  // 5b. Entraining Plume Lift (baseline 0.18 km^-1 keeps subtropics dry; mild
+  //     mesoscale shielding down to 0.11 km^-1 inside humid ascending tropical vortices)
+  let omega500 = statePool[(c * NUM_LEVELS + K_500) * 2u + 1u].z;
+  let omega700Cur = statePool[(c * NUM_LEVELS + K_700) * 2u + 1u].z;
+  let omegaMid = 0.5 * (omega500 + omega700Cur);
+  let rh500 = qAir[K_500] / max(1e-6, satSpecHumidity(tAir[K_500], pMid[K_500]));
+  let rh700 = qAir[K_700] / max(1e-6, satSpecHumidity(tAir[K_700], pMid[K_700]));
+  let rhMid = 0.5 * (rh500 + rh700);
+  let shHum = clamp((rhMid - 0.58) / 0.28, 0.0, 1.0);
+  let shLift = clamp((-omegaMid - 0.005) / 0.075, 0.0, 1.0);
+  let epsEnt: f32 = 0.18e-3 - 0.07e-3 * shHum * shLift;
+
   var tEnt: array<f32, 12>;
   var qEnt: array<f32, 12>;
   tEnt[K_SFC] = tAir[K_SFC];
   qEnt[K_SFC] = qAir[K_SFC];
 
-  let epsEnt: f32 = 0.18e-3;
   var capeEnt: f32 = 0.0;
   var cinEntRaw: f32 = 0.0;
   var hasEntPos: bool = false;
@@ -616,44 +633,92 @@ fn stepColumnPhysics(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let cinEnt = select(9999.0, cinEntRaw, hasEntPos);
 
-  // 5c. Deep Precipitating Convection (free-tropospheric heating, WISHE-safe) vs.
-  //     Trade-Inversion-Capped Shallow Cumulus (strictly k = max(lnbEnt, 8)..11)
+  // 5c. Deep Precipitating Convection with Detrainment Pre-Conditioning, Top-Heavy
+  //     Warm-Core Heating & Scale-Aware Core Saturation Preservation vs. Shallow Cumulus
   var precipConv: f32 = 0.0;
   var didDeep: bool = false;
 
   if (capeEnt > 35.0 && lnbEnt <= 5u && cinEnt < 110.0) {
-    let rhTarget: f32 = 0.80;
     let cinGate = exp(-cinEnt / 45.0);
-    let alphaDeep = (1.0 - exp(-dtPhys / 10800.0)) * cinGate;
+    // Smooth ascent factor [0..1] across -omegaMid = 0.01 -> 0.12 Pa/s:
+    //  - Ambient air: tau = 3.0 hr, rhTarget ~ 0.80, qTgtSfc = 0.84 (Earth-like T2m & CAPE cap)
+    //  - Ascending vortex core: tau -> 75 min, rhTarget -> 0.92, qTgtSfc -> 0.92 (preserves high
+    //    WISHE boundary-layer theta_e and near-saturated moist-adiabatic eyewall ascent!)
+    let coreT = clamp((-omegaMid - 0.01) / 0.11, 0.0, 1.0);
+    let coreFrac = coreT * coreT * (3.0 - 2.0 * coreT);
+    let tauDeep = 10800.0 - 6300.0 * coreFrac;
+    let alphaDeep = (1.0 - exp(-dtPhys / tauDeep)) * cinGate;
 
-    var deltaH: f32 = 0.0;
-    var deltaQ: f32 = 0.0;
-    var sumCpM: f32 = 0.0;
+    var posQ: f32 = 0.0;
+    var negQ: f32 = 0.0;
+    var sumCpMw: f32 = 0.0;
     for (var k: u32 = lnbEnt; k < K_SFC; k = k + 1u) {
       let mK = dp[k] / GRAVITY;
-      let qTgt = rhTarget * satSpecHumidity(tEnt[k], pMid[k]);
-      deltaH = deltaH + CP_DRY * (tEnt[k] - tAir[k]) * mK;
-      deltaQ = deltaQ + L_VAPOR * (qAir[k] - qTgt) * mK;
-      sumCpM = sumCpM + CP_DRY * mK;
+      var rhAmb: f32 = 0.80;
+      if (k <= 4u) {
+        rhAmb = 0.78;
+      } else if (k >= 9u) {
+        rhAmb = 0.83;
+      }
+      let rhTarget = rhAmb + (0.92 - rhAmb) * coreFrac;
+      let qTgt = rhTarget * satSpecHumidity(tAir[k], pMid[k]);
+      let eDiff = L_VAPOR * (qAir[k] - qTgt) * mK;
+      if (eDiff >= 0.0) {
+        posQ = posQ + eDiff;
+      } else {
+        negQ = negQ - eDiff;
+      }
+
+      // Top-heavy buoyancy-weighted vertical heating (peaks in 250-450 hPa upper trop where
+      // hydrostatic pressure falls and k=2 outflow gain maximum leverage per Joule)
+      let dTBuoy = max(0.0, tEnt[k] - tAir[k]);
+      let topBoost = 1.0 + 0.65 * max(0.0, 1.0 - pMid[k] / ps);
+      let wk = dTBuoy * topBoost + select(0.05, 0.15, k <= 7u);
+      sumCpMw = sumCpMw + CP_DRY * mK * wk;
     }
 
-    // Export excess subcloud moisture (above 84% RH) upward into free-tropospheric latent heating
-    // without heating k=11 (preserves WISHE disequilibrium while capping runaway CAPE)
+    // Export excess subcloud moisture upward into free-tropospheric latent heating without
+    // heating k=11; inside ascending cores rhSfcTgt -> 0.92 preserves high eyewall theta_e
     let mSfcC = dp[K_SFC] / GRAVITY;
-    let qTgtSfc = 0.84 * satSpecHumidity(tAir[K_SFC], pMid[K_SFC]);
+    let rhSfcTgt = 0.84 + 0.08 * coreFrac;
+    let qTgtSfc = rhSfcTgt * satSpecHumidity(tAir[K_SFC], pMid[K_SFC]);
     let dqSfcEx = max(0.0, qAir[K_SFC] - qTgtSfc);
-    let dESfcRate = 0.60 * L_VAPOR * dqSfcEx * mSfcC;
-    let deltaQTot = deltaQ + dESfcRate;
+    let sfcExportFrac: f32 = 0.60;
+    let dESfcRate = sfcExportFrac * L_VAPOR * dqSfcEx * mSfcC;
+    let posQTot = posQ + dESfcRate;
 
-    if (deltaQTot > 0.0 && deltaH > 0.0 && sumCpM > 0.0) {
-      let shiftT = (deltaQTot - deltaH) / sumCpM;
+    // Capped mid-level detrainment moistening: dry mid-tropospheric layers are moistened
+    // using at most 40% of available excess moisture so developing tropical waves precipitate,
+    // pre-condition the 300-400 km vortex envelope, and strictly conserve column MSE & water!
+    var detrainScale: f32 = 0.0;
+    if (negQ > 1e-6) {
+      detrainScale = min(1.0, (0.40 * posQTot) / negQ);
+    }
+    let deltaQTot = posQTot - detrainScale * negQ;
+
+    if (deltaQTot > 0.0 && sumCpMw > 0.0) {
+      let rawScale = deltaQTot / sumCpMw;
+      let effScale = min(rawScale, 1.8);
+      let alphaQ = alphaDeep * (effScale / rawScale);
       for (var k: u32 = lnbEnt; k < K_SFC; k = k + 1u) {
-        let qTgt = rhTarget * satSpecHumidity(tEnt[k], pMid[k]);
-        tAir[k] = tAir[k] + alphaDeep * (tEnt[k] + shiftT - tAir[k]);
-        qAir[k] = max(0.0, qAir[k] + alphaDeep * (qTgt - qAir[k]));
+        var rhAmb: f32 = 0.80;
+        if (k <= 4u) {
+          rhAmb = 0.78;
+        } else if (k >= 9u) {
+          rhAmb = 0.83;
+        }
+        let rhTarget = rhAmb + (0.92 - rhAmb) * coreFrac;
+        let qTgt = rhTarget * satSpecHumidity(tAir[k], pMid[k]);
+        let dTBuoy = max(0.0, tEnt[k] - tAir[k]);
+        let topBoost = 1.0 + 0.65 * max(0.0, 1.0 - pMid[k] / ps);
+        let wk = dTBuoy * topBoost + select(0.05, 0.15, k <= 7u);
+        tAir[k] = clamp(tAir[k] + alphaDeep * effScale * wk, 160.0, 360.0);
+        let dqK = qTgt - qAir[k];
+        let qStep = select(alphaQ * detrainScale * dqK, alphaQ * dqK, dqK <= 0.0);
+        qAir[k] = max(0.0, qAir[k] + qStep);
       }
-      qAir[K_SFC] = max(0.0, qAir[K_SFC] - 0.60 * alphaDeep * dqSfcEx);
-      precipConv = (alphaDeep * deltaQTot) / (L_VAPOR * dtPhys);
+      qAir[K_SFC] = max(0.0, qAir[K_SFC] - sfcExportFrac * alphaQ * dqSfcEx);
+      precipConv = (alphaQ * deltaQTot) / (L_VAPOR * dtPhys);
       didDeep = true;
     }
   }
@@ -707,16 +772,35 @@ fn stepColumnPhysics(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   }
 
-  // 6. Slab Ocean / Land Surface Temperature & Soil Moisture Update
+  // 6. Prognostic Mixed-Layer Ocean / Land Surface Temperature & Soil Moisture Update
+  let totalPrecip = max(0.0, precipLs + precipConv);
   let netSfcFlux = swSfcAbs + downLw[12u] - upLw[12u] - shFlux - lhFlux;
-  let cSfc = select(u.cOcean, u.cLand, landFrac >= 0.5);
+  var cSfc: f32 = u.cLand;
+  if (landFrac < 0.5) {
+    // Pure wind-stress mixed-layer deepening (Kraus-Turner, asymmetric 8h deepen / 36h shoal):
+    // Keeps short-year seasonal depth in calm trades & light-wind ITCZ (exact seasonal ITCZ lag),
+    // while deepening smoothly to ~42 m under spinning tropical storms & gales (vSfc > 9.5 m/s)
+    // so storms do not rapidly chill their own warm pool, with zero diurnal bias.
+    let wWindT = clamp((vSfcMag - 9.5) / 10.5, 0.0, 1.0);
+    let wWind = wWindT * wWindT * (3.0 - 2.0 * wWindT);
+    let hTarget = u.hOceanBase + (u.hOceanStorm - u.hOceanBase) * wWind;
+    var hMix = sc3.z;
+    if (hMix < 1.0) {
+      hMix = u.hOceanBase;
+    }
+    let tauMix = select(129600.0, 28800.0, hTarget >= hMix);
+    hMix = hMix + (1.0 - exp(-dtPhys / tauMix)) * (hTarget - hMix);
+    hMix = clamp(hMix, u.hOceanBase, u.hOceanStorm);
+    sc3.z = hMix;
+    surfPool[scratchIdx] = sc3;
+    cSfc = RHO_WATER * CP_WATER * hMix;
+  }
   var dTsDt = netSfcFlux / cSfc;
   if (landFrac < 0.5) {
     dTsDt = dTsDt + ocnDiffRate;
   }
   tSfc = clamp(tSfc + dtPhys * dTsDt, 225.0, 335.0);
 
-  let totalPrecip = max(0.0, precipLs + precipConv);
   if (landFrac >= 0.5) {
     wSoil = clamp(wSoil + dtPhys * (totalPrecip - evapMassFlux), 0.0, wMaxSoil);
   } else {
@@ -724,10 +808,13 @@ fn stepColumnPhysics(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   // Update layer clouds with active deep convective tower / anvil cloud
-  let convCloud = clamp((precipConv * 86400.0 - 1.5) / 22.0, 0.0, 0.95);
-  if (didDeep && convCloud > 0.0) {
-    let kAnvilBot = min(5u, lnbEnt + 2u);
-    for (var k: u32 = lnbEnt; k <= 9u; k = k + 1u) {
+  // (including resolved saturated convective eyewalls where cape > 250 J/kg)
+  let tropPrecip = precipConv + select(0.0, precipLs, cape > 250.0);
+  let convCloud = clamp((tropPrecip * 86400.0 - 1.5) / 22.0, 0.0, 0.95);
+  if ((didDeep || (cape > 250.0 && precipLs > 0.0)) && convCloud > 0.0) {
+    let kCloudTop = select(min(lnbEnt, 3u), lnbEnt, didDeep);
+    let kAnvilBot = min(5u, kCloudTop + 2u);
+    for (var k: u32 = kCloudTop; k <= 9u; k = k + 1u) {
       if (k >= 2u) {
         let wC = select(0.65, 1.0, k <= kAnvilBot);
         cloudLvl[k] = max(cloudLvl[k], convCloud * wC);
@@ -769,7 +856,7 @@ fn stepColumnPhysics(@builtin(global_invocation_id) gid: vec3<u32>) {
   let precipMmDay = totalPrecip * 86400.0;
   let fCape = clamp((cape - 180.0) / 1600.0, 0.0, 1.4);
   let fCin = exp(-cin / 120.0);
-  let fLift = clamp(0.10 + max(0.0, -omega700) / 0.09 + (precipConv * 86400.0) / 22.0, 0.0, 1.5);
+  let fLift = clamp(0.10 + max(0.0, -omega700) / 0.09 + (tropPrecip * 86400.0) / 22.0, 0.0, 1.5);
   let fShear = 0.78 + 0.018 * min(35.0, deepShear);
   let stormIdx = clamp(fCape * fCin * fLift * fShear, 0.0, 1.0);
   let gustBoost = stormIdx * min(20.0, 0.34 * sqrt(2.0 * max(0.0, cape)));

@@ -101,6 +101,12 @@ export interface GlobalDiagnosticsSummary {
   minMslpHpa: number;
   maxMslpHpa: number;
   maxWind10Kt: number;
+  tropicsMinMslpHpa: number;
+  tropicsMaxMslpHpa: number;
+  tropicsMaxWind10Kt: number;
+  highLatMinMslpHpa: number;
+  highLatMaxMslpHpa: number;
+  highLatMaxWind10Kt: number;
   meanTemp2mC: number;
   maxCape: number;
   itczLatDeg: number;
@@ -240,6 +246,8 @@ export class NwpCpuSolver {
   private prevPsTimeSec = 0;
   /** Scratch for ocean-only horizontal heat diffusion */
   private readonly oceanTempScratch: Float32Array;
+  /** Prognostic ocean mixed-layer depth (m), deepened smoothly by gale winds & storm convection */
+  public readonly oceanMixDepth: Float32Array;
 
   constructor(grid: CubedSphereGrid, params: PlanetParams, opts: NwpOptions = {}) {
     this.grid = grid;
@@ -272,6 +280,7 @@ export class NwpCpuSolver {
     this.diag2d = new Float32Array(grid.numCells * DIAG2D_FLOATS);
     this.prevPs = new Float32Array(grid.numCells);
     this.oceanTempScratch = new Float32Array(grid.numCells);
+    this.oceanMixDepth = new Float32Array(grid.numCells);
 
     this.initRealisticClimate();
   }
@@ -295,6 +304,7 @@ export class NwpCpuSolver {
     s3.fill(0);
     s2.fill(0);
     this.diag2d.fill(0);
+    this.oceanMixDepth.fill(this.params.oceanMixedLayerM);
     this.simTimeSec = 0;
     this.stepCount = 0;
     this.prevPsTimeSec = 0;
@@ -335,6 +345,7 @@ export class NwpCpuSolver {
     s3.fill(0);
     s2.fill(0);
     this.diag2d.fill(0);
+    this.oceanMixDepth.fill(this.params.oceanMixedLayerM);
     this.simTimeSec = 0;
     this.stepCount = 0;
     this.prevPsTimeSec = 0;
@@ -448,6 +459,7 @@ export class NwpCpuSolver {
     s3.fill(0);
     s2.fill(0);
     this.diag2d.fill(0);
+    this.oceanMixDepth.fill(this.params.oceanMixedLayerM);
     this.simTimeSec = 0;
     this.stepCount = 0;
     this.prevPsTimeSec = 0;
@@ -1316,8 +1328,9 @@ export class NwpCpuSolver {
     const sinDecl = Math.sin(sun.declRad);
     const cosDecl = Math.cos(sun.declRad);
 
-    // Ocean heat capacity scales directly with params.oceanMixedLayerM
-    const cOcean = RHO_WATER * CP_WATER * this.params.oceanMixedLayerM;
+    // Ocean base seasonal mixed-layer depth vs. deep storm mixed-layer depth (~42 m)
+    const hOceanBase = this.params.oceanMixedLayerM;
+    const hOceanStorm = Math.max(hOceanBase, 42.0);
     const cLand = 7.5e5; // ~0.35 m diurnal soil skin depth -> crisp 7-11 K diurnal swing peaking ~14:30-15:30 LST
     const wMaxSoil = 150.0; // kg/m^2 (= 150 mm water bucket)
 
@@ -1539,10 +1552,10 @@ export class NwpCpuSolver {
       const vSfcMag = Math.hypot(vx[kSfc], vy[kSfc], vz[kSfc]);
       const vEff = Math.hypot(vSfcMag, 1.5);
 
-      // True Charnock ocean roughness with Powell/Donelan high-wind saturation cap
+      // True Charnock ocean roughness with Powell/Donelan gale-force saturation cap
       const z0 =
         landFrac < 0.5
-          ? Math.max(0.00012, Math.min(0.0024, 0.00012 + 2.6e-6 * vSfcMag * vSfcMag))
+          ? Math.max(0.00012, Math.min(0.0016, 0.00012 + 2.4e-6 * vSfcMag * vSfcMag))
           : baseZ0;
       const lnZ = Math.log(zSfc / z0);
       const cdNeutral = (0.4 / lnZ) * (0.4 / lnZ);
@@ -1571,14 +1584,18 @@ export class NwpCpuSolver {
 
       const cDrag = cdNeutral * stabDrag;
       // Over land, aerodynamic roughness for heat/moisture is ~0.1 * z0m (Garratt 1992 / ECMWF);
-      // over ocean, keep WISHE-ready Ck/Cd ~ 1.12-1.25.
+      // over ocean, keep WISHE-ready Ck/Cd = 1.12 in trades rising smoothly to ~1.34 in gales/TCs
+      // via sea-spray enthalpy transfer as momentum drag saturates.
       let cHeat: number;
       if (landFrac >= 0.5) {
         const lnZh = lnZ + 2.302585;
         const cdHeatNeutral = (0.4 / lnZh) * (0.4 / lnZh);
         cHeat = Math.min(0.025, cdHeatNeutral * stabHeat);
       } else {
-        cHeat = Math.min(0.025, 1.12 * cdNeutral * stabHeat);
+        const spT = Math.max(0.0, Math.min(1.0, (vSfcMag - 12.0) / 14.0));
+        const sprayBoost = spT * spT * (3.0 - 2.0 * spT);
+        const ckRatio = 1.12 + 0.22 * sprayBoost;
+        cHeat = Math.min(0.025, ckRatio * cdNeutral * stabHeat);
       }
       const rhoSfc = ps / (R_DRY * Math.max(200.0, T[kSfc] * (1.0 + 0.608 * q[kSfc])));
       const evapBeta = landFrac < 0.5 ? 1.0 : Math.max(0.05, Math.min(1.0, ws / (0.45 * wMaxSoil)));
@@ -1705,10 +1722,20 @@ export class NwpCpuSolver {
       }
       const cin = hasPositiveBuoy ? cinRaw : 0.0;
 
-      // --- 5b. Entraining Plume Lift (sensitive to free-tropospheric humidity & trade inversion) ---
+      // --- 5b. Entraining Plume Lift (baseline 0.18 km^-1 keeps subtropics dry; mild ---
+      //         mesoscale shielding down to 0.11 km^-1 inside humid ascending tropical vortices)
+      const omega500 = s3[(c * NUM_LEVELS + LEVEL_500) * STATE3D_FLOATS + 6];
+      const omega700Cur = s3[(c * NUM_LEVELS + LEVEL_700) * STATE3D_FLOATS + 6];
+      const omegaMid = 0.5 * (omega500 + omega700Cur);
+      const rh500 = q[LEVEL_500] / Math.max(1e-6, saturationSpecificHumidity(T[LEVEL_500], pMid[LEVEL_500]));
+      const rh700 = q[LEVEL_700] / Math.max(1e-6, saturationSpecificHumidity(T[LEVEL_700], pMid[LEVEL_700]));
+      const rhMid = 0.5 * (rh500 + rh700);
+      const shHum = Math.max(0.0, Math.min(1.0, (rhMid - 0.58) / 0.28));
+      const shLift = Math.max(0.0, Math.min(1.0, (-omegaMid - 0.005) / 0.075));
+      const epsEnt = 0.18e-3 - 0.07e-3 * shHum * shLift;
+
       tEnt[kSfc] = T[kSfc];
       qEnt[kSfc] = q[kSfc];
-      const epsEnt = 0.18e-3;
       let capeEnt = 0.0;
       let cinEntRaw = 0.0;
       let hasEntPos = false;
@@ -1747,44 +1774,79 @@ export class NwpCpuSolver {
       }
       const cinEnt = hasEntPos ? cinEntRaw : 9999.0;
 
-      // --- 5c. Deep Precipitating Convection (free-tropospheric heating, WISHE-safe) vs. ---
-      //         Trade-Inversion-Capped Shallow Cumulus (strictly k = max(lnbEnt, 8)..11)
+      // --- 5c. Deep Precipitating Convection with Detrainment Pre-Conditioning, Top-Heavy ---
+      //         Warm-Core Heating & Scale-Aware Core Saturation Preservation vs. Shallow Cumulus
       let precipConv = 0.0;
       let didDeep = false;
 
       if (capeEnt > 35.0 && lnbEnt <= 5 && cinEnt < 110.0) {
-        const rhTarget = 0.80;
         const cinGate = Math.exp(-cinEnt / 45.0);
-        const alphaDeep = (1.0 - Math.exp(-dtPhys / 10800.0)) * cinGate;
+        // Smooth ascent factor [0..1] across -omegaMid = 0.01 -> 0.12 Pa/s:
+        //  - Ambient air: tau = 3.0 hr, rhTarget ~ 0.80, qTgtSfc = 0.84 (Earth-like T2m & CAPE cap)
+        //  - Ascending vortex core: tau -> 75 min, rhTarget -> 0.92, qTgtSfc -> 0.92 (preserves high
+        //    WISHE boundary-layer theta_e and near-saturated moist-adiabatic eyewall ascent!)
+        const coreT = Math.max(0.0, Math.min(1.0, (-omegaMid - 0.01) / 0.11));
+        const coreFrac = coreT * coreT * (3.0 - 2.0 * coreT);
+        const tauDeep = 10800.0 - 6300.0 * coreFrac; // 10800 s (3 hr) -> 4500 s (75 min)
+        const alphaDeep = (1.0 - Math.exp(-dtPhys / tauDeep)) * cinGate;
 
-        let deltaH = 0.0;
-        let deltaQ = 0.0;
-        let sumCpM = 0.0;
+        let posQ = 0.0;
+        let negQ = 0.0;
+        let sumCpMw = 0.0;
         for (let k = lnbEnt; k < kSfc; k++) {
           const mK = dp[k] / GRAVITY;
-          const qTgt = rhTarget * saturationSpecificHumidity(tEnt[k], pMid[k]);
-          deltaH += CP_DRY * (tEnt[k] - T[k]) * mK;
-          deltaQ += L_VAPOR * (q[k] - qTgt) * mK;
-          sumCpM += CP_DRY * mK;
+          const rhAmb = k <= 4 ? 0.78 : k <= 8 ? 0.80 : 0.83;
+          const rhTarget = rhAmb + (0.92 - rhAmb) * coreFrac;
+          const qTgt = rhTarget * saturationSpecificHumidity(T[k], pMid[k]);
+          const eDiff = L_VAPOR * (q[k] - qTgt) * mK;
+          if (eDiff >= 0.0) {
+            posQ += eDiff;
+          } else {
+            negQ += -eDiff;
+          }
+
+          // Top-heavy buoyancy-weighted vertical heating (peaks in 250-450 hPa upper trop where
+          // hydrostatic pressure falls and k=2 outflow gain maximum leverage per Joule)
+          const dTBuoy = Math.max(0.0, tEnt[k] - T[k]);
+          const topBoost = 1.0 + 0.65 * Math.max(0.0, 1.0 - pMid[k] / ps);
+          const wk = dTBuoy * topBoost + (k <= 7 ? 0.15 : 0.05);
+          sumCpMw += CP_DRY * mK * wk;
         }
 
-        // Export excess subcloud moisture (above 84% RH) upward into free-tropospheric latent heating
-        // without heating k=11 (preserves WISHE disequilibrium while capping runaway CAPE)
+        // Export excess subcloud moisture upward into free-tropospheric latent heating without
+        // heating k=11; inside ascending cores rhSfcTgt -> 0.92 preserves high eyewall theta_e
         const mSfcC = dp[kSfc] / GRAVITY;
-        const qTgtSfc = 0.84 * saturationSpecificHumidity(T[kSfc], pMid[kSfc]);
+        const rhSfcTgt = 0.84 + 0.08 * coreFrac;
+        const qTgtSfc = rhSfcTgt * saturationSpecificHumidity(T[kSfc], pMid[kSfc]);
         const dqSfcEx = Math.max(0.0, q[kSfc] - qTgtSfc);
-        const dESfcRate = 0.60 * L_VAPOR * dqSfcEx * mSfcC;
-        const deltaQTot = deltaQ + dESfcRate;
+        const sfcExportFrac = 0.60;
+        const dESfcRate = sfcExportFrac * L_VAPOR * dqSfcEx * mSfcC;
+        const posQTot = posQ + dESfcRate;
 
-        if (deltaQTot > 0.0 && deltaH > 0.0 && sumCpM > 0.0) {
-          const shiftT = (deltaQTot - deltaH) / sumCpM;
+        // Capped mid-level detrainment moistening: dry mid-tropospheric layers are moistened
+        // using at most 40% of available excess moisture so developing tropical waves precipitate,
+        // pre-condition the 300-400 km vortex envelope, and strictly conserve column MSE & water!
+        const detrainScale = negQ > 1e-6 ? Math.min(1.0, (0.40 * posQTot) / negQ) : 0.0;
+        const deltaQTot = posQTot - detrainScale * negQ;
+
+        if (deltaQTot > 0.0 && sumCpMw > 0.0) {
+          const rawScale = deltaQTot / sumCpMw;
+          const effScale = Math.min(rawScale, 1.8);
+          const alphaQ = alphaDeep * (effScale / rawScale);
           for (let k = lnbEnt; k < kSfc; k++) {
-            const qTgt = rhTarget * saturationSpecificHumidity(tEnt[k], pMid[k]);
-            T[k] += alphaDeep * (tEnt[k] + shiftT - T[k]);
-            q[k] = Math.max(0.0, q[k] + alphaDeep * (qTgt - q[k]));
+            const rhAmb = k <= 4 ? 0.78 : k <= 8 ? 0.80 : 0.83;
+            const rhTarget = rhAmb + (0.92 - rhAmb) * coreFrac;
+            const qTgt = rhTarget * saturationSpecificHumidity(T[k], pMid[k]);
+            const dTBuoy = Math.max(0.0, tEnt[k] - T[k]);
+            const topBoost = 1.0 + 0.65 * Math.max(0.0, 1.0 - pMid[k] / ps);
+            const wk = dTBuoy * topBoost + (k <= 7 ? 0.15 : 0.05);
+            T[k] = Math.max(160.0, Math.min(360.0, T[k] + alphaDeep * effScale * wk));
+            const dqK = qTgt - q[k];
+            const qStep = dqK <= 0.0 ? alphaQ * dqK : alphaQ * detrainScale * dqK;
+            q[k] = Math.max(0.0, q[k] + qStep);
           }
-          q[kSfc] = Math.max(0.0, q[kSfc] - 0.60 * alphaDeep * dqSfcEx);
-          precipConv = (alphaDeep * deltaQTot) / (L_VAPOR * dtPhys);
+          q[kSfc] = Math.max(0.0, q[kSfc] - sfcExportFrac * alphaQ * dqSfcEx);
+          precipConv = (alphaQ * deltaQTot) / (L_VAPOR * dtPhys);
           didDeep = true;
         }
       }
@@ -1838,13 +1900,29 @@ export class NwpCpuSolver {
         }
       }
 
-      // --- 6. Surface Thermal Integration (Slab Ocean / Land) & Soil Moisture Bucket ---
+      // --- 6. Surface Thermal Integration (Prognostic Mixed-Layer Ocean / Land) & Soil Moisture Bucket ---
+      const totalPrecip = Math.max(0.0, precipLs + precipConv); // kg/(m^2 s) = mm/s
       const netSfcFlux = swSfcAbsorbed + downLw[NUM_LEVELS] - upLw[NUM_LEVELS] - shFlux - lhFlux;
-      const cSfc = landFrac < 0.5 ? cOcean : cLand;
+      let cSfc = cLand;
+      if (landFrac < 0.5) {
+        // Pure wind-stress mixed-layer deepening (Kraus-Turner, asymmetric 8h deepen / 36h shoal):
+        // Keeps short-year seasonal depth in calm trades & light-wind ITCZ (exact seasonal ITCZ lag),
+        // while deepening smoothly to ~42 m under spinning tropical storms & gales (vSfc > 9.5 m/s)
+        // so storms do not rapidly chill their own warm pool, with zero diurnal bias.
+        const wWindT = Math.max(0.0, Math.min(1.0, (vSfcMag - 9.5) / 10.5));
+        const wWind = wWindT * wWindT * (3.0 - 2.0 * wWindT);
+        const hTarget = hOceanBase + (hOceanStorm - hOceanBase) * wWind;
+        let hMix = this.oceanMixDepth[c];
+        if (hMix < 1.0) hMix = hOceanBase;
+        const tauMix = hTarget >= hMix ? 28800.0 : 129600.0;
+        hMix = hMix + (1.0 - Math.exp(-dtPhys / tauMix)) * (hTarget - hMix);
+        hMix = Math.max(hOceanBase, Math.min(hOceanStorm, hMix));
+        this.oceanMixDepth[c] = hMix;
+        cSfc = RHO_WATER * CP_WATER * hMix;
+      }
       const dTsDt = netSfcFlux / cSfc + (landFrac < 0.5 ? this.oceanTempScratch[c] : 0.0);
       Ts = Math.max(225.0, Math.min(335.0, Ts + dtPhys * dTsDt));
 
-      const totalPrecip = Math.max(0.0, precipLs + precipConv); // kg/(m^2 s) = mm/s
       if (landFrac >= 0.5) {
         ws = Math.max(0.0, Math.min(wMaxSoil, ws + dtPhys * (totalPrecip - evapMassFlux)));
       } else {
@@ -1852,10 +1930,13 @@ export class NwpCpuSolver {
       }
 
       // Update layer clouds with active deep convective tower / anvil cloud
-      const convCloud = Math.max(0.0, Math.min(0.95, (precipConv * 86400.0 - 1.5) / 22.0));
-      if (didDeep && convCloud > 0.0) {
-        const kAnvilBot = Math.min(5, lnbEnt + 2);
-        for (let k = lnbEnt; k <= 9; k++) {
+      // (including resolved saturated convective eyewalls where cape > 250 J/kg)
+      const tropPrecip = precipConv + (cape > 250.0 ? precipLs : 0.0);
+      const convCloud = Math.max(0.0, Math.min(0.95, (tropPrecip * 86400.0 - 1.5) / 22.0));
+      if ((didDeep || (cape > 250.0 && precipLs > 0.0)) && convCloud > 0.0) {
+        const kCloudTop = didDeep ? lnbEnt : Math.min(lnbEnt, 3);
+        const kAnvilBot = Math.min(5, kCloudTop + 2);
+        for (let k = kCloudTop; k <= 9; k++) {
           if (k >= 2) {
             const wC = k <= kAnvilBot ? 1.0 : 0.65;
             cloudLvl[k] = Math.max(cloudLvl[k], convCloud * wC);
@@ -1905,7 +1986,7 @@ export class NwpCpuSolver {
       const fCin = Math.exp(-cin / 120.0);
       const fLift = Math.min(
         1.5,
-        0.10 + Math.max(0.0, -omega700) / 0.09 + (precipConv * 86400.0) / 22.0,
+        0.10 + Math.max(0.0, -omega700) / 0.09 + (tropPrecip * 86400.0) / 22.0,
       );
       const fShear = 0.78 + 0.018 * Math.min(35.0, deepShear);
       const stormIdx = Math.max(0.0, Math.min(1.0, fCape * fCin * fLift * fShear));
@@ -2005,6 +2086,12 @@ export function summarizeGlobalState(
   let minMslp = Infinity;
   let maxMslp = -Infinity;
   let maxWindMs = 0;
+  let tropMinMslp = Infinity;
+  let tropMaxMslp = -Infinity;
+  let tropMaxWindMs = 0;
+  let hiMinMslp = Infinity;
+  let hiMaxMslp = -Infinity;
+  let hiMaxWindMs = 0;
   let sumT2mArea = 0;
   let maxCape = 0;
   let hasNonFinite = false;
@@ -2050,6 +2137,16 @@ export function summarizeGlobalState(
     const latDeg = (latRad[c] * 180.0) / Math.PI;
     const absLat = Math.abs(latDeg);
 
+    if (absLat <= 30.0) {
+      if (mslp < tropMinMslp) tropMinMslp = mslp;
+      if (mslp > tropMaxMslp) tropMaxMslp = mslp;
+      if (wMag > tropMaxWindMs) tropMaxWindMs = wMag;
+    } else {
+      if (mslp < hiMinMslp) hiMinMslp = mslp;
+      if (mslp > hiMaxMslp) hiMaxMslp = mslp;
+      if (wMag > hiMaxWindMs) hiMaxWindMs = wMag;
+    }
+
     if (absLat <= 28.0) {
       // Weight ITCZ by squared precipitation (sharpens rainband centroid)
       const wP = precip * precip * area;
@@ -2074,6 +2171,12 @@ export function summarizeGlobalState(
     minMslpHpa: minMslp / 100.0,
     maxMslpHpa: maxMslp / 100.0,
     maxWind10Kt: maxWindMs * 1.943844,
+    tropicsMinMslpHpa: (Number.isFinite(tropMinMslp) ? tropMinMslp : minMslp) / 100.0,
+    tropicsMaxMslpHpa: (Number.isFinite(tropMaxMslp) ? tropMaxMslp : maxMslp) / 100.0,
+    tropicsMaxWind10Kt: tropMaxWindMs * 1.943844,
+    highLatMinMslpHpa: (Number.isFinite(hiMinMslp) ? hiMinMslp : minMslp) / 100.0,
+    highLatMaxMslpHpa: (Number.isFinite(hiMaxMslp) ? hiMaxMslp : maxMslp) / 100.0,
+    highLatMaxWind10Kt: hiMaxWindMs * 1.943844,
     meanTemp2mC: sumT2mArea / Math.max(1.0, totalArea) - 273.15,
     maxCape,
     itczLatDeg: itczDen > 1e-6 ? itczNum / itczDen : 0.0,

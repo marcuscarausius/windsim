@@ -266,4 +266,100 @@ describe('Full Moist NWP Physics: Trade Winds, Seasonal ITCZ, Diurnal Cycle & CA
     // Northern Summer ITCZ sits clearly north of Southern Summer ITCZ!
     expect(sumNH.itczLatDeg - sumSH.itczLatDeg).toBeGreaterThan(4.0);
   }, 150000);
+
+  it('deepens storm ocean mixed layer under gales and warms upper troposphere in developing tropical waves', () => {
+    const params = createDefaultPlanetParams(42);
+    params.oceanFraction = 1.0;
+    const grid = buildCubedSphereGrid(16, params.radiusM);
+    generatePlanetSurface(grid, params);
+
+    const solver = new NwpCpuSolver(grid, params, {
+      enablePhysics: true,
+      enableHyperdiff: false,
+    });
+
+    // Pick two distinct equatorial ocean cells: calm (v=4 m/s) vs gale-force developing storm (v=22 m/s, ascent)
+    let cCalm = -1;
+    let cStorm = -1;
+    for (let c = 0; c < grid.numCells; c++) {
+      if (Math.abs(grid.latRad[c]) < 0.25 && grid.cellGeom[c * CELL_GEOM_FLOATS + 13] < 0.5) {
+        if (cCalm < 0) cCalm = c;
+        else if (cStorm < 0) {
+          cStorm = c;
+          break;
+        }
+      }
+    }
+    expect(cCalm).toBeGreaterThanOrEqual(0);
+    expect(cStorm).toBeGreaterThanOrEqual(0);
+
+    // Prepare identical warm humid tropical columns (90% low-level RH, 65% mid-level RH)
+    const setupColumn = (c: number, windMs: number, omegaMid: number): void => {
+      const b = c * CELL_GEOM_FLOATS;
+      const ex = grid.cellGeom[b + 4];
+      const ey = grid.cellGeom[b + 5];
+      const ez = grid.cellGeom[b + 6];
+      const ps = 100800.0;
+      solver.surf2d[c * SURF2D_FLOATS + 0] = ps;
+      solver.surf2d[c * SURF2D_FLOATS + 1] = 303.15; // 30 C warm pool
+      solver.oceanMixDepth[c] = params.oceanMixedLayerM;
+      for (let k = 0; k < NUM_LEVELS; k++) {
+        const { pMid } = levelPressureGeometry(ps, k);
+        const sigma = pMid / ps;
+        const zApprox = Math.max(0, -7800.0 * Math.log(Math.max(0.02, sigma)));
+        const T = Math.max(202.0, 302.0 - 0.0065 * zApprox);
+        const rh = k >= 9 ? 0.94 : k >= 4 ? 0.65 : 0.45;
+        const tC = T - 273.15;
+        const es = 611.2 * Math.exp((17.67 * tC) / (tC + 243.5));
+        const qs = (0.62199 * es) / (pMid - 0.37801 * es);
+        const idx = (c * NUM_LEVELS + k) * STATE3D_FLOATS;
+        solver.state3d[idx + 0] = windMs * ex;
+        solver.state3d[idx + 1] = windMs * ey;
+        solver.state3d[idx + 2] = windMs * ez;
+        solver.state3d[idx + 3] = T * Math.pow(P_REF / pMid, KAPPA);
+        solver.state3d[idx + 4] = rh * qs;
+        solver.state3d[idx + 6] = omegaMid; // Pa/s
+      }
+    };
+
+    setupColumn(cCalm, 4.0, 0.0);
+    setupColumn(cStorm, 22.0, -0.08);
+
+    const thUpperBefore = solver.state3d[(cStorm * NUM_LEVELS + 3) * STATE3D_FLOATS + 3];
+    const qMidBefore = solver.state3d[(cStorm * NUM_LEVELS + 6) * STATE3D_FLOATS + 4];
+
+    // Step column physics for ~6 hours (60 x 360 s), keeping gale wind refreshed so mixed-layer deepening is exercised
+    let peakPrecipMmDay = 0.0;
+    let accumPrecipMm = 0.0;
+    for (let s = 0; s < 60; s++) {
+      const bS = cStorm * CELL_GEOM_FLOATS;
+      const idxSfc = (cStorm * NUM_LEVELS + (NUM_LEVELS - 1)) * STATE3D_FLOATS;
+      solver.state3d[idxSfc + 0] = 22.0 * grid.cellGeom[bS + 4];
+      solver.state3d[idxSfc + 1] = 22.0 * grid.cellGeom[bS + 5];
+      solver.state3d[idxSfc + 2] = 22.0 * grid.cellGeom[bS + 6];
+      solver.stepColumnPhysics(360.0);
+      const pMmDay = solver.diag2d[cStorm * DIAG2D_FLOATS + 7];
+      if (pMmDay > peakPrecipMmDay) peakPrecipMmDay = pMmDay;
+      accumPrecipMm += (pMmDay / 86400.0) * 360.0;
+    }
+
+    // 1. Calm ocean preserves short-year seasonal depth; gale ocean deepens substantially toward 42 m
+    expect(solver.oceanMixDepth[cCalm]).toBeLessThan(params.oceanMixedLayerM + 0.5);
+    expect(solver.oceanMixDepth[cStorm]).toBeGreaterThan(20.0);
+    expect(solver.oceanMixDepth[cStorm]).toBeLessThanOrEqual(42.01);
+
+    // 2. Storm SST stays warm instead of collapsing rapidly under gale evaporation
+    expect(solver.surf2d[cStorm * SURF2D_FLOATS + 1]).toBeGreaterThan(302.0);
+
+    // 3. Developing tropical wave precipitates, pre-conditions mid-level humidity, and warms upper troposphere (300 hPa)
+    expect(peakPrecipMmDay).toBeGreaterThan(8.0);
+    expect(accumPrecipMm).toBeGreaterThan(1.0);
+    const thUpperAfter = solver.state3d[(cStorm * NUM_LEVELS + 3) * STATE3D_FLOATS + 3];
+    const qMidAfter = solver.state3d[(cStorm * NUM_LEVELS + 6) * STATE3D_FLOATS + 4];
+    expect(thUpperAfter).toBeGreaterThan(thUpperBefore);
+    expect(qMidAfter).toBeGreaterThan(qMidBefore);
+    for (let k = 0; k < NUM_LEVELS; k++) {
+      expect(solver.state3d[(cStorm * NUM_LEVELS + k) * STATE3D_FLOATS + 4]).toBeGreaterThanOrEqual(0.0);
+    }
+  });
 });

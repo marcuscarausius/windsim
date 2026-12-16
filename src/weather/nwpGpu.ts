@@ -20,10 +20,8 @@ import {
   SURF2D_FLOATS,
 } from './nwpCpu';
 import {
-  CP_WATER,
   NUM_LEVELS,
   PlanetParams,
-  RHO_WATER,
   computeSunDirection,
   recommendedDynamicsDt,
 } from './planetConfig';
@@ -406,10 +404,11 @@ export class NwpGpuSolver {
       cpu.surf2d.byteOffset,
       cpu.surf2d.byteLength,
     );
-    // Also initialize barometer prevPs in surfPool slot 3 .y
+    // Also initialize barometer prevPs (.y) and ocean mixed-layer depth (.z) in surfPool slot 3
     const slot3Init = new Float32Array(this.grid.numCells * SURF2D_FLOATS);
     for (let c = 0; c < this.grid.numCells; c++) {
       slot3Init[c * SURF2D_FLOATS + 1] = cpu.surf2d[c * SURF2D_FLOATS + 0];
+      slot3Init[c * SURF2D_FLOATS + 2] = cpu.oceanMixDepth[c];
     }
     this.device.queue.writeBuffer(
       this.surfPoolBuffer,
@@ -477,7 +476,8 @@ export class NwpGpuSolver {
     baroDtHr: number,
   ): void {
     const sun = computeSunDirection(simTimeSec, this.params);
-    const cOcean = RHO_WATER * CP_WATER * this.params.oceanMixedLayerM;
+    const hOceanBase = this.params.oceanMixedLayerM;
+    const hOceanStorm = Math.max(hOceanBase, 42.0);
     const cLand = 7.5e5;
     const yearScale = 365.25 / Math.max(20.0, this.params.yearDays);
     const kOceanDiff = Math.min(
@@ -498,11 +498,11 @@ export class NwpGpuSolver {
     f32[8] = sun.sunZ;
     f32[9] = Math.sin(sun.declRad);
     f32[10] = Math.cos(sun.declRad);
-    f32[11] = cOcean;
+    f32[11] = hOceanBase;
     f32[12] = cLand;
     f32[13] = kOceanDiff;
     f32[14] = baroDtHr;
-    f32[15] = 0.0;
+    f32[15] = hOceanStorm;
   }
 
   /**

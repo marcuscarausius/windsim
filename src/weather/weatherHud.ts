@@ -287,8 +287,10 @@ export class WeatherHudController {
     `;
 
     this.telemetryEl.innerHTML = `
-      <div class="stat"><span>Min / Max MSLP</span><strong>${summary.minMslpHpa.toFixed(0)} / ${summary.maxMslpHpa.toFixed(0)} hPa</strong></div>
-      <div class="stat"><span>Peak 10m Wind</span><strong>${summary.maxWind10Kt.toFixed(1)} kn</strong></div>
+      <div class="stat"><span>Tropics MSLP (≤30°)</span><strong>${summary.tropicsMinMslpHpa.toFixed(0)} / ${summary.tropicsMaxMslpHpa.toFixed(0)} hPa</strong></div>
+      <div class="stat"><span>Tropics Peak Wind</span><strong>${summary.tropicsMaxWind10Kt.toFixed(1)} kn</strong></div>
+      <div class="stat"><span>High-Lat MSLP (>30°)</span><strong>${summary.highLatMinMslpHpa.toFixed(0)} / ${summary.highLatMaxMslpHpa.toFixed(0)} hPa</strong></div>
+      <div class="stat"><span>High-Lat Peak Wind</span><strong>${summary.highLatMaxWind10Kt.toFixed(1)} kn</strong></div>
       <div class="stat"><span>Global Mean T2m</span><strong>${summary.meanTemp2mC.toFixed(1)} °C</strong></div>
       <div class="stat"><span>Peak CAPE</span><strong>${summary.maxCape.toFixed(0)} J/kg</strong></div>
       <div class="stat"><span>Trades (6–26°)</span><strong class="${summary.meanTradeU10Ms < 0 ? 'good' : 'warn'}">${summary.meanTradeU10Ms.toFixed(1)} m/s</strong></div>
