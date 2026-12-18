@@ -68,12 +68,59 @@ export interface SailTrimState {
   jibCarFrac?: number;
   /** Optional per-group trim angles (deg) for arbitrary user-defined trim channels (A18 generalization) */
   groupAnglesDeg?: Record<string, number>;
-  /** Optional per-group reefing overrides [0..0.7] */
+  /** Optional per-group reefing overrides [0..1] (>= 0.99 = doused) */
   groupReefFrac?: Record<string, number>;
+  /** Optional per-sail reefing overrides keyed by SailSpec.id [0..1] (>= 0.99 = doused) */
+  sailReefFrac?: Record<string, number>;
   /** Optional per-group boom vang / kicker tension [0..1] for boomed sheet channels */
   groupVangFrac?: Record<string, number>;
   /** Optional per-group jib fairlead car fore-aft position [-1..+1] for headsail channels */
   groupJibCarFrac?: Record<string, number>;
+}
+
+/** Reefing threshold at or above which a sail is completely doused (taken down). */
+export const SAIL_REEF_DOUSED_THRESHOLD = 0.99;
+
+export interface SailReefNotch {
+  id: 'full' | 'reef1' | 'reef2' | 'doused';
+  label: string;
+  shortLabel: string;
+  value: number;
+}
+
+/** Four discrete Sea Trials reefing notches: Full, First Reef, Second Reef, and Doused. */
+export const SAIL_REEF_NOTCHES: readonly SailReefNotch[] = [
+  { id: 'full', label: 'Full', shortLabel: 'Full', value: 0 },
+  { id: 'reef1', label: 'First Reef', shortLabel: '1st Reef', value: 0.35 },
+  { id: 'reef2', label: 'Second Reef', shortLabel: '2nd Reef', value: 0.68 },
+  { id: 'doused', label: 'Doused', shortLabel: 'Doused', value: 1.0 },
+] as const;
+
+export function getRawSailReefFrac(
+  sail: Pick<SailSpec, 'id' | 'trimGroupId'>,
+  trim: SailTrimState,
+): number {
+  if (trim.sailReefFrac && sail.id in trim.sailReefFrac) {
+    return Math.max(0, Math.min(1, trim.sailReefFrac[sail.id]));
+  }
+  if (sail.trimGroupId && trim.groupReefFrac && sail.trimGroupId in trim.groupReefFrac) {
+    return Math.max(0, Math.min(1, trim.groupReefFrac[sail.trimGroupId]));
+  }
+  return Math.max(0, Math.min(1, trim.reefFrac));
+}
+
+export function isSailDoused(
+  sail: Pick<SailSpec, 'id' | 'trimGroupId'>,
+  trim: SailTrimState,
+): boolean {
+  return getRawSailReefFrac(sail, trim) >= SAIL_REEF_DOUSED_THRESHOLD;
+}
+
+export function snapReefToNotch(reefFrac: number): SailReefNotch {
+  if (reefFrac >= SAIL_REEF_DOUSED_THRESHOLD) return SAIL_REEF_NOTCHES[3];
+  if (reefFrac >= 0.52) return SAIL_REEF_NOTCHES[2];
+  if (reefFrac >= 0.18) return SAIL_REEF_NOTCHES[1];
+  return SAIL_REEF_NOTCHES[0];
 }
 
 export function defaultSailTrim(): SailTrimState {
@@ -1366,6 +1413,30 @@ export function buildSailMesh(
 
   for (let sIdx = 0; sIdx < plan.sails.length; sIdx++) {
     const sail = plan.sails[sIdx];
+    if (isSailDoused(sail, trim)) {
+      // Sail is completely doused (taken down): emit zero cloth verts, VLM panels, constraints, or cables,
+      // while keeping sailRanges & resolvedAttachments aligned 1-to-1 with plan.sails[sIdx].
+      const att = resolveSailAttachment(sail, 1.0);
+      resolvedAttachments.push(att);
+      sailRanges.push({
+        sailIndex: sIdx,
+        kind: sail.kind,
+        vertStart: posArr.length / 3,
+        vertCount: 0,
+        cNu: 0,
+        cNv: 0,
+        vLuffFoot: -1,
+        vLeechFoot: -1,
+        vLeechHead: -1,
+        vLuffHead: -1,
+        vClew: -1,
+        charLength: 0,
+        arealDensity: sail.arealDensityKgM2 ?? 0.45,
+        loadRouteMode: att.loadRouteMode,
+        riggedCornerMask: att.riggedCornerMask,
+      });
+      continue;
+    }
     const corners = sail.evalCorners(trim);
     const { luffFoot, leechFoot, leechHead, luffHead, leechClew } = corners;
     const { nu, nv } = sail;

@@ -4,18 +4,34 @@ import {
   buildHullAssemblyFromBlueprint,
 } from '../src/designer/hullBuilder';
 import {
+  buildPayloadIndicatorLines,
+  buildPayloadVisualMesh,
+  resolveCannonPlacements,
+} from '../src/designer/payloadGeometry';
+import {
+  SailUiCategory,
   buildRigFromBlueprint,
   computeBlueprintAutoTrim,
   createComposableSailPreset,
   createDefaultMastForHull,
   createDefaultSailForMast,
   createInitialBlueprintTrim,
+  createSailForCategory,
   getActiveTrimGroups,
+  reorderListItem,
+  resolveSailUiCategory,
+  syncTrimGroupOrderFromSails,
 } from '../src/designer/rigBuilder';
 import { STARTER_TEMPLATES, createStarterBlueprint } from '../src/designer/starterTemplates';
 import { HullFamily, MultihullLayout } from '../src/designer/vesselBlueprint';
 import { applyRuddersDeflection } from '../src/geometry/mesh';
-import { SailKind, buildSailMesh, createSailPlanForRig } from '../src/geometry/sailplan';
+import {
+  SAIL_REEF_NOTCHES,
+  SailKind,
+  buildSailMesh,
+  createSailPlanForRig,
+  snapReefToNotch,
+} from '../src/geometry/sailplan';
 import { quatIdentity } from '../src/math/quat';
 import { v3Len, v3Sub, vec3 } from '../src/math/vec3';
 import { AeroVlmCPU, defaultAeroVlmConfig, defaultWindConfig } from '../src/physics/aeroVlmCpu';
@@ -580,5 +596,338 @@ describe('WindSim Shipyard Vessel Designer (Parametric Hulls, 8 Sail Types, Trim
     }
     expect(resInv.allFinite).toBe(true);
     expect(resInv.maxClothSpeed).toBeLessThan(18);
+  });
+
+  it('supports individual per-sail reefing independently even within the same trim channel', () => {
+    const bp = createStarterBlueprint('brig_independent_yards');
+    const hull = buildHullAssemblyFromBlueprint(bp);
+    const rig = buildRigFromBlueprint(bp, hull.sampler, hull.mesh.triangleCount);
+
+    const trimFull = createInitialBlueprintTrim(bp, 0, 0);
+    const trimReefTopOnly = createInitialBlueprintTrim(bp, 0, 0);
+    trimReefTopOnly.sailReefFrac = { ...trimReefTopOnly.sailReefFrac, fore_top: 0.65 };
+
+    const foreCourse = rig.sailPlan.sails.find((s) => s.id === 'fore_course')!;
+    const foreTop = rig.sailPlan.sails.find((s) => s.id === 'fore_top')!;
+
+    // fore_course and fore_top share the SAME trimGroupId ('fore_yards'), yet reefing fore_top only shrinks fore_top!
+    expect(foreCourse.trimGroupId).toBe(foreTop.trimGroupId);
+    const fcFull = foreCourse.evalCorners(trimFull);
+    const fcReef = foreCourse.evalCorners(trimReefTopOnly);
+    const ftFull = foreTop.evalCorners(trimFull);
+    const ftReef = foreTop.evalCorners(trimReefTopOnly);
+
+    expect(Math.abs((fcReef.luffHead.z - fcReef.luffFoot.z) - (fcFull.luffHead.z - fcFull.luffFoot.z))).toBeLessThan(1e-6);
+    const fullTopSpan = ftFull.luffHead.z - ftFull.luffFoot.z;
+    const reefTopSpan = ftReef.luffHead.z - ftReef.luffFoot.z;
+    expect(reefTopSpan).toBeLessThan(fullTopSpan * 0.65);
+
+    const meshFull = buildSailMesh(rig.sailPlan, trimFull, 2);
+    const meshReef = buildSailMesh(rig.sailPlan, trimReefTopOnly, 2);
+    expect(meshReef.totalArea).toBeLessThan(meshFull.totalArea - 10);
+  });
+
+  it('targets explicit stays when adding stay-bent sails and keeps edited fore-and-aft sails identical across base kinds', () => {
+    // 1. Explicit stay targeting on Cherubini 48 Schooner (3 distinct stays) + 7-category classification round-trip
+    const bp = createStarterBlueprint('schooner_cherubini_48');
+    expect(resolveSailUiCategory(bp.sails.find((s) => s.id === 'schooner_main')!)).toBe('bermudan');
+    expect(resolveSailUiCategory(bp.sails.find((s) => s.id === 'schooner_main_staysail')!)).toBe('bermudan');
+    expect(resolveSailUiCategory(bp.sails.find((s) => s.id === 'schooner_fisherman')!)).toBe('staysail');
+    expect(resolveSailUiCategory(bp.sails.find((s) => s.id === 'schooner_genoa')!)).toBe('staysail');
+
+    const barge = createStarterBlueprint('dutch_spritsail_barge');
+    expect(resolveSailUiCategory(barge.sails.find((s) => s.id === 'barge_sprit')!)).toBe('gaff');
+
+    const foreMast = bp.masts.find((m) => m.id === 'fore_mast')!;
+    const staySail = createSailForCategory(bp, 'staysail', foreMast, bp.sails.length, 'stay_main_staysail');
+    expect(resolveSailUiCategory(staySail)).toBe('staysail');
+    expect(staySail.luffMount).toBe('stay');
+    expect(staySail.stayId).toBe('stay_main_staysail');
+    expect(staySail.mastId).toBe('main_mast');
+
+    const stayBermudan = createSailForCategory(bp, 'bermudan', foreMast, bp.sails.length + 1, 'stay_main_staysail');
+    expect(resolveSailUiCategory(stayBermudan)).toBe('bermudan');
+    expect(stayBermudan.luffMount).toBe('stay');
+    expect(stayBermudan.stayId).toBe('stay_main_staysail');
+    expect(stayBermudan.hasBoom).toBe(true);
+
+    const allCats: SailUiCategory[] = ['square', 'gaff', 'junk', 'lateen', 'bermudan', 'staysail', 'spinnaker'];
+    for (const cat of allCats) {
+      const created = createSailForCategory(bp, cat, foreMast, bp.sails.length);
+      expect(resolveSailUiCategory(created), `category ${cat} round-trips cleanly`).toBe(cat);
+    }
+
+    // 2. Fore-and-aft configuration parity: editing a 'main' sail into a flying spinnaker compiles identically to a 'spinnaker'
+    const bpSpin = createStarterBlueprint('blank_hull');
+    bpSpin.bowsprit.enabled = true;
+    const mastSpin = createDefaultMastForHull(bpSpin, 0);
+    bpSpin.masts.push(mastSpin);
+    const spinSail = createDefaultSailForMast(bpSpin, 'spinnaker', mastSpin, 0);
+    bpSpin.sails.push(spinSail);
+
+    const bpEdited = createStarterBlueprint('blank_hull');
+    bpEdited.bowsprit.enabled = true;
+    const mastEd = { ...mastSpin };
+    bpEdited.masts.push(mastEd);
+    const editedMain = {
+      ...spinSail,
+      kind: 'main' as const,
+      luffMount: 'flying' as const,
+      sailCut: 'triangle' as const,
+      headSpar: 'none' as const,
+      clewLead: 'deckFairleads' as const,
+    };
+    bpEdited.sails.push(editedMain);
+
+    const hull = buildHullAssemblyFromBlueprint(bpSpin);
+    const rigSpin = buildRigFromBlueprint(bpSpin, hull.sampler, hull.mesh.triangleCount);
+    const rigEdited = buildRigFromBlueprint(bpEdited, hull.sampler, hull.mesh.triangleCount);
+
+    expect(rigEdited.sailPlan.sails[0].kind).toBe(rigSpin.sailPlan.sails[0].kind);
+    expect(rigEdited.sailPlan.sails[0].nu).toBe(rigSpin.sailPlan.sails[0].nu);
+    expect(rigEdited.sailPlan.sails[0].nv).toBe(rigSpin.sailPlan.sails[0].nv);
+    expect(Math.abs(rigEdited.totalSailArea - rigSpin.totalSailArea)).toBeLessThan(1e-5);
+    const trimSpin = computeBlueprintAutoTrim(bpSpin, (125 * Math.PI) / 180, 0);
+    const trimEdited = computeBlueprintAutoTrim(bpEdited, (125 * Math.PI) / 180, 0);
+    expect(
+      Math.abs((trimEdited.groupAnglesDeg?.[editedMain.trimGroupId] ?? 0) - (trimSpin.groupAnglesDeg?.[spinSail.trimGroupId] ?? 0)),
+    ).toBeLessThan(1e-5);
+  });
+
+  it('builds 3D naval cannon meshes and always-visible cargo hold indicators for custom payloads', () => {
+    const bp = createStarterBlueprint('brig_independent_yards');
+    // Add a below-deck cargo hold and a centered weather-deck gun battery
+    bp.mass.customItems.push(
+      {
+        id: 'test_hold',
+        name: 'Lower Cargo Hold',
+        category: 'cargo',
+        massKg: 6000,
+        position: vec3(0, 0, -0.8),
+        size: vec3(6.0, 3.2, 1.4),
+        enabled: true,
+      },
+      {
+        id: 'test_deck_battery',
+        name: 'Weather Deck Guns',
+        category: 'cannons',
+        massKg: 4200,
+        position: vec3(0, 0, bp.hull.freeboard + 0.35),
+        size: vec3(8.0, 4.8, 0.85),
+        enabled: true,
+      },
+    );
+    const hull = buildHullAssemblyFromBlueprint(bp);
+    const rig = buildRigFromBlueprint(bp, hull.sampler, hull.mesh.triangleCount);
+    const { massItems } = buildBlueprintMassItems(bp, hull, rig.rigMass);
+
+    // Brig Port Broadside: 8 cannons aiming Port (+Y)
+    const portGuns = resolveCannonPlacements(bp.mass.customItems[0], hull.sampler);
+    expect(portGuns.length).toBe(8);
+    expect(portGuns.every((p) => p.aimDir.y > 0.99)).toBe(true);
+
+    // Centered Weather Deck Battery: symmetric port + starboard rows
+    const deckBattery = resolveCannonPlacements(bp.mass.customItems[3], hull.sampler);
+    expect(deckBattery.length).toBeGreaterThanOrEqual(4);
+    expect(deckBattery.filter((p) => p.aimDir.y > 0).length).toBe(deckBattery.filter((p) => p.aimDir.y < 0).length);
+
+    // Combined 3D payload mesh must be valid & finite
+    const mesh = buildPayloadVisualMesh(massItems, hull.sampler);
+    expect(mesh.indices.length).toBeGreaterThan(3000);
+    expect(mesh.positions.length).toBe(mesh.normals.length);
+    expect(mesh.positions.length).toBe(mesh.colors.length);
+    for (let i = 0; i < mesh.positions.length; i++) {
+      expect(Number.isFinite(mesh.positions[i])).toBe(true);
+      expect(Number.isFinite(mesh.normals[i])).toBe(true);
+    }
+
+    // Below-deck cargo hold must produce X-ray crate lines + above-deck hatch/beacon lines
+    const lines = buildPayloadIndicatorLines(
+      massItems,
+      vec3(0, 0, 0),
+      quatIdentity(),
+      hull.sampler,
+      'test_hold',
+      true,
+      true,
+    );
+    expect(lines.length).toBeGreaterThan(30);
+    const maxLineZ = Math.max(...lines.map((l) => Math.max(l.a.z, l.b.z)));
+    expect(maxLineZ, 'below-deck cargo includes above-deck locator beacon').toBeGreaterThan(
+      hull.sampler.deckZAt(0, 0) + 0.3,
+    );
+  });
+
+  it('reorders sail channel assignments and syncs live Sea Trials control channel ordering', () => {
+    const bp = createStarterBlueprint('schooner_cherubini_48');
+    // Default order: main_sheet, staysail_sheet, fisherman_sheet, fisherman_halyard, genoa_sheet
+    expect(getActiveTrimGroups(bp).map((g) => g.id)).toEqual([
+      'main_sheet',
+      'staysail_sheet',
+      'fisherman_sheet',
+      'fisherman_halyard',
+      'genoa_sheet',
+    ]);
+
+    // Move Bowsprit Genoa (index 3) before Bermudan Mainsail (index 0)
+    bp.sails = reorderListItem(bp.sails, 3, 0, false);
+    syncTrimGroupOrderFromSails(bp);
+    expect(bp.sails[0].id).toBe('schooner_genoa');
+    expect(getActiveTrimGroups(bp).map((g) => g.id)).toEqual([
+      'genoa_sheet',
+      'main_sheet',
+      'staysail_sheet',
+      'fisherman_sheet',
+      'fisherman_halyard',
+    ]);
+
+    // Move Bermudan Mainsail (now index 1) after Fisherman Staysail (index 3)
+    bp.sails = reorderListItem(bp.sails, 1, 3, true);
+    syncTrimGroupOrderFromSails(bp);
+    expect(bp.sails[3].id).toBe('schooner_main');
+    expect(getActiveTrimGroups(bp).map((g) => g.id)).toEqual([
+      'genoa_sheet',
+      'staysail_sheet',
+      'fisherman_sheet',
+      'fisherman_halyard',
+      'main_sheet',
+    ]);
+  });
+
+  it('supports 4 discrete reef notches (Full, First Reef, Second Reef, Doused) and cleanly removes doused sail cloth/panels/cables', () => {
+    expect(SAIL_REEF_NOTCHES.map((n) => n.label)).toEqual(['Full', 'First Reef', 'Second Reef', 'Doused']);
+    expect(snapReefToNotch(0).id).toBe('full');
+    expect(snapReefToNotch(0.35).id).toBe('reef1');
+    expect(snapReefToNotch(0.68).id).toBe('reef2');
+    expect(snapReefToNotch(1.0).id).toBe('doused');
+
+    const bp = createStarterBlueprint('schooner_cherubini_48');
+    const hull = buildHullAssemblyFromBlueprint(bp);
+    const rig = buildRigFromBlueprint(bp, hull.sampler, hull.mesh.triangleCount);
+    const { massItems } = buildBlueprintMassItems(bp, hull, rig.rigMass);
+    const mp = computeMassProperties(massItems);
+    const baseTrim = computeBlueprintAutoTrim(bp, (85 * Math.PI) / 180, 0);
+
+    const areas: number[] = [];
+    for (const notch of SAIL_REEF_NOTCHES) {
+      const trim = { ...baseTrim, sailReefFrac: { schooner_main: notch.value } };
+      const mesh = buildSailMesh(rig.sailPlan, trim, 2);
+      areas.push(mesh.totalArea);
+    }
+    // Strictly decreasing sail area across Full -> First Reef -> Second Reef -> Doused
+    expect(areas[1]).toBeLessThan(areas[0] * 0.96);
+    expect(areas[2]).toBeLessThan(areas[1] * 0.96);
+    expect(areas[3]).toBeLessThan(areas[2] * 0.96);
+    expect(areas[3]).toBeGreaterThan(20); // Other 3 sails still hoisted!
+
+    // With schooner_main doused, sail 0 has 0 verts/panels/cables while remaining 3 sails simulate cleanly
+    const dousedOneTrim = { ...baseTrim, sailReefFrac: { schooner_main: 1.0 } };
+    const meshDousedOne = buildSailMesh(rig.sailPlan, dousedOneTrim, 2);
+    const topoOne = meshDousedOne.clothTopology!;
+    expect(topoOne.sails.length).toBe(bp.sails.length);
+    expect(topoOne.sails[0].vertCount).toBe(0);
+    expect(meshDousedOne.panels.some((p) => p.sailIndex === 0)).toBe(false);
+    expect(topoOne.cables.some((c) => c.sailIndex === 0)).toBe(false);
+    expect(topoOne.sails[1].vertCount).toBeGreaterThan(0);
+
+    const aero = new AeroVlmCPU();
+    const cloth = new SailClothCPU();
+    cloth.initFromMesh(meshDousedOne);
+    const st = createRigidBodyState(vec3(0, 0, 0), quatIdentity(), mp);
+    st.velCG = vec3(5 * KNOTS_TO_MS, 0, 0);
+    const wind = defaultWindConfig(16 * KNOTS_TO_MS, 85);
+    for (let k = 0; k < 15; k++) {
+      const a = aero.solve(meshDousedOne, st, mp, wind, defaultAeroVlmConfig(true), 0.02);
+      const c = cloth.step(rig.sailPlan, dousedOneTrim, meshDousedOne, st, a.panelForces, 0.02, defaultSailClothConfig());
+      expect(c.allFinite).toBe(true);
+      expect(Number.isFinite(a.forceWorld.x)).toBe(true);
+    }
+
+    // Dousing ALL sails produces zero cloth/panels/area and still steps cleanly without NaN or errors
+    const allDousedReef: Record<string, number> = {};
+    for (const s of bp.sails) allDousedReef[s.id] = 1.0;
+    const allDousedTrim = { ...baseTrim, sailReefFrac: allDousedReef };
+    const meshAllDoused = buildSailMesh(rig.sailPlan, allDousedTrim, 2);
+    expect(meshAllDoused.totalArea).toBe(0);
+    expect(meshAllDoused.panels.length).toBe(0);
+    expect(meshAllDoused.clothTopology!.vertCount).toBe(0);
+    expect(meshAllDoused.clothTopology!.cables.length).toBe(0);
+    const clothAll = new SailClothCPU();
+    clothAll.initFromMesh(meshAllDoused);
+    const cRes = clothAll.step(rig.sailPlan, allDousedTrim, meshAllDoused, st, null, 0.02, defaultSailClothConfig());
+    expect(cRes.allFinite).toBe(true);
+    expect(cRes.totalSheetTensionN).toBe(0);
+  });
+
+  it('preserves exact original spar lengths across Full, First Reef, Second Reef, and Doused for all sparred sail types', () => {
+    const sparredConfigs: Array<{ label: string; kind: SailKind; expectedSpars: string[] }> = [
+      { label: 'bermudan', kind: 'main', expectedSpars: ['boom'] },
+      { label: 'gaff', kind: 'gaff', expectedSpars: ['boom', 'gaff'] },
+      { label: 'sprit', kind: 'sprit', expectedSpars: ['boom', 'sprit'] },
+      { label: 'square', kind: 'square', expectedSpars: ['yard'] },
+      { label: 'lateen', kind: 'lateen', expectedSpars: ['lateenYard'] },
+      { label: 'junk', kind: 'junk', expectedSpars: ['junkYard', 'junkBoom'] },
+    ];
+
+    for (const cfg of sparredConfigs) {
+      const bp = createStarterBlueprint('blank_hull');
+      const mast = createDefaultMastForHull(bp, 0);
+      bp.masts.push(mast);
+      const sail = createDefaultSailForMast(bp, cfg.kind, mast, 0);
+      if (cfg.kind === 'sprit') sail.hasBoom = true;
+      bp.sails.push(sail);
+
+      const hull = buildHullAssemblyFromBlueprint(bp);
+      const rig = buildRigFromBlueprint(bp, hull.sampler, hull.mesh.triangleCount);
+      const { massItems } = buildBlueprintMassItems(bp, hull, rig.rigMass);
+      const mp = computeMassProperties(massItems);
+      const st = createRigidBodyState(vec3(0, 0, 0), quatIdentity(), mp);
+      st.velCG = vec3(4 * KNOTS_TO_MS, 0, 0);
+      const wind = defaultWindConfig(16 * KNOTS_TO_MS, cfg.kind === 'square' ? 120 : 85);
+      const baseTrim = computeBlueprintAutoTrim(bp, ((cfg.kind === 'square' ? 120 : 85) * Math.PI) / 180, 0);
+
+      const fullMesh = buildSailMesh(rig.sailPlan, baseTrim, 2);
+      const fullSpars = rig.evalSparSegments(baseTrim, fullMesh.positions, fullMesh.clothTopology);
+      expect(fullSpars.map((s) => s.kind), `${cfg.label} spar kinds`).toEqual(cfg.expectedSpars);
+
+      let prevArea = fullMesh.totalArea;
+      for (const notch of SAIL_REEF_NOTCHES.slice(1)) {
+        const trim = { ...baseTrim, sailReefFrac: { [sail.id]: notch.value } };
+        const mesh = buildSailMesh(rig.sailPlan, trim, 2);
+        // Cloth area shrinks monotonically and vanishes when Doused
+        if (notch.id === 'doused') {
+          expect(mesh.totalArea, `${cfg.label} doused area`).toBe(0);
+        } else {
+          expect(mesh.totalArea, `${cfg.label} ${notch.id} area shrinks`).toBeLessThan(prevArea * 0.92);
+          prevArea = mesh.totalArea;
+        }
+
+        // Step live cloth FSI (when hoisted) and verify both static AND live-tracked spars keep exact full length!
+        const aero = new AeroVlmCPU();
+        const cloth = new SailClothCPU();
+        cloth.initFromMesh(mesh);
+        if (mesh.panels.length > 0) {
+          for (let k = 0; k < 10; k++) {
+            const a = aero.solve(mesh, st, mp, wind, defaultAeroVlmConfig(true), 0.02);
+            cloth.step(rig.sailPlan, trim, mesh, st, a.panelForces, 0.02, defaultSailClothConfig());
+          }
+        }
+
+        const staticSpars = rig.evalSparSegments(trim);
+        const liveSpars = rig.evalSparSegments(trim, mesh.positions, mesh.clothTopology);
+        for (let idx = 0; idx < fullSpars.length; idx++) {
+          const refLen = fullSpars[idx].length;
+          expect(refLen, `${cfg.label} ${fullSpars[idx].kind} positive refLen`).toBeGreaterThan(1.0);
+          expect(
+            Math.abs(staticSpars[idx].length - refLen),
+            `${cfg.label} ${fullSpars[idx].kind} static length invariant at ${notch.id}`,
+          ).toBeLessThan(1e-3);
+          expect(
+            Math.abs(liveSpars[idx].length - refLen),
+            `${cfg.label} ${fullSpars[idx].kind} live length invariant at ${notch.id}`,
+          ).toBeLessThan(1e-3);
+        }
+      }
+    }
   });
 });

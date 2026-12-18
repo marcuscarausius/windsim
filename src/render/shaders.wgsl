@@ -177,6 +177,49 @@ fn fsRig(in: RigVertOut) -> @location(0) vec4<f32> {
 }
 
 // ============================================================================
+// 2a. 3D Payload (Deck Cannons & Cargo Crates) Shader
+// ============================================================================
+struct PayloadVertIn {
+  @location(0) pos: vec3<f32>,
+  @location(1) normal: vec3<f32>,
+  @location(2) color: vec3<f32>,
+};
+
+struct PayloadVertOut {
+  @builtin(position) clipPos: vec4<f32>,
+  @location(0) worldPos: vec3<f32>,
+  @location(1) worldNormal: vec3<f32>,
+  @location(2) color: vec3<f32>,
+};
+
+@vertex
+fn vsPayload(in: PayloadVertIn) -> PayloadVertOut {
+  var out: PayloadVertOut;
+  let wp = scene.hullModel * vec4<f32>(in.pos, 1.0);
+  out.clipPos = scene.viewProj * wp;
+  out.worldPos = wp.xyz;
+  out.worldNormal = normalize((scene.hullModel * vec4<f32>(in.normal, 0.0)).xyz);
+  out.color = in.color;
+  return out;
+}
+
+@fragment
+fn fsPayload(in: PayloadVertOut) -> @location(0) vec4<f32> {
+  let n = normalize(in.worldNormal);
+  let sun = normalize(scene.sunDir.xyz);
+  let viewDir = normalize(scene.cameraPos.xyz - in.worldPos);
+  let ndl = max(dot(n, sun), 0.0);
+  let hemi = 0.5 + 0.5 * n.z;
+  let lit = 0.28 + 0.24 * hemi + 0.65 * ndl;
+  let specDir = normalize(sun + viewDir);
+  let isDarkMetal = step(in.color.r + in.color.g + in.color.b, 0.95);
+  let shininess = mix(18.0, 48.0, isDarkMetal);
+  let specAmp = mix(0.10, 0.36, isDarkMetal);
+  let spec = pow(max(dot(n, specDir), 0.0), shininess) * specAmp;
+  return vec4<f32>(in.color * lit + vec3<f32>(spec), 1.0);
+}
+
+// ============================================================================
 // 2b. 3D Sail Cloth Shader (Double-Sided Canvas + Zero-Copy Aero deltaCp Heatmap)
 // ============================================================================
 struct SailVertIn {
@@ -427,4 +470,9 @@ fn vsLines(in: LineVertIn) -> LineVertOut {
 @fragment
 fn fsLines(in: LineVertOut) -> @location(0) vec4<f32> {
   return vec4<f32>(in.color, 1.0);
+}
+
+@fragment
+fn fsXrayLines(in: LineVertOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(in.color, 0.78);
 }

@@ -1,4 +1,4 @@
-import { SailKind, SailTrimState } from '../geometry/sailplan';
+import { SAIL_REEF_NOTCHES, SailTrimState, snapReefToNotch } from '../geometry/sailplan';
 import { vec3 } from '../math/vec3';
 import { MassItem, MassProperties } from '../physics/mass';
 import { StabilitySummary } from '../physics/stability';
@@ -7,16 +7,20 @@ import { SimDriveMode, SolverMode, TelemetrySnapshot } from '../ui/hud';
 import { BuiltHullAssembly } from './hullBuilder';
 import {
   CompiledRigResult,
-  ComposableSailPresetKind,
-  createComposableSailPreset,
+  SailUiCategory,
   createDefaultMastForHull,
-  createDefaultSailForMast,
   createDefaultStayForHull,
+  createSailForCategory,
   getActiveTrimGroups,
+  isForeAndAftSailKind,
+  reorderListItem,
   resolveSailClewLead,
   resolveSailCut,
   resolveSailHeadSpar,
   resolveSailLuffMount,
+  resolveSailUiCategory,
+  resolveStayMastId,
+  syncTrimGroupOrderFromSails,
 } from './rigBuilder';
 import { STARTER_TEMPLATES } from './starterTemplates';
 import {
@@ -27,11 +31,8 @@ import {
   KeelType,
   MultihullLayout,
   RudderType,
-  SAIL_KIND_LABELS,
   SailClewLead,
   SailCut,
-  SailHeadSpar,
-  SailLuffMount,
   SailTackTarget,
   StayBlueprint,
   StayEndpoint,
@@ -40,7 +41,7 @@ import {
 } from './vesselBlueprint';
 
 export type DesignerAppMode = 'design' | 'test';
-export type DesignStep = 'hull' | 'masts' | 'sails' | 'trimMass';
+export type DesignStep = 'hull' | 'masts' | 'sails' | 'runningRigging' | 'payload';
 
 export interface DesignViewOptions {
   showGrid: boolean;
@@ -80,7 +81,13 @@ export interface DesignerUiCallbacks {
   onImportBlueprint: (bp: VesselBlueprint) => void;
   onExportBlueprint: () => void;
   onBlueprintChanged: (kind: 'hull' | 'rig' | 'mass') => void;
-  onSelectionChanged: (sel: { mastId: string | null; sailId: string | null; stayId?: string | null }) => void;
+  onSelectionChanged: (sel: {
+    mastId: string | null;
+    sailId: string | null;
+    stayId?: string | null;
+    payloadId?: string | null;
+  }) => void;
+  onActiveStepChanged?: (step: DesignStep) => void;
   onDesignViewOptionsChanged: (opts: DesignViewOptions) => void;
   onResetDesignCamera: () => void;
   onLaunchSeaTrials: () => void;
@@ -102,17 +109,6 @@ export interface DesignerUiCallbacks {
   onResetTrials: () => void;
   onTestMassItemsChanged: (items: MassItem[]) => void;
 }
-
-const ALL_SAIL_KINDS: SailKind[] = [
-  'square',
-  'main',
-  'gaff',
-  'jib',
-  'lateen',
-  'sprit',
-  'junk',
-  'spinnaker',
-];
 
 const CAT_COLORS: Record<MassItem['category'], string> = {
   hull: '#94a3b8',
@@ -209,10 +205,11 @@ export function drawGZCurveOnCanvas(
 export class DesignerUiController {
   private mode: DesignerAppMode = 'design';
   private step: DesignStep = 'hull';
-  private hullConfirmed = false;
   private selectedMastId: string | null = null;
   private selectedSailId: string | null = null;
   private selectedStayId: string | null = null;
+  private selectedPayloadId: string | null = null;
+  private addSailMountTarget: { kind: 'mast' | 'stay'; id: string } | null = null;
   private activeTemplateId = 'blank_hull';
 
   // Design Inspector live refs (so dragging sliders updates inspector without tearing down left panel!)
@@ -238,19 +235,29 @@ export class DesignerUiController {
   private testRudderValEl: HTMLElement | null = null;
   private testGroupSliders = new Map<
     string,
-    {
+    Array<{
       input: HTMLInputElement;
       valEl: HTMLElement;
-      autoCheck: HTMLInputElement;
       controlKind: TrimControlKind;
       minDeg: number;
       vangInput?: HTMLInputElement;
       vangValEl?: HTMLElement;
       jibCarInput?: HTMLInputElement;
       jibCarValEl?: HTMLElement;
-    }
+    }>
+  >();
+  private testBoxAutoChecks: Array<{ check: HTMLInputElement; groupIds: string[] }> = [];
+  private testSailReefControls = new Map<
+    string,
+    { valEl: HTMLElement; buttons: Array<{ notchId: string; value: number; btn: HTMLButtonElement }> }
   >();
   private testStability?: StabilitySummary;
+  private lastTestMassItems: MassItem[] = [];
+  private testClothFsiEnabled = true;
+  private testFreeWakeEnabled = true;
+  private testPanelBemEnabled = true;
+  private testSolverMode: SolverMode = 'gpu';
+  private testPaused = false;
 
   constructor(
     private root: HTMLElement,
@@ -260,11 +267,39 @@ export class DesignerUiController {
     private testDrive: TestDriveState,
     private cb: DesignerUiCallbacks,
   ) {
-    this.hullConfirmed = blueprint.masts.length > 0 || blueprint.sails.length > 0;
     this.selectedMastId = blueprint.masts[0]?.id ?? null;
     this.selectedSailId = blueprint.sails[0]?.id ?? null;
     this.selectedStayId = blueprint.stays?.[0]?.id ?? null;
+    this.selectedPayloadId = blueprint.mass.customItems[0]?.id ?? null;
+    this.syncDefaultAddSailTarget();
     this.render();
+  }
+
+  private syncDefaultAddSailTarget(): void {
+    const bp = this.blueprint;
+    if (this.addSailMountTarget) {
+      if (
+        this.addSailMountTarget.kind === 'mast' &&
+        bp.masts.some((m) => m.id === this.addSailMountTarget!.id)
+      ) {
+        return;
+      }
+      if (
+        this.addSailMountTarget.kind === 'stay' &&
+        (bp.stays ?? []).some((st) => st.id === this.addSailMountTarget!.id)
+      ) {
+        return;
+      }
+    }
+    if (this.selectedMastId && bp.masts.some((m) => m.id === this.selectedMastId)) {
+      this.addSailMountTarget = { kind: 'mast', id: this.selectedMastId };
+    } else if (bp.masts.length > 0) {
+      this.addSailMountTarget = { kind: 'mast', id: bp.masts[0].id };
+    } else if ((bp.stays ?? []).length > 0) {
+      this.addSailMountTarget = { kind: 'stay', id: bp.stays![0].id };
+    } else {
+      this.addSailMountTarget = null;
+    }
   }
 
   private emitSelection(): void {
@@ -272,16 +307,19 @@ export class DesignerUiController {
       mastId: this.selectedMastId,
       sailId: this.selectedSailId,
       stayId: this.selectedStayId,
+      payloadId: this.selectedPayloadId,
     });
   }
 
-  public setBlueprint(bp: VesselBlueprint, templateId?: string, autoConfirmHull = false): void {
+  public setBlueprint(bp: VesselBlueprint, templateId?: string): void {
     this.blueprint = bp;
     if (templateId) this.activeTemplateId = templateId;
-    this.hullConfirmed = autoConfirmHull || bp.masts.length > 0 || bp.sails.length > 0;
     this.selectedMastId = bp.masts[0]?.id ?? null;
     this.selectedSailId = bp.sails[0]?.id ?? null;
     this.selectedStayId = bp.stays?.[0]?.id ?? null;
+    this.selectedPayloadId = bp.mass.customItems[0]?.id ?? null;
+    this.addSailMountTarget = null;
+    this.syncDefaultAddSailTarget();
     this.emitSelection();
     this.render(undefined, true);
   }
@@ -296,8 +334,12 @@ export class DesignerUiController {
     this.mode = mode;
     if (testDrive) this.testDrive = testDrive;
     if (testRenderOpts) this.testRenderOpts = { ...testRenderOpts };
+    if (testMassItems) this.lastTestMassItems = testMassItems.map((m) => ({ ...m, position: { ...m.position }, size: { ...m.size } }));
     if (testStability) this.testStability = testStability;
-    this.render(testMassItems);
+    if (mode === 'test') {
+      this.testPaused = false;
+    }
+    this.render(this.lastTestMassItems);
   }
 
   public updateDesignInspector(snap: DesignInspectorSnapshot): void {
@@ -428,29 +470,48 @@ export class DesignerUiController {
     }
 
     const leeSide = state.sailTrim.camberSign < 0 ? 'Stbd' : 'Port';
-    for (const [gid, refs] of this.testGroupSliders.entries()) {
+    for (const boxAuto of this.testBoxAutoChecks) {
+      boxAuto.check.checked = boxAuto.groupIds.every((id) => state.groupAutoTrim[id] ?? true);
+    }
+    for (const [gid, refList] of this.testGroupSliders.entries()) {
       const val = state.sailTrim.groupAnglesDeg?.[gid] ?? 0;
-      const isAuto = state.groupAutoTrim[gid] ?? true;
-      refs.autoCheck.checked = isAuto;
-      if (refs.controlKind === 'brace') {
-        if (activeEl !== refs.input) refs.input.value = String(Math.round(val));
-        refs.valEl.textContent = `${val >= 0 ? '+' : ''}${val.toFixed(0)}°`;
-      } else {
-        const mag = Math.max(refs.minDeg, Math.abs(val));
-        if (activeEl !== refs.input) refs.input.value = String(Math.round(mag));
-        refs.valEl.textContent =
-          refs.minDeg === 0 && mag < 0.5 ? '0° Center' : `${mag.toFixed(0)}° · ${leeSide}`;
-        if (refs.vangInput && refs.vangValEl) {
-          const vp = Math.round((state.sailTrim.groupVangFrac?.[gid] ?? state.sailTrim.vangFrac ?? 0.75) * 100);
-          if (activeEl !== refs.vangInput) refs.vangInput.value = String(vp);
-          refs.vangValEl.textContent = vp < 3 ? '0% Loose' : vp > 97 ? '100% Hard' : `${vp}%`;
-        }
-        if (refs.jibCarInput && refs.jibCarValEl) {
-          const cp = Math.round((state.sailTrim.groupJibCarFrac?.[gid] ?? state.sailTrim.jibCarFrac ?? 0) * 100);
-          if (activeEl !== refs.jibCarInput) refs.jibCarInput.value = String(cp);
-          refs.jibCarValEl.textContent = Math.abs(cp) < 3 ? 'Mid' : cp > 0 ? `+${cp}% Fwd` : `${cp}% Aft`;
+      for (const refs of refList) {
+        if (refs.controlKind === 'brace') {
+          if (activeEl !== refs.input) refs.input.value = String(Math.round(val));
+          refs.valEl.textContent = `${val >= 0 ? '+' : ''}${val.toFixed(0)}°`;
+        } else {
+          const mag = Math.max(refs.minDeg, Math.abs(val));
+          if (activeEl !== refs.input) refs.input.value = String(Math.round(mag));
+          refs.valEl.textContent =
+            refs.minDeg === 0 && mag < 0.5 ? '0° Center' : `${mag.toFixed(0)}° · ${leeSide}`;
+          if (refs.vangInput && refs.vangValEl) {
+            const vp = Math.round((state.sailTrim.groupVangFrac?.[gid] ?? state.sailTrim.vangFrac ?? 0.75) * 100);
+            if (activeEl !== refs.vangInput) refs.vangInput.value = String(vp);
+            refs.vangValEl.textContent = vp < 3 ? '0% Loose' : vp > 97 ? '100% Hard' : `${vp}%`;
+          }
+          if (refs.jibCarInput && refs.jibCarValEl) {
+            const cp = Math.round((state.sailTrim.groupJibCarFrac?.[gid] ?? state.sailTrim.jibCarFrac ?? 0) * 100);
+            if (activeEl !== refs.jibCarInput) refs.jibCarInput.value = String(cp);
+            refs.jibCarValEl.textContent = Math.abs(cp) < 3 ? 'Mid' : cp > 0 ? `+${cp}% Fwd` : `${cp}% Aft`;
+          }
         }
       }
+    }
+
+    for (const [sid] of this.testSailReefControls.entries()) {
+      const rf = state.sailTrim.sailReefFrac?.[sid] ?? state.sailTrim.reefFrac ?? 0;
+      this.syncReefControlVisual(sid, rf);
+    }
+  }
+
+  private syncReefControlVisual(sailId: string, reefFrac: number): void {
+    const ctrl = this.testSailReefControls.get(sailId);
+    if (!ctrl) return;
+    const notch = snapReefToNotch(reefFrac);
+    ctrl.valEl.textContent = notch.label;
+    ctrl.valEl.classList.toggle('doused-label', notch.id === 'doused');
+    for (const b of ctrl.buttons) {
+      b.btn.classList.toggle('active', b.notchId === notch.id);
     }
   }
 
@@ -529,6 +590,8 @@ export class DesignerUiController {
     this.testTelemetryEl = null;
     this.testGzCanvas = null;
     this.testGroupSliders.clear();
+    this.testBoxAutoChecks = [];
+    this.testSailReefControls.clear();
 
     const topBar = this.buildTopBar();
     this.root.appendChild(topBar);
@@ -545,7 +608,7 @@ export class DesignerUiController {
       this.root.append(left, right, hint);
     } else {
       left = this.buildTestLeftPanel();
-      right = this.buildTestRightPanel(testMassItems ?? []);
+      right = this.buildTestRightPanel(testMassItems ?? this.lastTestMassItems);
       const hint = document.createElement('div');
       hint.className = 'hint-bar';
       hint.textContent =
@@ -626,28 +689,25 @@ export class DesignerUiController {
       </div>
     `;
 
-    // 4-step Designer Stepper (Step 1 Hull required first!)
+    // 5-tab Shipyard Workbench Navigation (no step numbers, all tabs directly accessible)
     const tabs = document.createElement('div');
     tabs.className = 'step-tabs';
-    const stepDefs: Array<{ id: DesignStep; num: string; label: string; tip: string }> = [
-      { id: 'hull', num: 'Step 1', label: 'Hull & Keel', tip: 'Hull Family, Layout, Material, Keel & Rudder' },
-      { id: 'masts', num: 'Step 2', label: 'Masts & Stays', tip: 'Masts, Bowsprit & Standing Stays' },
-      { id: 'sails', num: 'Step 3', label: 'Sails', tip: 'Add & Configure Sails and Rigging Leads' },
-      { id: 'trimMass', num: 'Step 4', label: 'Trim & Mass', tip: 'Sail Trim Control Channels, Ballast & Cargo' },
+    const stepDefs: Array<{ id: DesignStep; label: string; tip: string }> = [
+      { id: 'hull', label: 'Hull & Keel', tip: 'Starting Blueprint, Hull Shape, Material, Keel, Rudder & Ballast' },
+      { id: 'masts', label: 'Masts & Stays', tip: 'Masts, Bowsprit & Standing Stays' },
+      { id: 'sails', label: 'Sails', tip: 'Add & Configure Sails, Mounts, Cuts & Spars' },
+      { id: 'runningRigging', label: 'Running Rigging', tip: 'Sail Trim Control Channels & Sail Channel Assignments' },
+      { id: 'payload', label: 'Cargo & Guns', tip: 'Custom Cargo, Cannons & Crew Payloads' },
     ];
     for (const sd of stepDefs) {
       const b = document.createElement('button');
-      const isLocked = !this.hullConfirmed && sd.id !== 'hull';
-      b.className = `step-tab ${this.step === sd.id ? 'active' : ''} ${isLocked ? 'locked' : ''}`;
-      b.innerHTML = `<span class="step-num">${sd.num}</span><span>${sd.label}</span>`;
-      b.title = isLocked ? 'Confirm your hull shape in Step 1 first' : sd.tip;
+      b.className = `step-tab ${this.step === sd.id ? 'active' : ''}`;
+      b.textContent = sd.label;
+      b.title = sd.tip;
       b.addEventListener('click', () => {
-        if (isLocked) {
-          this.hullConfirmed = true;
-        }
         this.step = sd.id;
+        this.cb.onActiveStepChanged?.(sd.id);
         this.render();
-        this.cb.onBlueprintChanged('rig');
       });
       tabs.appendChild(b);
     }
@@ -659,8 +719,10 @@ export class DesignerUiController {
       this.appendMastsStaysStepContent(panel);
     } else if (this.step === 'sails') {
       this.appendSailsStepContent(panel);
+    } else if (this.step === 'runningRigging') {
+      this.appendRunningRiggingStepContent(panel);
     } else {
-      this.appendTrimMassStepContent(panel);
+      this.appendPayloadStepContent(panel);
     }
 
     return panel;
@@ -914,26 +976,47 @@ export class DesignerUiController {
     }
     panel.appendChild(appSec);
 
-    // Primary Next-Step CTA
-    const nextBtn = document.createElement('button');
-    nextBtn.className = 'next-step-btn';
-    nextBtn.textContent = this.hullConfirmed
-      ? 'Continue to Step 2: Masts & Stays →'
-      : 'Confirm Hull Shape & Add Masts/Stays →';
-    nextBtn.addEventListener('click', () => {
-      this.hullConfirmed = true;
-      this.step = 'masts';
-      // If blank hull has zero masts, kindly add a starter Mainmast so user can rig stays & sails right away!
-      if (this.blueprint.masts.length === 0) {
-        const m = createDefaultMastForHull(this.blueprint, 0);
-        this.blueprint.masts.push(m);
-        this.selectedMastId = m.id;
-        this.emitSelection();
-        this.cb.onBlueprintChanged('rig');
-      }
-      this.render();
-    });
-    panel.appendChild(nextBtn);
+    // 5. Keel Ballast (moved from Trim & Mass into Hull & Keel!)
+    const bp = this.blueprint;
+    const triggerMass = () => this.cb.onBlueprintChanged('mass');
+    const balSec = document.createElement('div');
+    balSec.className = 'section';
+    balSec.innerHTML = `<div class="section-title">Keel Ballast (Auto-Derived Mass)</div>`;
+
+    balSec.appendChild(
+      this.makeCheckbox('Auto-Balance Ballast to Design Waterline', bp.mass.autoBallast, (checked) => {
+        bp.mass.autoBallast = checked;
+        triggerMass();
+        this.render();
+      }),
+    );
+
+    if (!bp.mass.autoBallast) {
+      const maxBallast = Math.max(15000, Math.round(h.length * h.beam * h.draft * 700));
+      balSec.appendChild(
+        this.makeSlider(
+          'Ballast Mass',
+          0,
+          maxBallast,
+          Math.max(50, Math.round(maxBallast / 120)),
+          bp.mass.ballastKg,
+          (v) => { bp.mass.ballastKg = v; triggerMass(); },
+          (v) => `${(v / 1000).toFixed(2)} t`,
+        ),
+      );
+    }
+    balSec.appendChild(
+      this.makeSlider(
+        'Ballast Fore/Aft Trim',
+        -0.20,
+        0.20,
+        0.01,
+        bp.mass.ballastXFrac,
+        (v) => { bp.mass.ballastXFrac = v; triggerMass(); },
+        (v) => `${v >= 0 ? '+' : ''}${(v * 100).toFixed(0)}% L`,
+      ),
+    );
+    panel.appendChild(balSec);
   }
 
   private appendMastsStaysStepContent(panel: HTMLElement): void {
@@ -1011,6 +1094,7 @@ export class DesignerUiController {
       card.appendChild(acts);
       card.addEventListener('click', () => {
         this.selectedMastId = m.id;
+        this.addSailMountTarget = { kind: 'mast', id: m.id };
         this.emitSelection();
         this.render();
       });
@@ -1109,6 +1193,7 @@ export class DesignerUiController {
       card.appendChild(acts);
       card.addEventListener('click', () => {
         this.selectedStayId = st.id;
+        this.addSailMountTarget = { kind: 'stay', id: st.id };
         this.emitSelection();
         this.render();
       });
@@ -1121,23 +1206,46 @@ export class DesignerUiController {
       staySec.appendChild(this.buildStayEditorBox(selStay, triggerRig));
     }
     panel.appendChild(staySec);
-
-    // Next-Step CTA -> Step 3: Sails
-    const nextBtn = document.createElement('button');
-    nextBtn.className = 'next-step-btn';
-    nextBtn.textContent = 'Continue to Step 3: Sails →';
-    nextBtn.addEventListener('click', () => {
-      this.step = 'sails';
-      this.render();
-    });
-    panel.appendChild(nextBtn);
   }
 
-  private appendSailsStepContent(panel: HTMLElement): void {
+  private describeSailSummary(s: CustomSailBlueprint): string {
     const bp = this.blueprint;
-    const triggerRig = () => this.cb.onBlueprintChanged('rig');
+    const mName = bp.masts.find((m) => m.id === s.mastId)?.name ?? 'Mast';
+    const cat = resolveSailUiCategory(s);
+    if (cat === 'square') return `SQUARE · ${mName}`;
+    if (cat === 'lateen') return `LATEEN · ${mName}`;
+    if (cat === 'junk') return `JUNK · ${mName}`;
+    if (cat === 'spinnaker') return `SPINNAKER · ${mName}`;
+    if (cat === 'gaff') {
+      const sparTag = resolveSailHeadSpar(s) === 'sprit' ? 'SPRITSAIL' : 'GAFF';
+      return `${sparTag} · ${mName}`;
+    }
+    const luffMount = resolveSailLuffMount(s);
+    const mountStr =
+      luffMount === 'stay'
+        ? `Stay: ${bp.stays?.find((st) => st.id === s.stayId)?.name ?? 'Standing Stay'}`
+        : mName;
+    if (cat === 'bermudan') {
+      return `BERMUDAN · ${mountStr}`;
+    }
+    const sailCut = resolveSailCut(s);
+    const shapeTag =
+      sailCut === 'quad' ? 'QUAD STAYSAIL' : sailCut === 'highClew' ? 'HIGH-CLEW STAYSAIL' : 'STAYSAIL';
+    return `${shapeTag} · ${mountStr}`;
+  }
 
-    // Static Rig Trim Preview (swing booms & brace yards right inside VAB!)
+  private describeSailEditorKind(s: CustomSailBlueprint): string {
+    const cat = resolveSailUiCategory(s);
+    if (cat === 'square') return 'Square';
+    if (cat === 'gaff') return resolveSailHeadSpar(s) === 'sprit' ? 'Gaff (Spritsail)' : 'Gaff';
+    if (cat === 'junk') return 'Junk';
+    if (cat === 'lateen') return 'Lateen';
+    if (cat === 'bermudan') return 'Bermudan';
+    if (cat === 'spinnaker') return 'Spinnaker';
+    return 'Staysail';
+  }
+
+  private appendRigPreviewSection(panel: HTMLElement): void {
     const prevSec = document.createElement('div');
     prevSec.className = 'section';
     prevSec.innerHTML = `<div class="section-title">Static Rig Articulation Preview</div>`;
@@ -1168,85 +1276,194 @@ export class DesignerUiController {
       ),
     );
     panel.appendChild(prevSec);
+  }
 
-    // Sails Section (Flexible 8-Archetype + Composable Staysail Builder!)
+  private appendSailsStepContent(panel: HTMLElement): void {
+    const bp = this.blueprint;
+    const triggerRig = () => this.cb.onBlueprintChanged('rig');
+    this.syncDefaultAddSailTarget();
+
+    // Static Rig Trim Preview
+    this.appendRigPreviewSection(panel);
+
+    // Sails Section — 4 non-overlapping sail families + Target Mast / Stay selector
     const sailSec = document.createElement('div');
     sailSec.className = 'section';
-    sailSec.innerHTML = `<div class="section-title">Sails (${bp.sails.length}) — Add Any Sail Type</div>`;
+    sailSec.innerHTML = `<div class="section-title">Sails (${bp.sails.length}) — Add Sail</div>`;
 
-    if (bp.masts.length > 1) {
-      const curTargetMastId = bp.masts.some((m) => m.id === this.selectedMastId)
-        ? this.selectedMastId!
-        : bp.masts[0].id;
-      sailSec.appendChild(
-        this.makeSelectRow(
-          'Target Mast',
-          bp.masts.map((m) => [m.id, m.name]),
-          curTargetMastId,
-          (val) => {
-            this.selectedMastId = val;
-            this.emitSelection();
-          },
-        ),
-      );
-    } else if (bp.masts.length === 0) {
+    const stays = bp.stays ?? [];
+    if (bp.masts.length > 0 || stays.length > 0) {
+      const targetRow = document.createElement('div');
+      targetRow.className = 'field-row';
+      targetRow.innerHTML = `<span>Mount Target</span>`;
+
+      const targetSel = document.createElement('select');
+      const curVal = this.addSailMountTarget
+        ? `${this.addSailMountTarget.kind}:${this.addSailMountTarget.id}`
+        : '';
+
+      if (bp.masts.length > 0) {
+        const ogMasts = document.createElement('optgroup');
+        ogMasts.label = 'Masts';
+        for (const m of bp.masts) {
+          const opt = document.createElement('option');
+          opt.value = `mast:${m.id}`;
+          opt.textContent = `Mast: ${m.name}`;
+          if (opt.value === curVal) opt.selected = true;
+          ogMasts.appendChild(opt);
+        }
+        targetSel.appendChild(ogMasts);
+      }
+
+      if (stays.length > 0) {
+        const ogStays = document.createElement('optgroup');
+        ogStays.label = 'Standing Stays';
+        for (const st of stays) {
+          const opt = document.createElement('option');
+          opt.value = `stay:${st.id}`;
+          opt.textContent = `Stay: ${st.name}`;
+          if (opt.value === curVal) opt.selected = true;
+          ogStays.appendChild(opt);
+        }
+        targetSel.appendChild(ogStays);
+      }
+
+      targetSel.addEventListener('change', () => {
+        const [tKind, ...rest] = targetSel.value.split(':');
+        const tId = rest.join(':');
+        if (tKind === 'mast') {
+          this.addSailMountTarget = { kind: 'mast', id: tId };
+          this.selectedMastId = tId;
+          this.selectedStayId = null;
+        } else if (tKind === 'stay') {
+          this.addSailMountTarget = { kind: 'stay', id: tId };
+          this.selectedStayId = tId;
+          this.selectedMastId = null;
+        }
+        this.emitSelection();
+        this.render();
+      });
+
+      const addStayMini = this.makeBtn('+Stay', () => {
+        bp.stays ??= [];
+        if (bp.masts.length === 0) {
+          const m = createDefaultMastForHull(bp, 0);
+          bp.masts.push(m);
+        }
+        const st = createDefaultStayForHull(bp, bp.stays.length);
+        bp.stays.push(st);
+        this.addSailMountTarget = { kind: 'stay', id: st.id };
+        this.selectedStayId = st.id;
+        this.selectedMastId = null;
+        this.emitSelection();
+        triggerRig();
+        this.render();
+      });
+      addStayMini.className = 'mini-btn';
+      addStayMini.title = 'Add a new Standing Stay and target it for stay-bent sails';
+
+      targetRow.append(targetSel, addStayMini);
+      sailSec.appendChild(targetRow);
+    } else {
       const note = document.createElement('div');
       note.className = 'subtitle';
-      note.textContent = 'No masts stepped yet — adding a sail will auto-step a Mainmast (or configure masts in Step 2).';
+      note.textContent = 'No masts or stays yet — adding a sail will auto-step a Mainmast (or configure them in Masts & Stays).';
       sailSec.appendChild(note);
     }
 
+    const isStayTarget = this.addSailMountTarget?.kind === 'stay';
+    const ensureTargetMast = () => {
+      if (this.addSailMountTarget?.kind === 'mast') {
+        const found = bp.masts.find((m) => m.id === this.addSailMountTarget!.id);
+        if (found) return found;
+      }
+      let m = bp.masts.find((x) => x.id === this.selectedMastId) ?? bp.masts[0];
+      if (!m) {
+        m = createDefaultMastForHull(bp, 0);
+        bp.masts.push(m);
+        this.selectedMastId = m.id;
+        this.addSailMountTarget = { kind: 'mast', id: m.id };
+      }
+      return m;
+    };
+
     const addGrid = document.createElement('div');
     addGrid.className = 'add-sail-grid';
-    const shortNames: Record<SailKind, string> = {
-      square: '+ Square Sail',
-      main: '+ Bermudan Main',
-      gaff: '+ Gaff / Spanker',
-      jib: '+ Jib / Staysail',
-      lateen: '+ Lateen Sail',
-      sprit: '+ Spritsail',
-      junk: '+ Chinese Junk',
-      spinnaker: '+ Spinnaker',
-    };
-    for (const kind of ALL_SAIL_KINDS) {
-      const b = this.makeBtn(shortNames[kind], () => {
-        let targetMast = bp.masts.find((m) => m.id === this.selectedMastId) ?? bp.masts[0];
-        if (!targetMast) {
-          targetMast = createDefaultMastForHull(bp, 0);
-          bp.masts.push(targetMast);
-          this.selectedMastId = targetMast.id;
-        }
-        const newSail = createDefaultSailForMast(bp, kind, targetMast, bp.sails.length);
+
+    // 7 spar & controllable-running-rigging sail categories:
+    // Bermudan & Staysail mount to either a Mast or a Standing Stay; the other 5 mount to a Mast.
+    const sailCategoryDefs: Array<{
+      cat: SailUiCategory;
+      label: string;
+      stayLabel?: string;
+      supportsStay: boolean;
+      tip: string;
+    }> = [
+      {
+        cat: 'bermudan',
+        label: '+ Bermudan',
+        stayLabel: '+ Bermudan (Stay)',
+        supportsStay: true,
+        tip: 'Triangular sail bent to a mast or stay with a fitted boom, controllable sheet & kicker',
+      },
+      {
+        cat: 'staysail',
+        label: '+ Staysail',
+        stayLabel: '+ Staysail (Stay)',
+        supportsStay: true,
+        tip: 'Sparless triangular or quadrangular sail bent to a stay or mast (sheet + optional peak halyard)',
+      },
+      {
+        cat: 'gaff',
+        label: '+ Gaff',
+        supportsStay: false,
+        tip: '4-sided mast sail with gaff or sprit upper spar and boom, controllable mainsheet',
+      },
+      {
+        cat: 'square',
+        label: '+ Square',
+        supportsStay: false,
+        tip: 'Sail bent to a single horizontal upper yard perpendicular to mast & centerline, controllable braces',
+      },
+      {
+        cat: 'lateen',
+        label: '+ Lateen',
+        supportsStay: false,
+        tip: 'Triangular sail bent to a canted pivoting diagonal yard attached partway along mast, controllable mainsheet',
+      },
+      {
+        cat: 'junk',
+        label: '+ Junk',
+        supportsStay: false,
+        tip: '4-sided battened lug with head & foot spars extending ahead of mast, controllable mainsheet',
+      },
+      {
+        cat: 'spinnaker',
+        label: '+ Spinnaker',
+        supportsStay: false,
+        tip: 'Free-flying triangular sail with no bent edges (head halyard to mast, tack & clew sheets)',
+      },
+    ];
+
+    for (const def of sailCategoryDefs) {
+      const disabled = isStayTarget && !def.supportsStay;
+      const btnText = isStayTarget && def.stayLabel ? def.stayLabel : def.label;
+      const b = this.makeBtn(btnText, () => {
+        const targetMast = ensureTargetMast();
+        const targetStay =
+          isStayTarget && def.supportsStay
+            ? (bp.stays ?? []).find((st) => st.id === this.addSailMountTarget!.id)
+            : undefined;
+        const newSail = createSailForCategory(bp, def.cat, targetMast, bp.sails.length, targetStay?.id);
         bp.sails.push(newSail);
         this.selectedSailId = newSail.id;
+        if (targetStay) this.selectedStayId = targetStay.id;
         this.emitSelection();
         triggerRig();
         this.render();
       });
-      b.title = SAIL_KIND_LABELS[kind];
-      addGrid.appendChild(b);
-    }
-    for (const [presetKind, label, tip] of [
-      ['boomed_staysail', '+ Boomed Staysail', 'Inter-mast staysail on stay with fitted lower boom (Sail A)'],
-      ['fisherman_staysail', '+ Fisherman Sail', 'Sparless 4-sided schooner staysail with flying peak halyard (Sail C)'],
-      ['topmast_staysail', '+ Topmast Staysail', 'High-clew / inverted staysail sheeted to aft mast block (Sail B)'],
-    ] as Array<[ComposableSailPresetKind, string, string]>) {
-      const b = this.makeBtn(label, () => {
-        let targetMast = bp.masts.find((m) => m.id === this.selectedMastId) ?? bp.masts[0];
-        if (!targetMast) {
-          targetMast = createDefaultMastForHull(bp, 0);
-          bp.masts.push(targetMast);
-          this.selectedMastId = targetMast.id;
-        }
-        const newSail = createComposableSailPreset(bp, presetKind, targetMast, bp.sails.length);
-        bp.sails.push(newSail);
-        this.selectedSailId = newSail.id;
-        this.selectedStayId = newSail.stayId ?? this.selectedStayId;
-        this.emitSelection();
-        triggerRig();
-        this.render();
-      });
-      b.title = tip;
+      b.disabled = disabled;
+      b.title = disabled ? 'Select a Mast in Mount Target to add this sail' : def.tip;
       addGrid.appendChild(b);
     }
     sailSec.appendChild(addGrid);
@@ -1254,14 +1471,12 @@ export class DesignerUiController {
     const sailList = document.createElement('div');
     sailList.className = 'item-list';
     for (const s of bp.sails) {
-      const mName = bp.masts.find((m) => m.id === s.mastId)?.name ?? 'Mast';
-      const gName = bp.trimGroups.find((g) => g.id === s.trimGroupId)?.name ?? s.trimGroupId;
       const card = document.createElement('div');
       card.className = `item-card ${s.id === this.selectedSailId ? 'selected' : ''}`;
       card.innerHTML = `
         <div class="item-meta">
           <div class="item-title">${s.name}</div>
-          <div class="item-sub">${s.kind.toUpperCase()} · ${mName} · [${gName}]</div>
+          <div class="item-sub">${this.describeSailSummary(s)}</div>
         </div>
       `;
       const acts = document.createElement('div');
@@ -1310,16 +1525,6 @@ export class DesignerUiController {
       sailSec.appendChild(this.buildSailEditorBox(selSail, triggerRig));
     }
     panel.appendChild(sailSec);
-
-    // Next-Step CTA -> Step 4: Trim & Mass
-    const nextBtn = document.createElement('button');
-    nextBtn.className = 'next-step-btn';
-    nextBtn.textContent = 'Continue to Step 4: Trim & Mass →';
-    nextBtn.addEventListener('click', () => {
-      this.step = 'trimMass';
-      this.render();
-    });
-    panel.appendChild(nextBtn);
   }
 
   private buildStayEditorBox(st: StayBlueprint, triggerRig: () => void): HTMLElement {
@@ -1397,9 +1602,10 @@ export class DesignerUiController {
 
   private buildSailEditorBox(s: CustomSailBlueprint, triggerRig: () => void): HTMLElement {
     const bp = this.blueprint;
+    const cat = resolveSailUiCategory(s);
     const box = document.createElement('div');
     box.className = 'editor-box';
-    box.innerHTML = `<div class="editor-header"><span>Edit Sail (${SAIL_KIND_LABELS[s.kind]})</span></div>`;
+    box.innerHTML = `<div class="editor-header"><span>Edit Sail (${this.describeSailEditorKind(s)})</span></div>`;
 
     const nameRow = document.createElement('div');
     nameRow.className = 'field-row';
@@ -1414,89 +1620,31 @@ export class DesignerUiController {
     nameRow.appendChild(nameInp);
     box.appendChild(nameRow);
 
-    // Mounted Mast selector
-    box.appendChild(
-      this.makeSelectRow(
-        'Mount Mast',
-        bp.masts.map((m) => [m.id, m.name]),
-        s.mastId,
-        (val) => {
-          s.mastId = val;
-          triggerRig();
-          this.render();
-        },
-      ),
-    );
-
-    // Assigned Trim Group selector (filtered to compatible brace vs sheet groups!)
-    const reqKind: TrimControlKind = s.kind === 'square' ? 'brace' : 'sheet';
-    const compatGroups = bp.trimGroups.filter((g) => g.controlKind === reqKind);
-    const groupRow = document.createElement('div');
-    groupRow.className = 'field-row';
-    groupRow.innerHTML = `<span>Trim Channel</span>`;
-    const gSel = document.createElement('select');
-    for (const g of compatGroups) {
-      const opt = document.createElement('option');
-      opt.value = g.id;
-      opt.textContent = g.name;
-      if (g.id === s.trimGroupId) opt.selected = true;
-      gSel.appendChild(opt);
-    }
-    gSel.addEventListener('change', () => {
-      s.trimGroupId = gSel.value;
-      triggerRig();
-    });
-    const newGrpBtn = this.makeBtn('+New', () => {
-      const gId = `grp_${Date.now().toString(36)}`;
-      const label = reqKind === 'brace' ? `Yards Group ${bp.trimGroups.length + 1}` : `Sheet Group ${bp.trimGroups.length + 1}`;
-      bp.trimGroups.push({ id: gId, name: label, controlKind: reqKind });
-      s.trimGroupId = gId;
-      triggerRig();
-      this.render();
-    });
-    newGrpBtn.className = 'mini-btn';
-    groupRow.append(gSel, newGrpBtn);
-    box.appendChild(groupRow);
-
     const maxSpan = Math.max(16, bp.hull.length * 0.9);
 
-    if (s.kind === 'square') {
-      box.append(
-        this.makeSlider('Foot Height (% Mast)', 0.08, 0.80, 0.02, s.zFootFrac, (v) => { s.zFootFrac = v; if (s.zHeadFrac < v + 0.12) s.zHeadFrac = Math.min(0.98, v + 0.12); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-        this.makeSlider('Upper Yard Height (% Mast)', 0.22, 0.98, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = Math.max(s.zFootFrac + 0.12, v); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-        this.makeSlider('Lower Foot Width', 2.0, maxSpan, 0.2, s.footLength, (v) => { s.footLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
-        this.makeSlider('Upper Yard Width', 2.0, maxSpan, 0.2, s.headLength, (v) => { s.headLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
-      );
-    } else if (s.kind === 'lateen') {
-      box.append(
-        this.makeSlider('Halyard Height (% Mast)', 0.42, 0.94, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-        this.makeSlider('Diagonal Yard Length', 3.0, Math.max(24, bp.hull.length * 1.4), 0.5, s.footLength, (v) => { s.footLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
-        this.makeSlider('Yard Tilt Angle', 22, 58, 1, s.peakAngleDeg, (v) => { s.peakAngleDeg = v; triggerRig(); }, (v) => `${v.toFixed(0)}°`),
-        this.makeSlider('Forward Yard Balance', 0.25, 0.52, 0.02, s.balanceFrac, (v) => { s.balanceFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-      );
-    } else if (s.kind === 'junk') {
-      box.append(
-        this.makeSlider('Foot Height (% Mast)', 0.06, 0.40, 0.02, s.zFootFrac, (v) => { s.zFootFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-        this.makeSlider('Yard Height (% Mast)', 0.45, 0.96, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = Math.max(s.zFootFrac + 0.2, v); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-        this.makeSlider('Foot Chord Length', 2.0, maxSpan, 0.2, s.footLength, (v) => { s.footLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
-        this.makeSlider('Upper Yard Length', 1.5, maxSpan, 0.2, s.headLength, (v) => { s.headLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
-        this.makeSlider('Forward Balance (% Ahead of Mast)', 0.14, 0.40, 0.02, s.balanceFrac, (v) => { s.balanceFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-        this.makeSlider('Upper Yard Tilt', 0, 30, 1, s.peakAngleDeg, (v) => { s.peakAngleDeg = v; triggerRig(); }, (v) => `${v.toFixed(0)}°`),
-      );
-    } else {
-      // Unified Composable Fore-and-Aft Sail Editor (Option 3: main, gaff, jib, sprit, spinnaker)
-      const luffMount = resolveSailLuffMount(s);
-      const sailCut = resolveSailCut(s);
-      const headSpar = resolveSailHeadSpar(s);
-      const clewLead = resolveSailClewLead(s);
-
+    const appendMastSelect = (label: string) => {
+      if (bp.masts.length === 0) return;
       box.appendChild(
-        this.makeSelectRow<SailLuffMount>(
+        this.makeSelectRow(
+          label,
+          bp.masts.map((m) => [m.id, m.name]),
+          s.mastId,
+          (val) => {
+            s.mastId = val;
+            triggerRig();
+            this.render();
+          },
+        ),
+      );
+    };
+
+    const appendStayOrMastLuffControls = (luffMount: 'mast' | 'stay') => {
+      box.appendChild(
+        this.makeSelectRow<'mast' | 'stay'>(
           'Luff Mount',
           [
             ['mast', 'Mast (Bent to Mast)'],
             ['stay', 'Standing Stay (Hank-On)'],
-            ['flying', 'Flying (Tack & Head Only)'],
           ],
           luffMount,
           (val) => {
@@ -1511,8 +1659,8 @@ export class DesignerUiController {
               if (!s.stayId || !bp.stays.some((st) => st.id === s.stayId)) {
                 s.stayId = bp.stays[0].id;
               }
-            } else if (val === 'flying') {
-              s.stayId = undefined;
+              const chosenStay = bp.stays.find((st) => st.id === s.stayId);
+              if (chosenStay) s.mastId = resolveStayMastId(bp, chosenStay, s.mastId);
             }
             triggerRig();
             this.render();
@@ -1521,11 +1669,12 @@ export class DesignerUiController {
       );
 
       if (luffMount === 'mast') {
+        appendMastSelect('Mount Mast');
         box.append(
           this.makeSlider('Tack Height (% Mast)', 0.04, 0.80, 0.02, s.zFootFrac, (v) => { s.zFootFrac = v; if (s.zHeadFrac < v + 0.14) s.zHeadFrac = Math.min(0.98, v + 0.14); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-          this.makeSlider('Head / Throat (% Mast)', 0.24, 0.98, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = Math.max(s.zFootFrac + 0.14, v); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+          this.makeSlider('Head Height (% Mast)', 0.24, 0.98, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = Math.max(s.zFootFrac + 0.14, v); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
         );
-      } else if (luffMount === 'stay') {
+      } else {
         const stayList = bp.stays ?? [];
         if (stayList.length > 0) {
           const hasValidStay = !!s.stayId && stayList.some((st) => st.id === s.stayId);
@@ -1536,6 +1685,10 @@ export class DesignerUiController {
             this.makeSelectRow('Standing Stay', stayOpts, hasValidStay ? s.stayId! : '', (val) => {
               if (!val) return;
               s.stayId = val;
+              const chosen = stayList.find((st) => st.id === val);
+              if (chosen) s.mastId = resolveStayMastId(bp, chosen, s.mastId);
+              this.selectedStayId = val;
+              this.emitSelection();
               triggerRig();
               this.render();
             }),
@@ -1555,6 +1708,7 @@ export class DesignerUiController {
             const st = createDefaultStayForHull(bp, bp.stays.length);
             bp.stays.push(st);
             s.stayId = st.id;
+            s.mastId = resolveStayMastId(bp, st, s.mastId);
             this.selectedStayId = st.id;
             this.emitSelection();
             triggerRig();
@@ -1563,65 +1717,102 @@ export class DesignerUiController {
           noStayRow.appendChild(addStayBtn);
           box.appendChild(noStayRow);
         }
-      } else {
-        // Flying luff (tack & head pinned only, e.g. Spinnaker / Gennaker)
-        const tackOpts: Array<[SailTackTarget, string]> = [
-          ['bow', 'Bow Stem'],
-          ...(bp.bowsprit.enabled
-            ? ([
-                ['bowspritTip', 'Bowsprit Tip'],
-                ['bowspritMid', 'Bowsprit Midpoint'],
-              ] as Array<[SailTackTarget, string]>)
-            : []),
-          ...(bp.masts.length > 1 ? ([['mast', 'Forward Mast (Staysail)']] as Array<[SailTackTarget, string]>) : []),
-        ];
-        box.appendChild(
-          this.makeSelectRow<SailTackTarget>('Tack Attachment', tackOpts, s.tackTarget, (val) => {
-            s.tackTarget = val;
-            if (val === 'mast' && !s.tackMastId) {
-              s.tackMastId = bp.masts.find((m) => m.id !== s.mastId)?.id;
-            }
+      }
+    };
+
+    if (cat === 'square') {
+      appendMastSelect('Mount Mast');
+      box.append(
+        this.makeSlider('Foot Height (% Mast)', 0.08, 0.80, 0.02, s.zFootFrac, (v) => { s.zFootFrac = v; if (s.zHeadFrac < v + 0.12) s.zHeadFrac = Math.min(0.98, v + 0.12); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+        this.makeSlider('Upper Yard Height (% Mast)', 0.22, 0.98, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = Math.max(s.zFootFrac + 0.12, v); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+        this.makeSlider('Lower Foot Width', 2.0, maxSpan, 0.2, s.footLength, (v) => { s.footLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
+        this.makeSlider('Upper Yard Width', 2.0, maxSpan, 0.2, s.headLength, (v) => { s.headLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
+      );
+    } else if (cat === 'gaff') {
+      const headSpar: 'gaff' | 'sprit' = resolveSailHeadSpar(s) === 'sprit' ? 'sprit' : 'gaff';
+      appendMastSelect('Mount Mast');
+      box.append(
+        this.makeSelectRow<'gaff' | 'sprit'>(
+          'Upper Spar',
+          [
+            ['gaff', 'Gaff Spar (Head Bent to Spar)'],
+            ['sprit', 'Sprit Spar (Peak Only, Snotter)'],
+          ],
+          headSpar,
+          (val) => {
+            s.headSpar = val;
+            s.sailCut = 'quad';
+            s.luffMount = 'mast';
             triggerRig();
             this.render();
-          }),
-        );
-        if (s.tackTarget === 'mast') {
-          const otherMasts = bp.masts.filter((m) => m.id !== s.mastId);
-          if (otherMasts.length > 0) {
-            box.appendChild(
-              this.makeSelectRow(
-                'Tack Mast',
-                otherMasts.map((m) => [m.id, m.name]),
-                s.tackMastId ?? otherMasts[0].id,
-                (val) => {
-                  s.tackMastId = val;
-                  triggerRig();
-                },
-              ),
-            );
-            box.appendChild(
-              this.makeSlider('Tack Height on Mast', 0.05, 0.65, 0.02, s.tackHeightFrac, (v) => { s.tackHeightFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-            );
-          }
-        }
-        box.appendChild(
-          this.makeSlider('Head Height (% Mast)', 0.35, 0.98, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-        );
-      }
+          },
+        ),
+        this.makeSlider('Tack Height (% Mast)', 0.04, 0.72, 0.02, s.zFootFrac, (v) => { s.zFootFrac = v; if (s.zHeadFrac < v + 0.14) s.zHeadFrac = Math.min(0.95, v + 0.14); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+        this.makeSlider('Throat Height (% Mast)', 0.24, 0.95, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = Math.max(s.zFootFrac + 0.14, v); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+        this.makeSlider(s.hasBoom ? 'Boom / Foot Length' : 'Foot Length', 1.2, maxSpan, 0.2, s.footLength, (v) => { s.footLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
+        this.makeSlider(headSpar === 'gaff' ? 'Gaff Spar Length' : 'Head / Peak Length', 1.0, maxSpan * 0.9, 0.2, Math.max(1.0, s.headLength), (v) => { s.headLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
+        this.makeSlider('Peak Rise Angle', 10, 58, 1, Math.max(10, s.peakAngleDeg), (v) => { s.peakAngleDeg = v; triggerRig(); }, (v) => `${v.toFixed(0)}°`),
+        this.makeCheckbox('Fitted Lower Boom', s.hasBoom, (checked) => {
+          s.hasBoom = checked;
+          s.clewLead = 'traveler';
+          triggerRig();
+          this.render();
+        }),
+      );
+    } else if (cat === 'junk') {
+      appendMastSelect('Mount Mast');
+      box.append(
+        this.makeSlider('Foot Height (% Mast)', 0.06, 0.40, 0.02, s.zFootFrac, (v) => { s.zFootFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+        this.makeSlider('Yard Height (% Mast)', 0.45, 0.96, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = Math.max(s.zFootFrac + 0.2, v); triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+        this.makeSlider('Foot Chord Length', 2.0, maxSpan, 0.2, s.footLength, (v) => { s.footLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
+        this.makeSlider('Upper Yard Length', 1.5, maxSpan, 0.2, s.headLength, (v) => { s.headLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
+        this.makeSlider('Forward Balance (% Ahead of Mast)', 0.14, 0.40, 0.02, s.balanceFrac, (v) => { s.balanceFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+        this.makeSlider('Upper Yard Tilt', 0, 30, 1, s.peakAngleDeg, (v) => { s.peakAngleDeg = v; triggerRig(); }, (v) => `${v.toFixed(0)}°`),
+      );
+    } else if (cat === 'lateen') {
+      appendMastSelect('Mount Mast');
+      box.append(
+        this.makeSlider('Halyard Height (% Mast)', 0.42, 0.94, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+        this.makeSlider('Diagonal Yard Length', 3.0, Math.max(24, bp.hull.length * 1.4), 0.5, s.footLength, (v) => { s.footLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
+        this.makeSlider('Yard Tilt Angle', 22, 58, 1, s.peakAngleDeg, (v) => { s.peakAngleDeg = v; triggerRig(); }, (v) => `${v.toFixed(0)}°`),
+        this.makeSlider('Forward Yard Balance', 0.25, 0.52, 0.02, s.balanceFrac, (v) => { s.balanceFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+      );
+    } else if (cat === 'bermudan') {
+      const luffMount: 'mast' | 'stay' = resolveSailLuffMount(s) === 'stay' ? 'stay' : 'mast';
+      appendStayOrMastLuffControls(luffMount);
+      box.appendChild(
+        this.makeSlider('Boom / Foot Length', 1.2, maxSpan, 0.2, s.footLength, (v) => { s.footLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
+      );
+    } else if (cat === 'staysail') {
+      const luffMount: 'mast' | 'stay' = resolveSailLuffMount(s) === 'mast' ? 'mast' : 'stay';
+      const sailCut = resolveSailCut(s);
+      const clewLead = resolveSailClewLead(s);
+      appendStayOrMastLuffControls(luffMount);
 
       box.appendChild(
         this.makeSelectRow<SailCut>(
-          'Sail Cut',
+          'Sail Shape',
           [
             ['triangle', 'Standard Triangle'],
             ['highClew', 'High-Clew / Inverted Triangle'],
-            ['quad', '4-Sided Quad (Gaff / Fisherman)'],
+            ['quad', 'Quadrangular (Peak Halyard)'],
           ],
           sailCut,
           (val) => {
             s.sailCut = val;
-            if (val === 'quad' && !s.headSpar) s.headSpar = s.kind === 'gaff' ? 'gaff' : s.kind === 'sprit' ? 'sprit' : 'none';
-            if (val === 'highClew' && !s.clewLead && bp.masts.length > 1) {
+            s.headSpar = 'none';
+            s.hasBoom = false;
+            if (val === 'quad') {
+              if (s.headLength < 1.2) {
+                s.headLength = Math.max(1.5, Math.round(s.footLength * 0.85 * 2) / 2);
+              }
+              if (s.peakAngleDeg < 8) s.peakAngleDeg = 24;
+              if (!s.peakMastId && bp.masts.length > 0) {
+                s.peakMastId = bp.masts.find((m) => m.id !== s.mastId)?.id ?? s.mastId;
+                s.peakHeightFrac = 0.96;
+              }
+            }
+            if (val === 'highClew' && bp.masts.length > 1 && s.clewLead !== 'mastBlock') {
               s.clewLead = 'mastBlock';
               s.clewMastId = bp.masts.find((m) => m.id !== s.mastId)?.id;
               s.clewMastHeightFrac = 0.76;
@@ -1641,34 +1832,12 @@ export class DesignerUiController {
           this.makeSlider('Clew Height (% Luff)', 0.15, 1.10, 0.02, s.clewHeightFrac ?? 0.72, (v) => { s.clewHeightFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
         );
       } else if (sailCut === 'quad') {
+        const aftDefault = bp.masts.find((m) => m.id !== s.mastId)?.id ?? s.mastId;
         box.append(
-          this.makeSlider(headSpar === 'gaff' ? 'Gaff Spar Length' : 'Head / Peak Length', 1.0, maxSpan * 0.9, 0.2, s.headLength, (v) => { s.headLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
-          this.makeSlider('Peak Rise Angle', 8, 58, 1, s.peakAngleDeg, (v) => { s.peakAngleDeg = v; triggerRig(); }, (v) => `${v.toFixed(0)}°`),
-          this.makeSelectRow<SailHeadSpar>(
-            'Upper Spar / Peak',
-            [
-              ['none', 'None (Flying Peak Halyard)'],
-              ['gaff', 'Rigid Gaff Spar'],
-              ['sprit', 'Rigid Diagonal Sprit'],
-            ],
-            headSpar,
-            (val) => {
-              s.headSpar = val;
-              triggerRig();
-              this.render();
-            },
-          ),
+          this.makeSlider('Head / Peak Length', 1.0, maxSpan * 0.9, 0.2, Math.max(1.0, s.headLength), (v) => { s.headLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
+          this.makeSlider('Peak Rise Angle', 8, 58, 1, Math.max(8, s.peakAngleDeg), (v) => { s.peakAngleDeg = v; triggerRig(); }, (v) => `${v.toFixed(0)}°`),
         );
-        if (headSpar === 'none' && bp.masts.length > 0) {
-          const aftDefault = bp.masts.find((m) => m.id !== s.mastId)?.id ?? s.mastId;
-          const sheetGroups = bp.trimGroups.filter((g) => g.controlKind === 'sheet');
-          const peakChOpts: Array<[string, string]> = [
-            ['', 'Same as Clew Sheet'],
-            ...sheetGroups.map((g): [string, string] => [g.id, g.name]),
-            ['__new__', '+ Create New Channel'],
-          ];
-          const curPeakCh =
-            s.peakTrimGroupId && sheetGroups.some((g) => g.id === s.peakTrimGroupId) ? s.peakTrimGroupId : '';
+        if (bp.masts.length > 0) {
           box.append(
             this.makeSelectRow(
               'Peak Halyard Mast',
@@ -1680,42 +1849,16 @@ export class DesignerUiController {
               },
             ),
             this.makeSlider('Peak Halyard Height (%)', 0.35, 0.99, 0.01, s.peakHeightFrac ?? 0.96, (v) => { s.peakHeightFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
-            this.makeSelectRow('Peak Halyard Channel', peakChOpts, curPeakCh, (val) => {
-              if (val === '__new__') {
-                const newId = `halyard_${Date.now().toString(36)}`;
-                bp.trimGroups.push({
-                  id: newId,
-                  name: `${s.name} Peak Halyard`,
-                  controlKind: 'sheet',
-                });
-                s.peakTrimGroupId = newId;
-              } else {
-                s.peakTrimGroupId = val || undefined;
-              }
-              triggerRig();
-              this.render();
-            }),
           );
         }
       }
 
       box.appendChild(
-        this.makeCheckbox('Fitted Lower Boom', s.hasBoom, (checked) => {
-          s.hasBoom = checked;
-          if (checked && s.clewLead === 'deckFairleads') {
-            s.clewLead = 'traveler';
-          }
-          triggerRig();
-          this.render();
-        }),
-      );
-
-      box.appendChild(
         this.makeSelectRow<SailClewLead>(
           'Clew Sheet Lead',
           [
-            ['traveler', 'Centerline Deck Traveler'],
             ['deckFairleads', 'Dual Deck Fairleads'],
+            ['traveler', 'Centerline Deck Traveler'],
             ...(bp.masts.length > 0 ? ([['mastBlock', 'Elevated Mast Block']] as Array<[SailClewLead, string]>) : []),
           ],
           clewLead,
@@ -1749,13 +1892,60 @@ export class DesignerUiController {
           this.makeSlider('Block Height on Mast (%)', 0.10, 0.96, 0.02, s.clewMastHeightFrac ?? 0.52, (v) => { s.clewMastHeightFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
         );
       }
+    } else {
+      // 'spinnaker': free-flying triangular sail (head halyard to mast, tack & clew to sheets)
+      appendMastSelect('Head Halyard Mast');
+      box.appendChild(
+        this.makeSlider('Head Height (% Mast)', 0.35, 0.98, 0.02, s.zHeadFrac, (v) => { s.zHeadFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+      );
+      const tackOpts: Array<[SailTackTarget, string]> = [
+        ['bow', 'Bow Stem'],
+        ...(bp.bowsprit.enabled
+          ? ([
+              ['bowspritTip', 'Bowsprit Tip'],
+              ['bowspritMid', 'Bowsprit Midpoint'],
+            ] as Array<[SailTackTarget, string]>)
+          : []),
+        ...(bp.masts.length > 1 ? ([['mast', 'Forward Mast']] as Array<[SailTackTarget, string]>) : []),
+      ];
+      box.appendChild(
+        this.makeSelectRow<SailTackTarget>('Tack Sheet Lead', tackOpts, s.tackTarget, (val) => {
+          s.tackTarget = val;
+          if (val === 'mast' && !s.tackMastId) {
+            s.tackMastId = bp.masts.find((m) => m.id !== s.mastId)?.id;
+          }
+          triggerRig();
+          this.render();
+        }),
+      );
+      if (s.tackTarget === 'mast') {
+        const otherMasts = bp.masts.filter((m) => m.id !== s.mastId);
+        if (otherMasts.length > 0) {
+          box.append(
+            this.makeSelectRow(
+              'Tack Mast',
+              otherMasts.map((m) => [m.id, m.name]),
+              s.tackMastId ?? otherMasts[0].id,
+              (val) => {
+                s.tackMastId = val;
+                triggerRig();
+              },
+            ),
+            this.makeSlider('Tack Height on Mast', 0.05, 0.65, 0.02, s.tackHeightFrac, (v) => { s.tackHeightFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+          );
+        }
+      }
+      box.append(
+        this.makeSlider('Foot / Clew Reach', 1.5, maxSpan, 0.2, s.footLength, (v) => { s.footLength = v; triggerRig(); }, (v) => `${v.toFixed(1)} m`),
+        this.makeSlider('Sheet Fairlead Spread', 0.40, 0.94, 0.02, s.fairleadSpreadFrac, (v) => { s.fairleadSpreadFrac = v; triggerRig(); }, (v) => `${Math.round(v * 100)}%`),
+      );
     }
 
     // Shared Cloth & Aerodynamic Cut Parameters
     box.append(
       this.makeSlider('Broadseam Camber', 0.05, 0.25, 0.005, s.camberRatio, (v) => { s.camberRatio = v; triggerRig(); }, (v) => `${(v * 100).toFixed(1)}%`),
     );
-    if (s.kind !== 'square' && s.kind !== 'spinnaker') {
+    if (cat !== 'square' && cat !== 'spinnaker') {
       box.appendChild(
         this.makeSlider('Upper Twist', 0, 18, 1, s.twistDeg, (v) => { s.twistDeg = v; triggerRig(); }, (v) => `${v.toFixed(0)}°`),
       );
@@ -1763,23 +1953,91 @@ export class DesignerUiController {
     box.appendChild(
       this.makeSlider('Cloth Weight (Flax↔Dacron)', 0.24, 0.78, 0.02, s.arealDensityKgM2, (v) => { s.arealDensityKgM2 = v; triggerRig(); }, (v) => `${v.toFixed(2)} kg/m²`),
     );
-    if (s.kind !== 'square' && s.kind !== 'spinnaker' && s.kind !== 'jib') {
+    if (cat !== 'square' && cat !== 'spinnaker') {
       box.appendChild(
-        this.makeSlider('Full-Length Battens', s.kind === 'junk' ? 3 : 0, 6, 1, s.battenCount, (v) => { s.battenCount = v; triggerRig(); }, (v) => (v === 0 ? 'None' : `${v} battens`)),
+        this.makeSlider('Full-Length Battens', cat === 'junk' ? 3 : 0, 6, 1, s.battenCount, (v) => { s.battenCount = v; triggerRig(); }, (v) => (v === 0 ? 'None' : `${v} battens`)),
       );
     }
 
     return box;
   }
 
-  private appendTrimMassStepContent(panel: HTMLElement): void {
-    const bp = this.blueprint;
-    const triggerMass = () => this.cb.onBlueprintChanged('mass');
+  private attachDragReorder(
+    el: HTMLElement,
+    index: number,
+    dragState: { fromIdx: number | null },
+    onReorder: (fromIdx: number, targetIdx: number, placeAfter: boolean) => void,
+  ): void {
+    el.draggable = true;
+    el.classList.add('draggable-item');
 
-    // 1. Named Trim Channels (A18)
+    el.addEventListener('pointerdown', (e) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLSelectElement ||
+        e.target instanceof HTMLButtonElement
+      ) {
+        el.draggable = false;
+        window.addEventListener(
+          'pointerup',
+          () => {
+            el.draggable = true;
+          },
+          { once: true },
+        );
+      } else {
+        el.draggable = true;
+      }
+    });
+
+    el.addEventListener('dragstart', (e) => {
+      dragState.fromIdx = index;
+      el.classList.add('dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', String(index));
+      }
+    });
+
+    el.addEventListener('dragover', (e) => {
+      if (dragState.fromIdx === null) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      const rect = el.getBoundingClientRect();
+      const placeAfter = e.clientY > rect.top + rect.height * 0.5;
+      el.classList.toggle('drag-over-top', !placeAfter);
+      el.classList.toggle('drag-over-bottom', placeAfter);
+    });
+
+    el.addEventListener('dragleave', () => {
+      el.classList.remove('drag-over-top', 'drag-over-bottom');
+    });
+
+    el.addEventListener('drop', (e) => {
+      if (dragState.fromIdx === null) return;
+      e.preventDefault();
+      const fromIdx = dragState.fromIdx;
+      const rect = el.getBoundingClientRect();
+      const placeAfter = e.clientY > rect.top + rect.height * 0.5;
+      dragState.fromIdx = null;
+      el.classList.remove('drag-over-top', 'drag-over-bottom');
+      onReorder(fromIdx, index, placeAfter);
+    });
+
+    el.addEventListener('dragend', () => {
+      dragState.fromIdx = null;
+      el.classList.remove('dragging', 'drag-over-top', 'drag-over-bottom');
+    });
+  }
+
+  private appendRunningRiggingStepContent(panel: HTMLElement): void {
+    const bp = this.blueprint;
+    const triggerRig = () => this.cb.onBlueprintChanged('rig');
+
+    // 1. Named Trim Channels (Brace & Sheet control groups — drag to reorder Sea Trials channels!)
     const tgSec = document.createElement('div');
     tgSec.className = 'section';
-    tgSec.innerHTML = `<div class="section-title">Sail Trim Control Channels (A18)</div>`;
+    tgSec.innerHTML = `<div class="section-title">Sail Trim Control Channels (${bp.trimGroups.length})</div>`;
     const tgBtnRow = document.createElement('div');
     tgBtnRow.className = 'btn-row';
     tgBtnRow.append(
@@ -1804,14 +2062,21 @@ export class DesignerUiController {
 
     const tgList = document.createElement('div');
     tgList.className = 'item-list';
-    for (const g of bp.trimGroups) {
+    const tgDragState: { fromIdx: number | null } = { fromIdx: null };
+    for (let gIdx = 0; gIdx < bp.trimGroups.length; gIdx++) {
+      const g = bp.trimGroups[gIdx];
       const count = bp.sails.filter((s) => s.trimGroupId === g.id || s.peakTrimGroupId === g.id).length;
       const row = document.createElement('div');
       row.className = 'item-card';
+      row.title = 'Drag to reorder control channels in Sea Trials';
+      const grip = document.createElement('span');
+      grip.className = 'drag-handle';
+      grip.textContent = '⋮⋮';
       const inp = document.createElement('input');
       inp.type = 'text';
       inp.value = g.name;
       inp.style.flex = '1';
+      inp.style.minWidth = '0';
       inp.style.background = 'transparent';
       inp.style.border = 'none';
       inp.style.color = '#f1f5f9';
@@ -1819,11 +2084,12 @@ export class DesignerUiController {
       inp.style.fontWeight = '600';
       inp.addEventListener('change', () => {
         g.name = inp.value.trim() || g.id;
+        this.render();
       });
       const badge = document.createElement('span');
       badge.className = 'item-sub';
-      badge.textContent = `${g.controlKind === 'brace' ? 'Brace' : 'Sheet'} · ${count} sail(s)`;
-      row.append(inp, badge);
+      badge.textContent = `${g.controlKind === 'brace' ? 'Brace' : 'Sheet'} · ${count} sail${count === 1 ? '' : 's'}`;
+      row.append(grip, inp, badge);
       if (count === 0 && bp.trimGroups.length > 1) {
         const del = this.makeBtn('×', () => {
           bp.trimGroups = bp.trimGroups.filter((x) => x.id !== g.id);
@@ -1832,97 +2098,247 @@ export class DesignerUiController {
         del.className = 'mini-btn danger';
         row.appendChild(del);
       }
+      this.attachDragReorder(row, gIdx, tgDragState, (fromIdx, targetIdx, placeAfter) => {
+        bp.trimGroups = reorderListItem(bp.trimGroups, fromIdx, targetIdx, placeAfter);
+        this.render();
+      });
       tgList.appendChild(row);
     }
     tgSec.appendChild(tgList);
     panel.appendChild(tgSec);
 
-    // 2. Keel Ballast (A19 — Hull Material now lives in Step 1: Hull & Keel)
-    const matSec = document.createElement('div');
-    matSec.className = 'section';
-    matSec.innerHTML = `<div class="section-title">Keel Ballast (Auto-Derived Mass)</div>`;
+    // 2. Sail Control Channel Assignments (drag to reorder both this list & Sea Trials channel order!)
+    const assignSec = document.createElement('div');
+    assignSec.className = 'section';
+    assignSec.innerHTML = `<div class="section-title">Sail Control Channel Assignments (${bp.sails.length})</div>`;
 
-    matSec.appendChild(
-      this.makeCheckbox('Auto-Balance Ballast to Design Waterline', bp.mass.autoBallast, (checked) => {
-        bp.mass.autoBallast = checked;
-        triggerMass();
-        this.render();
-      }),
-    );
+    if (bp.sails.length === 0) {
+      const note = document.createElement('div');
+      note.className = 'subtitle';
+      note.textContent = 'No sails fitted yet — add sails in the Sails tab to assign running rigging control channels.';
+      assignSec.appendChild(note);
+    } else {
+      const dragHint = document.createElement('div');
+      dragHint.className = 'subtitle';
+      dragHint.textContent = 'Drag cards to reorder sails and control channels in Sea Trials.';
+      assignSec.appendChild(dragHint);
 
-    if (!bp.mass.autoBallast) {
-      const maxBallast = Math.max(15000, Math.round(bp.hull.length * bp.hull.beam * bp.hull.draft * 700));
-      matSec.appendChild(
-        this.makeSlider(
-          'Ballast Mass',
-          0,
-          maxBallast,
-          Math.max(50, Math.round(maxBallast / 120)),
-          bp.mass.ballastKg,
-          (v) => { bp.mass.ballastKg = v; triggerMass(); },
-          (v) => `${(v / 1000).toFixed(2)} t`,
-        ),
-      );
+      const assignList = document.createElement('div');
+      assignList.className = 'mass-list';
+      const sailDragState: { fromIdx: number | null } = { fromIdx: null };
+
+      for (let sIdx = 0; sIdx < bp.sails.length; sIdx++) {
+        const s = bp.sails[sIdx];
+        const card = document.createElement('div');
+        card.className = `channel-assign-card ${s.id === this.selectedSailId ? 'selected' : ''}`;
+        card.title = 'Drag to reorder this sail and its control channel in Sea Trials';
+        card.innerHTML = `
+          <div class="channel-assign-head">
+            <span class="drag-handle">⋮⋮</span>
+            <div class="item-meta">
+              <div class="item-title">${s.name}</div>
+              <div class="item-sub">${this.describeSailSummary(s)}</div>
+            </div>
+          </div>
+        `;
+        card.addEventListener('click', (e) => {
+          if (e.target instanceof HTMLSelectElement || e.target instanceof HTMLButtonElement) return;
+          this.selectedSailId = s.id;
+          this.emitSelection();
+          this.render();
+        });
+        this.attachDragReorder(card, sIdx, sailDragState, (fromIdx, targetIdx, placeAfter) => {
+          bp.sails = reorderListItem(bp.sails, fromIdx, targetIdx, placeAfter);
+          syncTrimGroupOrderFromSails(bp);
+          triggerRig();
+          this.render();
+        });
+
+        const reqKind: TrimControlKind = s.kind === 'square' ? 'brace' : 'sheet';
+        let compatGroups = bp.trimGroups.filter((g) => g.controlKind === reqKind);
+        if (compatGroups.length === 0) {
+          const fallbackId = `${reqKind}_${Date.now().toString(36)}`;
+          bp.trimGroups.push({
+            id: fallbackId,
+            name: reqKind === 'brace' ? 'Yards Channel' : 'Sheet Channel',
+            controlKind: reqKind,
+          });
+          s.trimGroupId = fallbackId;
+          compatGroups = bp.trimGroups.filter((g) => g.controlKind === reqKind);
+        }
+
+        const chRow = document.createElement('div');
+        chRow.className = 'field-row';
+        chRow.innerHTML = `<span>${reqKind === 'brace' ? 'Brace Channel' : 'Sheet Channel'}</span>`;
+        const gSel = document.createElement('select');
+        for (const g of compatGroups) {
+          const opt = document.createElement('option');
+          opt.value = g.id;
+          opt.textContent = g.name;
+          if (g.id === s.trimGroupId) opt.selected = true;
+          gSel.appendChild(opt);
+        }
+        gSel.addEventListener('change', () => {
+          s.trimGroupId = gSel.value;
+          this.selectedSailId = s.id;
+          this.emitSelection();
+          triggerRig();
+          this.render();
+        });
+        const newGrpBtn = this.makeBtn('+New', () => {
+          const gId = `${reqKind}_${Date.now().toString(36)}`;
+          const label =
+            reqKind === 'brace'
+              ? `${s.name} Brace`
+              : `${s.name} Sheet`;
+          bp.trimGroups.push({ id: gId, name: label, controlKind: reqKind });
+          s.trimGroupId = gId;
+          this.selectedSailId = s.id;
+          this.emitSelection();
+          triggerRig();
+          this.render();
+        });
+        newGrpBtn.className = 'mini-btn';
+        newGrpBtn.title = `Create a dedicated ${reqKind} channel for ${s.name}`;
+        chRow.append(gSel, newGrpBtn);
+        card.appendChild(chRow);
+
+        // Optional Peak Halyard Channel for sparless 4-sided sails (e.g. Fisherman Staysail)
+        if (
+          isForeAndAftSailKind(s.kind) &&
+          resolveSailCut(s) === 'quad' &&
+          resolveSailHeadSpar(s) === 'none'
+        ) {
+          const sheetGroups = bp.trimGroups.filter((g) => g.controlKind === 'sheet');
+          const peakChOpts: Array<[string, string]> = [
+            ['', 'Same as Clew Sheet'],
+            ...sheetGroups.map((g): [string, string] => [g.id, g.name]),
+            ['__new__', '+ Create New Channel'],
+          ];
+          const curPeakCh =
+            s.peakTrimGroupId && sheetGroups.some((g) => g.id === s.peakTrimGroupId) ? s.peakTrimGroupId : '';
+          card.appendChild(
+            this.makeSelectRow('Peak Halyard Channel', peakChOpts, curPeakCh, (val) => {
+              if (val === '__new__') {
+                const newId = `halyard_${Date.now().toString(36)}`;
+                bp.trimGroups.push({
+                  id: newId,
+                  name: `${s.name} Peak Halyard`,
+                  controlKind: 'sheet',
+                });
+                s.peakTrimGroupId = newId;
+              } else {
+                s.peakTrimGroupId = val || undefined;
+              }
+              this.selectedSailId = s.id;
+              this.emitSelection();
+              triggerRig();
+              this.render();
+            }),
+          );
+        }
+
+        assignList.appendChild(card);
+      }
+      assignSec.appendChild(assignList);
     }
-    matSec.appendChild(
-      this.makeSlider(
-        'Ballast Fore/Aft Trim',
-        -0.20,
-        0.20,
-        0.01,
-        bp.mass.ballastXFrac,
-        (v) => { bp.mass.ballastXFrac = v; triggerMass(); },
-        (v) => `${v >= 0 ? '+' : ''}${(v * 100).toFixed(0)}% L`,
-      ),
-    );
-    panel.appendChild(matSec);
+    panel.appendChild(assignSec);
 
-    // 3. Custom Payloads (Cargo, Cannons, Crew)
+    // 3. Static Rig Articulation Preview (convenient for testing yard brace & sheet ease)
+    this.appendRigPreviewSection(panel);
+  }
+
+  private appendPayloadStepContent(panel: HTMLElement): void {
+    const bp = this.blueprint;
+    const triggerMass = () => this.cb.onBlueprintChanged('mass');
+
     const cargoSec = document.createElement('div');
     cargoSec.className = 'section';
-    cargoSec.innerHTML = `<div class="section-title">Custom Cargo, Cannons & Crew</div>`;
+    cargoSec.innerHTML = `<div class="section-title">Custom Cargo, Cannons & Crew (${bp.mass.customItems.length})</div>`;
+
     const addRow = document.createElement('div');
     addRow.className = 'btn-row';
     const scaleMass = Math.max(200, Math.round(bp.hull.length * bp.hull.beam * 22));
+    const deckZ = this.lastDesignSnapshot?.hull.sampler.deckZAt(0, 0) ?? bp.hull.freeboard;
     addRow.append(
       this.makeBtn('+ Cargo Hold', () => {
-        bp.mass.customItems.push({
+        const item: MassItem = {
           id: `cargo_${Date.now().toString(36)}`,
-          name: `Cargo #${bp.mass.customItems.length + 1}`,
+          name: `Cargo Hold #${bp.mass.customItems.length + 1}`,
           category: 'cargo',
           massKg: scaleMass,
           position: vec3(0, 0, -bp.hull.draft * 0.25),
           size: vec3(bp.hull.length * 0.25, bp.hull.beam * 0.45, bp.hull.draft * 0.65),
           enabled: true,
-        });
+        };
+        bp.mass.customItems.push(item);
+        this.selectedPayloadId = item.id;
+        this.emitSelection();
         triggerMass();
         this.render();
       }),
       this.makeBtn('+ Deck Guns', () => {
-        bp.mass.customItems.push({
+        const item: MassItem = {
           id: `guns_${Date.now().toString(36)}`,
           name: `Deck Battery #${bp.mass.customItems.length + 1}`,
           category: 'cannons',
           massKg: Math.round(scaleMass * 0.65),
-          position: vec3(0, 0, bp.hull.freeboard * 0.85),
-          size: vec3(bp.hull.length * 0.4, bp.hull.beam * 0.65, 0.85),
+          position: vec3(0, 0, Math.round((deckZ + 0.34) * 10) / 10),
+          size: vec3(bp.hull.length * 0.42, bp.hull.beam * 0.68, 0.85),
           enabled: true,
-        });
+        };
+        bp.mass.customItems.push(item);
+        this.selectedPayloadId = item.id;
+        this.emitSelection();
+        triggerMass();
+        this.render();
+      }),
+      this.makeBtn('+ Crew', () => {
+        const item: MassItem = {
+          id: `crew_${Date.now().toString(36)}`,
+          name: `Crew #${bp.mass.customItems.length + 1}`,
+          category: 'cargo',
+          massKg: Math.max(240, Math.round(bp.hull.length * 32)),
+          position: vec3(Math.round(-bp.hull.length * 0.14 * 10) / 10, 0, Math.round((deckZ + 0.32) * 10) / 10),
+          size: vec3(Math.min(3.0, bp.hull.length * 0.18), Math.min(1.6, bp.hull.beam * 0.32), 0.75),
+          enabled: true,
+        };
+        bp.mass.customItems.push(item);
+        this.selectedPayloadId = item.id;
+        this.emitSelection();
         triggerMass();
         this.render();
       }),
     );
     cargoSec.appendChild(addRow);
 
+    if (bp.mass.customItems.length === 0) {
+      const note = document.createElement('div');
+      note.className = 'subtitle';
+      note.textContent = 'Add Cargo Holds (amber 3D crates + X-ray hold marker), Deck Guns (3D naval cannons), or Crew to adjust weight, trim, and heel stability.';
+      cargoSec.appendChild(note);
+    }
+
     const list = document.createElement('div');
     list.className = 'mass-list';
     for (const item of bp.mass.customItems) {
       const card = document.createElement('div');
-      card.className = `mass-card ${item.enabled ? '' : 'disabled'}`;
+      card.className = `mass-card ${item.enabled ? '' : 'disabled'} ${item.id === this.selectedPayloadId ? 'selected' : ''}`;
+      const selectThisCard = () => {
+        if (this.selectedPayloadId === item.id) return;
+        this.selectedPayloadId = item.id;
+        this.emitSelection();
+        list.querySelectorAll('.mass-card').forEach((el) => el.classList.remove('selected'));
+        card.classList.add('selected');
+      };
+      card.addEventListener('pointerdown', selectThisCard);
+
       const hdr = document.createElement('div');
       hdr.className = 'mass-header';
-      const left = document.createElement('label');
+      const left = document.createElement('div');
       left.className = 'mass-name';
+      left.style.flex = '1';
+      left.style.minWidth = '0';
       const chk = document.createElement('input');
       chk.type = 'checkbox';
       chk.checked = item.enabled;
@@ -1934,22 +2350,42 @@ export class DesignerUiController {
       const dot = document.createElement('span');
       dot.className = 'cat-dot';
       dot.style.background = CAT_COLORS[item.category];
-      left.append(chk, dot, document.createTextNode(item.name));
+      const nameInp = document.createElement('input');
+      nameInp.type = 'text';
+      nameInp.value = item.name;
+      nameInp.style.flex = '1';
+      nameInp.style.minWidth = '0';
+      nameInp.style.background = 'transparent';
+      nameInp.style.border = 'none';
+      nameInp.style.color = '#f1f5f9';
+      nameInp.style.fontSize = '11px';
+      nameInp.style.fontWeight = '600';
+      nameInp.addEventListener('change', () => {
+        item.name = nameInp.value.trim() || 'Payload';
+      });
+      left.append(chk, dot, nameInp);
       const del = this.makeBtn('×', () => {
         bp.mass.customItems = bp.mass.customItems.filter((x) => x.id !== item.id);
+        if (this.selectedPayloadId === item.id) {
+          this.selectedPayloadId = bp.mass.customItems[0]?.id ?? null;
+          this.emitSelection();
+        }
         triggerMass();
         this.render();
       });
       del.className = 'mini-btn danger';
+      del.addEventListener('click', (e) => e.stopPropagation());
       hdr.append(left, del);
       card.appendChild(hdr);
 
-      const maxM = Math.max(5000, item.massKg * 3);
+      const maxM = Math.max(5000, Math.round(bp.hull.length * bp.hull.beam * 80), item.massKg * 2.5);
       card.append(
         this.makeSlider('Mass', 0, maxM, Math.max(25, Math.round(maxM / 100)), item.massKg, (v) => { item.massKg = v; triggerMass(); }, (v) => `${(v / 1000).toFixed(2)} t`),
-        this.makeSlider('Fore/Aft X', -bp.hull.length * 0.4, bp.hull.length * 0.4, 0.2, item.position.x, (v) => { item.position.x = v; triggerMass(); }, (v) => `${v.toFixed(1)} m`),
-        this.makeSlider('Port/Stbd Y', -bp.hull.beam * 0.45, bp.hull.beam * 0.45, 0.1, item.position.y, (v) => { item.position.y = v; triggerMass(); }, (v) => `${v.toFixed(1)} m`),
-        this.makeSlider('Vertical Z', -bp.hull.draft, bp.hull.freeboard * 1.4, 0.1, item.position.z, (v) => { item.position.z = v; triggerMass(); }, (v) => `${v.toFixed(1)} m`),
+        this.makeSlider('Fore/Aft X', -bp.hull.length * 0.44, bp.hull.length * 0.44, 0.2, item.position.x, (v) => { item.position.x = v; triggerMass(); }, (v) => `${v.toFixed(1)} m`),
+        this.makeSlider('Port/Stbd Y', -bp.hull.beam * 0.48, bp.hull.beam * 0.48, 0.1, item.position.y, (v) => { item.position.y = v; triggerMass(); }, (v) => `${v.toFixed(1)} m`),
+        this.makeSlider('Vertical Z', -bp.hull.draft, bp.hull.freeboard * 1.45, 0.1, item.position.z, (v) => { item.position.z = v; triggerMass(); }, (v) => `${v.toFixed(1)} m`),
+        this.makeSlider('Span X (Length)', 0.6, Math.max(4.0, bp.hull.length * 0.72), 0.2, item.size.x, (v) => { item.size.x = v; triggerMass(); }, (v) => `${v.toFixed(1)} m`),
+        this.makeSlider('Spread Y (Width)', 0.5, Math.max(2.0, bp.hull.beam * 0.92), 0.1, item.size.y, (v) => { item.size.y = v; triggerMass(); }, (v) => `${v.toFixed(1)} m`),
       );
       list.appendChild(card);
     }
@@ -2010,20 +2446,10 @@ export class DesignerUiController {
   }
 
   // ===========================================================================
-  // TEST MODE (SEA TRIALS) — LEFT & RIGHT PANELS
+  // TEST MODE (SEA TRIALS) — LEFT (SAILBOAT CONTROLS) & RIGHT (TELEMETRY + CONFIG)
   // ===========================================================================
-  private buildTestLeftPanel(): HTMLElement {
-    const left = document.createElement('div');
-    left.className = 'panel';
-
-    left.innerHTML = `
-      <div class="title-row">
-        <h1>SEA TRIALS</h1>
-        <span class="badge">5-Solver Physics</span>
-      </div>
-    `;
-
-    const emitDrive = () => this.cb.onTestDriveChanged({
+  private emitTestDrive(): void {
+    this.cb.onTestDriveChanged({
       ...this.testDrive,
       groupAutoTrim: { ...this.testDrive.groupAutoTrim },
       sailTrim: {
@@ -2031,13 +2457,26 @@ export class DesignerUiController {
         groupAnglesDeg: { ...(this.testDrive.sailTrim.groupAnglesDeg ?? {}) },
         groupVangFrac: { ...(this.testDrive.sailTrim.groupVangFrac ?? {}) },
         groupJibCarFrac: { ...(this.testDrive.sailTrim.groupJibCarFrac ?? {}) },
+        sailReefFrac: { ...(this.testDrive.sailTrim.sailReefFrac ?? {}) },
       },
     });
+  }
 
-    // Propulsion Mode
-    const driveSec = document.createElement('div');
-    driveSec.className = 'section';
-    driveSec.innerHTML = `<div class="section-title">Wind, Waves & Multi-Channel Trim</div>`;
+  private buildTestLeftPanel(): HTMLElement {
+    const left = document.createElement('div');
+    left.className = 'panel';
+
+    left.innerHTML = `
+      <div class="title-row">
+        <h1>SAILBOAT CONTROLS</h1>
+        <span class="badge">Helm & Rig</span>
+      </div>
+    `;
+
+    // 1. Helm & Propulsion Controls
+    const helmSec = document.createElement('div');
+    helmSec.className = 'section';
+    helmSec.innerHTML = `<div class="section-title">Helm & Propulsion</div>`;
 
     const modeRow = document.createElement('div');
     modeRow.className = 'btn-row';
@@ -2048,42 +2487,46 @@ export class DesignerUiController {
     ] as const) {
       const b = this.makeBtn(lbl, () => {
         this.testDrive.mode = m;
-        emitDrive();
+        this.emitTestDrive();
         this.render();
       });
       if (this.testDrive.mode === m) b.classList.add('active');
       modeRow.appendChild(b);
     }
-    driveSec.appendChild(modeRow);
+    helmSec.appendChild(modeRow);
 
-    if (this.testDrive.mode === 'sail') {
-      driveSec.appendChild(
-        this.makeSlider('True Wind Speed (TWS)', 0, 35, 1, this.testDrive.windSpeedKnots, (v) => {
-          this.testDrive.windSpeedKnots = v;
-          emitDrive();
-        }, (v) => `${v.toFixed(0)} kn`),
+    const rud = this.makeSliderWithRefs('3D Rudder (A/D · Space=0°)', -32, 32, 1, this.testDrive.rudderDeg, (v) => {
+      this.testDrive.rudderDeg = v;
+      this.emitTestDrive();
+    }, (v) => (Math.abs(v) < 0.5 ? '0° Center' : v > 0 ? `+${v.toFixed(0)}° Port` : `${v.toFixed(0)}° Stbd`));
+    this.testRudderInput = rud.input;
+    this.testRudderValEl = rud.valEl;
+    helmSec.appendChild(rud.wrap);
+
+    if (this.testDrive.mode === 'thrust') {
+      const maxT = Math.max(20000, Math.round(this.blueprint.hull.length * 4000));
+      helmSec.appendChild(
+        this.makeSlider('Forward Thrust', 0, maxT, Math.max(200, Math.round(maxT / 100)), this.testDrive.thrustN, (v) => {
+          this.testDrive.thrustN = v;
+          this.emitTestDrive();
+        }, (v) => `${(v / 1000).toFixed(1)} kN`),
       );
-      const wdir = this.makeSliderWithRefs('Wind From Dir (World)', 0, 360, 5, this.testDrive.windFromDeg, (v) => {
-        this.testDrive.windFromDeg = v;
-        emitDrive();
-      }, (v) => `${v.toFixed(0)}°`);
-      this.testWindDirInput = wdir.input;
-      this.testWindDirValEl = wdir.valEl;
-      driveSec.appendChild(wdir.wrap);
+    } else if (this.testDrive.mode === 'tow') {
+      helmSec.appendChild(
+        this.makeSlider('Target Froude Number (Fr)', 0, 0.55, 0.01, this.testDrive.targetFroude, (v) => {
+          this.testDrive.targetFroude = v;
+          this.emitTestDrive();
+        }, (v) => (v < 0.01 ? '0.00 (Stop)' : `Fr ${v.toFixed(2)}`)),
+      );
+    }
+    left.appendChild(helmSec);
 
-      const posRow = document.createElement('div');
-      posRow.className = 'btn-row';
-      for (const [lbl, twa] of [
-        ['Close 48°', 48],
-        ['Beam 90°', 90],
-        ['Broad 140°', 140],
-        ['Run 180°', 180],
-      ] as const) {
-        posRow.appendChild(this.makeBtn(lbl, () => this.cb.onSetRelativeWindAngle(twa)));
-      }
-      driveSec.appendChild(posRow);
+    // 2. Multi-Channel Sail Trim & Individual Reefing (in Running Rigging order!)
+    if (this.testDrive.mode === 'sail') {
+      const sailSec = document.createElement('div');
+      sailSec.className = 'section';
+      sailSec.innerHTML = `<div class="section-title">Sail Trim & Reefing</div>`;
 
-      // Dynamic Multi-Group Sail Trim Sliders (A18!)
       const activeGroups = getActiveTrimGroups(this.blueprint);
       if (activeGroups.length > 0) {
         const autoRow = document.createElement('div');
@@ -2091,21 +2534,71 @@ export class DesignerUiController {
         autoRow.append(
           this.makeBtn('Auto-Trim All', () => {
             for (const g of activeGroups) this.testDrive.groupAutoTrim[g.id] = true;
-            emitDrive();
+            this.emitTestDrive();
             this.syncTestControls(this.testDrive);
           }),
           this.makeBtn('Manual All', () => {
             for (const g of activeGroups) this.testDrive.groupAutoTrim[g.id] = false;
-            emitDrive();
+            this.emitTestDrive();
             this.syncTestControls(this.testDrive);
           }),
         );
-        driveSec.appendChild(autoRow);
+        sailSec.appendChild(autoRow);
 
         const leeSide = () => (this.testDrive.sailTrim.camberSign < 0 ? 'Stbd' : 'Port');
+        const registerGroupSlider = (
+          gid: string,
+          ref: {
+            input: HTMLInputElement;
+            valEl: HTMLElement;
+            controlKind: TrimControlKind;
+            minDeg: number;
+            vangInput?: HTMLInputElement;
+            vangValEl?: HTMLElement;
+            jibCarInput?: HTMLInputElement;
+            jibCarValEl?: HTMLElement;
+          },
+        ) => {
+          const list = this.testGroupSliders.get(gid) ?? [];
+          list.push(ref);
+          this.testGroupSliders.set(gid, list);
+        };
+
+        // Identify trim groups that exist solely as peak-halyard controls for sails in a primary sheet group
+        // so all controls for a sail (Sheet + Peak Halyard + Vang/Car + Reefing) live inside ONE single box!
+        const peakOnlyGroupIds = new Set<string>();
         for (const g of activeGroups) {
+          if (g.controlKind === 'brace') continue;
+          const hasPrimary = this.blueprint.sails.some((s) => s.trimGroupId === g.id);
+          const hasPeak = this.blueprint.sails.some((s) => s.peakTrimGroupId === g.id);
+          if (!hasPrimary && hasPeak) {
+            peakOnlyGroupIds.add(g.id);
+          }
+        }
+
+        const renderedGroupIds = new Set<string>();
+        const renderGroupBox = (g: (typeof activeGroups)[number]) => {
           const gBox = document.createElement('div');
           gBox.className = 'trim-group-box';
+
+          const isBrace = g.controlKind === 'brace';
+          const groupSails = this.blueprint.sails.filter((s) => s.trimGroupId === g.id);
+          const isPeakHalyardOnly =
+            !isBrace &&
+            groupSails.length === 0 &&
+            this.blueprint.sails.some((s) => s.peakTrimGroupId === g.id);
+
+          // Collect any peak-halyard-only groups attached to sails in this primary group
+          const embeddedPeakGroups = isPeakHalyardOnly
+            ? []
+            : activeGroups.filter(
+                (pk) =>
+                  pk.id !== g.id &&
+                  peakOnlyGroupIds.has(pk.id) &&
+                  groupSails.some((s) => s.peakTrimGroupId === pk.id),
+              );
+          const boxGroupIds = [g.id, ...embeddedPeakGroups.map((pk) => pk.id)];
+          for (const id of boxGroupIds) renderedGroupIds.add(id);
 
           const top = document.createElement('div');
           top.className = 'trim-group-top';
@@ -2114,35 +2607,38 @@ export class DesignerUiController {
           const autoLbl = document.createElement('label');
           const autoChk = document.createElement('input');
           autoChk.type = 'checkbox';
-          autoChk.checked = this.testDrive.groupAutoTrim[g.id] ?? true;
+          autoChk.checked = boxGroupIds.every((id) => this.testDrive.groupAutoTrim[id] ?? true);
           autoChk.addEventListener('change', () => {
-            this.testDrive.groupAutoTrim[g.id] = autoChk.checked;
-            emitDrive();
+            for (const id of boxGroupIds) {
+              this.testDrive.groupAutoTrim[id] = autoChk.checked;
+            }
+            this.emitTestDrive();
           });
           autoLbl.append(autoChk, document.createTextNode('Auto'));
           top.append(title, autoLbl);
+          this.testBoxAutoChecks.push({ check: autoChk, groupIds: boxGroupIds });
 
           const curAngle = this.testDrive.sailTrim.groupAnglesDeg?.[g.id] ?? 0;
-          const isBrace = g.controlKind === 'brace';
-          const groupSails = this.blueprint.sails.filter((s) => s.trimGroupId === g.id);
-          const isPeakHalyardOnly =
-            !isBrace &&
-            groupSails.length === 0 &&
-            this.blueprint.sails.some((s) => s.peakTrimGroupId === g.id);
           const isHeadsailGroup =
             !isBrace &&
             groupSails.length > 0 &&
             groupSails.every(
-              (s) => resolveSailClewLead(s) === 'deckFairleads' && (s.kind === 'jib' || s.kind === 'spinnaker'),
+              (s) =>
+                isForeAndAftSailKind(s.kind) &&
+                resolveSailClewLead(s) === 'deckFairleads' &&
+                resolveSailLuffMount(s) !== 'mast',
             );
           const hasBermudanMain =
             !isBrace &&
-            groupSails.some(
-              (s) => s.hasBoom && resolveSailLuffMount(s) === 'mast' && resolveSailCut(s) === 'triangle',
-            );
+            groupSails.some((s) => resolveSailUiCategory(s) === 'bermudan');
           const hasJib =
             !isBrace &&
-            groupSails.some((s) => s.kind === 'jib' && resolveSailClewLead(s) === 'deckFairleads');
+            groupSails.some(
+              (s) =>
+                isForeAndAftSailKind(s.kind) &&
+                resolveSailLuffMount(s) !== 'flying' &&
+                resolveSailClewLead(s) === 'deckFairleads',
+            );
           const minDeg = isBrace ? -55 : isHeadsailGroup ? 8 : 0;
           const maxDeg = isBrace ? 55 : 80;
           const sl = this.makeSliderWithRefs(
@@ -2162,7 +2658,7 @@ export class DesignerUiController {
                 const lee = this.testDrive.sailTrim.camberSign < 0 ? -1 : 1;
                 this.testDrive.sailTrim.groupAnglesDeg[g.id] = lee * Math.max(minDeg, v);
               }
-              emitDrive();
+              this.emitTestDrive();
             },
             (v) =>
               isBrace
@@ -2173,6 +2669,37 @@ export class DesignerUiController {
           );
 
           gBox.append(top, sl.wrap);
+
+          // Embedded Peak Halyard Ease slider(s) inside the same sail box!
+          for (const pkG of embeddedPeakGroups) {
+            const pkCur = this.testDrive.sailTrim.groupAnglesDeg?.[pkG.id] ?? 0;
+            const pkLabel =
+              embeddedPeakGroups.length === 1 ? 'Peak Halyard Ease' : `Peak Halyard · ${pkG.name}`;
+            const pkSl = this.makeSliderWithRefs(
+              pkLabel,
+              0,
+              80,
+              1,
+              Math.abs(pkCur),
+              (v) => {
+                this.testDrive.groupAutoTrim[pkG.id] = false;
+                autoChk.checked = false;
+                if (!this.testDrive.sailTrim.groupAnglesDeg) this.testDrive.sailTrim.groupAnglesDeg = {};
+                const lee = this.testDrive.sailTrim.camberSign < 0 ? -1 : 1;
+                this.testDrive.sailTrim.groupAnglesDeg[pkG.id] = lee * v;
+                this.emitTestDrive();
+              },
+              (v) => (v < 0.5 ? '0° Center' : `${v.toFixed(0)}° · ${leeSide()}`),
+            );
+            gBox.appendChild(pkSl.wrap);
+            registerGroupSlider(pkG.id, {
+              input: pkSl.input,
+              valEl: pkSl.valEl,
+              controlKind: pkG.controlKind,
+              minDeg: 0,
+            });
+          }
+
           let vangInput: HTMLInputElement | undefined;
           let vangValEl: HTMLElement | undefined;
           let jibCarInput: HTMLInputElement | undefined;
@@ -2194,7 +2721,7 @@ export class DesignerUiController {
                 if (!this.testDrive.sailTrim.groupVangFrac) this.testDrive.sailTrim.groupVangFrac = {};
                 this.testDrive.sailTrim.groupVangFrac[g.id] = v / 100;
                 this.testDrive.sailTrim.vangFrac = v / 100;
-                emitDrive();
+                this.emitTestDrive();
               },
               (v) => (v < 3 ? '0% Loose' : v > 97 ? '100% Hard' : `${Math.round(v)}%`),
             );
@@ -2219,7 +2746,7 @@ export class DesignerUiController {
                 if (!this.testDrive.sailTrim.groupJibCarFrac) this.testDrive.sailTrim.groupJibCarFrac = {};
                 this.testDrive.sailTrim.groupJibCarFrac[g.id] = v / 100;
                 this.testDrive.sailTrim.jibCarFrac = v / 100;
-                emitDrive();
+                this.emitTestDrive();
               },
               (v) => (Math.abs(v) < 3 ? 'Mid' : v > 0 ? `+${Math.round(v)}% Fwd` : `${Math.round(v)}% Aft`),
             );
@@ -2228,10 +2755,52 @@ export class DesignerUiController {
             gBox.appendChild(cSl.wrap);
           }
 
-          this.testGroupSliders.set(g.id, {
+          // Individual per-sail 4-notch discrete reefing controls (Full / 1st Reef / 2nd Reef / Doused)
+          for (const s of groupSails) {
+            const curReef = this.testDrive.sailTrim.sailReefFrac?.[s.id] ?? this.testDrive.sailTrim.reefFrac ?? 0;
+            const curNotch = snapReefToNotch(curReef);
+            const reefWrap = document.createElement('div');
+            reefWrap.className = 'reef-row';
+
+            const head = document.createElement('div');
+            head.className = 'slider-header';
+            const lbl = document.createElement('span');
+            lbl.textContent = groupSails.length > 1 ? `Reef · ${s.name}` : `Reef (${s.name})`;
+            const valEl = document.createElement('strong');
+            valEl.textContent = curNotch.label;
+            valEl.classList.toggle('doused-label', curNotch.id === 'doused');
+            head.append(lbl, valEl);
+
+            const notches = document.createElement('div');
+            notches.className = 'reef-notches';
+            const btnRefs: Array<{ notchId: string; value: number; btn: HTMLButtonElement }> = [];
+            for (const notch of SAIL_REEF_NOTCHES) {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = `reef-notch-btn${notch.id === 'doused' ? ' doused' : ''}${notch.id === curNotch.id ? ' active' : ''}`;
+              btn.textContent = notch.shortLabel;
+              btn.title =
+                notch.id === 'doused'
+                  ? `${s.name}: Doused (sail completely taken down; spars stay full size)`
+                  : `${s.name}: ${notch.label}`;
+              btn.addEventListener('click', () => {
+                if (!this.testDrive.sailTrim.sailReefFrac) this.testDrive.sailTrim.sailReefFrac = {};
+                this.testDrive.sailTrim.sailReefFrac[s.id] = notch.value;
+                this.syncReefControlVisual(s.id, notch.value);
+                this.emitTestDrive();
+              });
+              btnRefs.push({ notchId: notch.id, value: notch.value, btn });
+              notches.appendChild(btn);
+            }
+
+            this.testSailReefControls.set(s.id, { valEl, buttons: btnRefs });
+            reefWrap.append(head, notches);
+            gBox.appendChild(reefWrap);
+          }
+
+          registerGroupSlider(g.id, {
             input: sl.input,
             valEl: sl.valEl,
-            autoCheck: autoChk,
             controlKind: g.controlKind,
             minDeg,
             vangInput,
@@ -2239,117 +2808,98 @@ export class DesignerUiController {
             jibCarInput,
             jibCarValEl,
           });
-          driveSec.appendChild(gBox);
-        }
+          sailSec.appendChild(gBox);
+        };
 
-        driveSec.appendChild(
-          this.makeSlider(
-            'Global Sail Reefing',
-            0,
-            0.7,
-            0.05,
-            this.testDrive.sailTrim.reefFrac,
-            (v) => {
-              this.testDrive.sailTrim.reefFrac = v;
-              emitDrive();
-            },
-            (v) => (v < 0.02 ? 'Full Sail' : `${Math.round((1 - v) * 100)}% Area`),
-          ),
-        );
+        for (const g of activeGroups) {
+          if (peakOnlyGroupIds.has(g.id)) continue;
+          renderGroupBox(g);
+        }
+        // Fallback: render any orphaned peak-only group not already merged into a primary box
+        for (const g of activeGroups) {
+          if (!renderedGroupIds.has(g.id)) {
+            renderGroupBox(g);
+          }
+        }
       } else {
         const note = document.createElement('div');
         note.className = 'subtitle';
         note.textContent = 'No sails fitted — switch to Thrust/Tow or Return to Designer to add sails.';
-        driveSec.appendChild(note);
+        sailSec.appendChild(note);
       }
-    } else if (this.testDrive.mode === 'thrust') {
-      const maxT = Math.max(20000, Math.round(this.blueprint.hull.length * 4000));
-      driveSec.appendChild(
-        this.makeSlider('Forward Thrust', 0, maxT, Math.max(200, Math.round(maxT / 100)), this.testDrive.thrustN, (v) => {
-          this.testDrive.thrustN = v;
-          emitDrive();
-        }, (v) => `${(v / 1000).toFixed(1)} kN`),
-      );
-    } else {
-      driveSec.appendChild(
-        this.makeSlider('Target Froude Number (Fr)', 0, 0.55, 0.01, this.testDrive.targetFroude, (v) => {
-          this.testDrive.targetFroude = v;
-          emitDrive();
-        }, (v) => (v < 0.01 ? '0.00 (Stop)' : `Fr ${v.toFixed(2)}`)),
-      );
+      left.appendChild(sailSec);
     }
 
-    // Shared Helm & Ocean Swell
-    const rud = this.makeSliderWithRefs('3D Rudder (A/D · Space=0°)', -32, 32, 1, this.testDrive.rudderDeg, (v) => {
-      this.testDrive.rudderDeg = v;
-      emitDrive();
-    }, (v) => (Math.abs(v) < 0.5 ? '0° Center' : v > 0 ? `+${v.toFixed(0)}° Port` : `${v.toFixed(0)}° Stbd`));
-    this.testRudderInput = rud.input;
-    this.testRudderValEl = rud.valEl;
+    return left;
+  }
 
-    const swell = this.makeSlider('Ambient Ocean Swell', 0, 2.5, 0.1, this.testDrive.waveScale, (v) => {
-      this.testDrive.waveScale = v;
-      emitDrive();
-    }, (v) => (v <= 0.01 ? 'Calm Sea' : `${v.toFixed(1)}×`));
+  private buildTestRightPanel(massItems: MassItem[]): HTMLElement {
+    const right = document.createElement('div');
+    right.className = 'panel panel-right';
 
-    const physChecks = document.createElement('div');
-    physChecks.className = 'check-grid';
-    physChecks.append(
-      this.makeCheckbox('Cloth FSI (XPBD)', true, (v) => this.cb.onClothFsiEnabledChanged(v)),
-      this.makeCheckbox('UVLM Free Wake', true, (v) => this.cb.onFreeWakeEnabledChanged(v)),
-      this.makeCheckbox('3D Hull BEM', true, (v) => this.cb.onPanelBemEnabledChanged(v)),
-      this.makeCheckbox('Kelvin Wake', this.testRenderOpts.wakeEnabled, (v) => {
-        this.testRenderOpts.wakeEnabled = v;
-        this.cb.onWakeEnabledChanged(v);
-        this.cb.onTestRenderOptsChanged({ ...this.testRenderOpts });
-      }),
-      this.makeCheckbox('Wake Elevation', this.testRenderOpts.wakeHeatmap, (v) => {
-        this.testRenderOpts.wakeHeatmap = v;
-        this.cb.onTestRenderOptsChanged({ ...this.testRenderOpts });
-      }),
-      this.makeCheckbox('Kutta & Wakes', this.testRenderOpts.showWakeRibbons, (v) => {
-        this.testRenderOpts.showWakeRibbons = v;
-        this.cb.onTestRenderOptsChanged({ ...this.testRenderOpts });
-      }),
-    );
+    // 1. Live Sea Trials Telemetry
+    const teleSec = document.createElement('div');
+    teleSec.innerHTML = `<div class="section-title" style="margin-bottom:6px">Live Sea Trials Telemetry</div>`;
+    this.testTelemetryEl = document.createElement('div');
+    this.testTelemetryEl.className = 'telemetry-grid';
+    teleSec.appendChild(this.testTelemetryEl);
+    right.appendChild(teleSec);
 
-    driveSec.append(rud.wrap, swell, physChecks);
-    left.appendChild(driveSec);
+    // 2. Live Stability Curve
+    const gzSec = document.createElement('div');
+    gzSec.className = 'section';
+    gzSec.innerHTML = `<div class="section-title">Live Stability Curve GZ(φ)</div>`;
+    this.testGzCanvas = document.createElement('canvas');
+    this.testGzCanvas.className = 'gz-canvas';
+    this.testGzCanvas.width = 310;
+    this.testGzCanvas.height = 96;
+    gzSec.appendChild(this.testGzCanvas);
+    if (this.testStability) drawGZCurveOnCanvas(this.testGzCanvas, this.testStability, 0);
+    right.appendChild(gzSec);
 
-    // Solvers & Parity
-    const solvSec = document.createElement('div');
-    solvSec.className = 'section';
-    solvSec.innerHTML = `<div class="section-title">Compute Backend & Parity</div>`;
-    const solvRow = document.createElement('div');
-    solvRow.className = 'btn-row';
-    const gpuB = this.makeBtn('GPU Compute (WGSL)', () => {
-      gpuB.classList.add('active');
-      cpuB.classList.remove('active');
-      this.cb.onSolverModeChanged('gpu');
-    });
-    gpuB.className = 'active';
-    const cpuB = this.makeBtn('CPU Reference', () => {
-      cpuB.classList.add('active');
-      gpuB.classList.remove('active');
-      this.cb.onSolverModeChanged('cpu');
-    });
-    solvRow.append(gpuB, cpuB);
-    const parBtn = this.makeBtn('Run 4-Solver CPU vs GPU Parity', async () => {
-      if (this.testParityEl) {
-        this.testParityEl.textContent = 'Running 4-solver parity check...';
-        this.testParityEl.textContent = await this.cb.onRunParityCheck();
+    // 3. Wind & Sea Environment (non-boat controls moved to right panel!)
+    const envSec = document.createElement('div');
+    envSec.className = 'section';
+    envSec.innerHTML = `<div class="section-title">Wind & Sea Environment</div>`;
+    if (this.testDrive.mode === 'sail') {
+      envSec.appendChild(
+        this.makeSlider('True Wind Speed (TWS)', 0, 35, 1, this.testDrive.windSpeedKnots, (v) => {
+          this.testDrive.windSpeedKnots = v;
+          this.emitTestDrive();
+        }, (v) => `${v.toFixed(0)} kn`),
+      );
+      const wdir = this.makeSliderWithRefs('Wind From Dir (World)', 0, 360, 5, this.testDrive.windFromDeg, (v) => {
+        this.testDrive.windFromDeg = v;
+        this.emitTestDrive();
+      }, (v) => `${v.toFixed(0)}°`);
+      this.testWindDirInput = wdir.input;
+      this.testWindDirValEl = wdir.valEl;
+      envSec.appendChild(wdir.wrap);
+
+      const posRow = document.createElement('div');
+      posRow.className = 'btn-row';
+      for (const [lbl, twa] of [
+        ['Close 48°', 48],
+        ['Beam 90°', 90],
+        ['Broad 140°', 140],
+        ['Run 180°', 180],
+      ] as const) {
+        posRow.appendChild(this.makeBtn(lbl, () => this.cb.onSetRelativeWindAngle(twa)));
       }
-    });
-    this.testParityEl = document.createElement('div');
-    this.testParityEl.className = 'parity-box';
-    this.testParityEl.textContent = 'Verifies custom vessel across Hydro + BEM + UVLM + Cloth.';
-    solvSec.append(solvRow, parBtn, this.testParityEl);
-    left.appendChild(solvSec);
+      envSec.appendChild(posRow);
+    }
+    envSec.appendChild(
+      this.makeSlider('Ambient Ocean Swell', 0, 2.5, 0.1, this.testDrive.waveScale, (v) => {
+        this.testDrive.waveScale = v;
+        this.emitTestDrive();
+      }, (v) => (v <= 0.01 ? 'Calm Sea' : `${v.toFixed(1)}×`)),
+    );
+    right.appendChild(envSec);
 
-    // Visualization & Sim Controls
+    // 4. Visualization & Overlays
     const vizSec = document.createElement('div');
     vizSec.className = 'section';
-    vizSec.innerHTML = `<div class="section-title">Visualization & Trials Controls</div>`;
+    vizSec.innerHTML = `<div class="section-title">Visualization & Overlays</div>`;
     const vizRow = document.createElement('div');
     vizRow.className = 'btn-row';
     const vizBtns: HTMLButtonElement[] = [];
@@ -2390,52 +2940,105 @@ export class DesignerUiController {
         this.testRenderOpts.showSharpEdges = v;
         this.cb.onTestRenderOptsChanged({ ...this.testRenderOpts });
       }),
+      this.makeCheckbox('Wake Elevation', this.testRenderOpts.wakeHeatmap, (v) => {
+        this.testRenderOpts.wakeHeatmap = v;
+        this.cb.onTestRenderOptsChanged({ ...this.testRenderOpts });
+      }),
+      this.makeCheckbox('Kutta & Wakes', this.testRenderOpts.showWakeRibbons, (v) => {
+        this.testRenderOpts.showWakeRibbons = v;
+        this.cb.onTestRenderOptsChanged({ ...this.testRenderOpts });
+      }),
     );
+    vizSec.append(vizRow, opSlider, vChecks);
+    right.appendChild(vizSec);
 
+    // 5. Simulation Controls & Physics Solvers
+    const simSec = document.createElement('div');
+    simSec.className = 'section';
+    simSec.innerHTML = `<div class="section-title">Simulation & Physics Solvers</div>`;
     const simRow = document.createElement('div');
     simRow.className = 'btn-row';
-    this.testPauseBtn = this.makeBtn('Pause', () => {
+    this.testPauseBtn = this.makeBtn(this.testPaused ? 'Resume' : 'Pause', () => {
       const p = this.cb.onTogglePause();
+      this.testPaused = p;
       if (this.testPauseBtn) {
         this.testPauseBtn.textContent = p ? 'Resume' : 'Pause';
         this.testPauseBtn.classList.toggle('active', p);
       }
     });
+    if (this.testPaused) this.testPauseBtn.classList.add('active');
     simRow.append(
       this.testPauseBtn,
-      this.makeBtn('Step', () => this.cb.onStepOnce()),
+      this.makeBtn('Step', () => {
+        this.testPaused = true;
+        if (this.testPauseBtn) {
+          this.testPauseBtn.textContent = 'Resume';
+          this.testPauseBtn.classList.add('active');
+        }
+        this.cb.onStepOnce();
+      }),
       this.makeBtn('Heel 25°', () => this.cb.onHeelTest(25)),
       this.makeBtn('Reset', () => this.cb.onResetTrials()),
     );
 
-    vizSec.append(vizRow, opSlider, vChecks, simRow);
-    left.appendChild(vizSec);
+    const physChecks = document.createElement('div');
+    physChecks.className = 'check-grid';
+    physChecks.append(
+      this.makeCheckbox('Cloth FSI (XPBD)', this.testClothFsiEnabled, (v) => {
+        this.testClothFsiEnabled = v;
+        this.cb.onClothFsiEnabledChanged(v);
+      }),
+      this.makeCheckbox('UVLM Free Wake', this.testFreeWakeEnabled, (v) => {
+        this.testFreeWakeEnabled = v;
+        this.cb.onFreeWakeEnabledChanged(v);
+      }),
+      this.makeCheckbox('3D Hull BEM', this.testPanelBemEnabled, (v) => {
+        this.testPanelBemEnabled = v;
+        this.cb.onPanelBemEnabledChanged(v);
+      }),
+      this.makeCheckbox('Kelvin Wake', this.testRenderOpts.wakeEnabled, (v) => {
+        this.testRenderOpts.wakeEnabled = v;
+        this.cb.onWakeEnabledChanged(v);
+        this.cb.onTestRenderOptsChanged({ ...this.testRenderOpts });
+      }),
+    );
+    simSec.append(simRow, physChecks);
+    right.appendChild(simSec);
 
-    return left;
-  }
+    // 6. Compute Backend & Parity
+    const solvSec = document.createElement('div');
+    solvSec.className = 'section';
+    solvSec.innerHTML = `<div class="section-title">Compute Backend & Parity</div>`;
+    const solvRow = document.createElement('div');
+    solvRow.className = 'btn-row';
+    const gpuB = this.makeBtn('GPU Compute (WGSL)', () => {
+      this.testSolverMode = 'gpu';
+      gpuB.classList.add('active');
+      cpuB.classList.remove('active');
+      this.cb.onSolverModeChanged('gpu');
+    });
+    const cpuB = this.makeBtn('CPU Reference', () => {
+      this.testSolverMode = 'cpu';
+      cpuB.classList.add('active');
+      gpuB.classList.remove('active');
+      this.cb.onSolverModeChanged('cpu');
+    });
+    if (this.testSolverMode === 'gpu') gpuB.classList.add('active');
+    else cpuB.classList.add('active');
+    solvRow.append(gpuB, cpuB);
+    const parBtn = this.makeBtn('Run 4-Solver CPU vs GPU Parity', async () => {
+      if (this.testParityEl) {
+        this.testParityEl.textContent = 'Running 4-solver parity check...';
+        this.testParityEl.textContent = await this.cb.onRunParityCheck();
+      }
+    });
+    this.testParityEl = document.createElement('div');
+    this.testParityEl.className = 'parity-box';
+    this.testParityEl.textContent = 'Verifies custom vessel across Hydro + BEM + UVLM + Cloth.';
+    solvSec.append(solvRow, parBtn, this.testParityEl);
+    right.appendChild(solvSec);
 
-  private buildTestRightPanel(massItems: MassItem[]): HTMLElement {
-    const right = document.createElement('div');
-    right.className = 'panel panel-right';
-
-    const teleSec = document.createElement('div');
-    teleSec.innerHTML = `<div class="section-title" style="margin-bottom:6px">Live Sea Trials Telemetry</div>`;
-    this.testTelemetryEl = document.createElement('div');
-    this.testTelemetryEl.className = 'telemetry-grid';
-    teleSec.appendChild(this.testTelemetryEl);
-    right.appendChild(teleSec);
-
-    const gzSec = document.createElement('div');
-    gzSec.className = 'section';
-    gzSec.innerHTML = `<div class="section-title">Live Stability Curve GZ(φ)</div>`;
-    this.testGzCanvas = document.createElement('canvas');
-    this.testGzCanvas.className = 'gz-canvas';
-    this.testGzCanvas.width = 310;
-    this.testGzCanvas.height = 96;
-    gzSec.appendChild(this.testGzCanvas);
-    if (this.testStability) drawGZCurveOnCanvas(this.testGzCanvas, this.testStability, 0);
-    right.appendChild(gzSec);
-
+    // 7. Live Weight & Ballast Breakdown
     const massSec = document.createElement('div');
     massSec.className = 'section';
     massSec.innerHTML = `<div class="section-title">Live Weight & Ballast Breakdown</div>`;
@@ -2456,6 +3059,7 @@ export class DesignerUiController {
       chk.addEventListener('change', () => {
         item.enabled = chk.checked;
         card.classList.toggle('disabled', !item.enabled);
+        this.lastTestMassItems = localItems.map((m) => ({ ...m, position: { ...m.position }, size: { ...m.size } }));
         this.cb.onTestMassItemsChanged(localItems);
       });
       const dot = document.createElement('span');
@@ -2472,6 +3076,7 @@ export class DesignerUiController {
         card.appendChild(
           this.makeSlider('Lateral Shift Y', -yMax, yMax, 0.1, item.position.y, (v) => {
             item.position.y = v;
+            this.lastTestMassItems = localItems.map((m) => ({ ...m, position: { ...m.position }, size: { ...m.size } }));
             this.cb.onTestMassItemsChanged(localItems);
           }, (v) => `${v >= 0 ? '+' : ''}${v.toFixed(1)} m`),
         );

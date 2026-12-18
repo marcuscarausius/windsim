@@ -58,6 +58,7 @@ export function buildClothGridNeighbors(topo: SailClothTopology): Int32Array {
   const nb = new Int32Array(topo.vertCount * 4);
   nb.fill(-1);
   for (const sr of topo.sails) {
+    if (sr.vertCount === 0) continue;
     const stride = sr.cNu + 1;
     for (let iv = 0; iv <= sr.cNv; iv++) {
       for (let iu = 0; iu <= sr.cNu; iu++) {
@@ -138,7 +139,7 @@ export function updateDynamicRiggingCables(
   let cursor = 0;
   for (let sIdx = 0; sIdx < plan.sails.length; sIdx++) {
     const sail = plan.sails[sIdx];
-    if (!sail.evalRigging) continue;
+    if (!sail.evalRigging || topo.sails[sIdx]?.vertCount === 0) continue;
     const rig = sail.evalRigging(trim);
     for (const c of rig.cables) {
       if (cursor < topo.cables.length) {

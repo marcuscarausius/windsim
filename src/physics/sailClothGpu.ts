@@ -305,7 +305,11 @@ export class SailClothGPU {
    */
   public syncStateFromMesh(mesh: BuiltSailMesh): void {
     const topo = mesh.clothTopology;
-    if (!topo || this.vertCount !== topo.vertCount) {
+    if (!topo || topo.vertCount === 0) {
+      this.vertCount = 0;
+      return;
+    }
+    if (this.vertCount !== topo.vertCount) {
       this.uploadMeshTopology(mesh);
       return;
     }

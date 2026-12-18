@@ -1,6 +1,7 @@
 import {
   BuiltSailMesh,
   RigCapsule,
+  SAIL_REEF_DOUSED_THRESHOLD,
   SailAttachmentSpec,
   SailClothTopology,
   SailCornerName,
@@ -13,6 +14,7 @@ import {
   computeAutoSailTrim,
   computeBoomVangCable,
   defaultSailTrim,
+  getRawSailReefFrac,
   luffRotAngleForAzimuth,
   rotAroundAxis3D,
   rotAroundAxisZ,
@@ -70,6 +72,12 @@ export interface CompiledRigResult {
     string,
     { luffFoot: Vec3; leechFoot: Vec3; leechHead: Vec3; luffHead: Vec3; leechClew?: Vec3 }
   >;
+  /** Evaluate resolved 3D sail-attached spar endpoints (yard, boom, gaff, sprit, lateenYard, junkYard, junkBoom) */
+  evalSparSegments: (
+    trim: SailTrimState,
+    livePositions?: Float32Array,
+    clothTopo?: SailClothTopology,
+  ) => Array<{ kind: string; sailId: string; p0: Vec3; p1: Vec3; length: number }>;
 }
 
 interface ResolvedMastGeom {
@@ -146,11 +154,31 @@ function readGroupAngleDeg(
   return trim.mainSheetDeg;
 }
 
-function readGroupReef(trim: SailTrimState, groupId: string): number {
-  if (trim.groupReefFrac && groupId in trim.groupReefFrac) {
-    return clamp(trim.groupReefFrac[groupId], 0, 0.7);
-  }
-  return clamp(trim.reefFrac, 0, 0.7);
+function readSailReef(trim: SailTrimState, sailId: string, groupId: string): number {
+  const raw = getRawSailReefFrac({ id: sailId, trimGroupId: groupId }, trim);
+  // Doused sails (>= 0.99) have their cloth omitted by buildSailMesh; returning 0 keeps bare spars at full size.
+  return raw >= SAIL_REEF_DOUSED_THRESHOLD ? 0 : clamp(raw, 0, 0.72);
+}
+
+function unreefedTrimForSail(trim: SailTrimState, sailId: string, groupId: string): SailTrimState {
+  return {
+    ...trim,
+    reefFrac: 0,
+    groupReefFrac: trim.groupReefFrac ? { ...trim.groupReefFrac, [groupId]: 0 } : { [groupId]: 0 },
+    sailReefFrac: trim.sailReefFrac ? { ...trim.sailReefFrac, [sailId]: 0 } : { [sailId]: 0 },
+  };
+}
+
+function extendSparToLength(
+  p0: Vec3,
+  p1: Vec3,
+  fullLength: number,
+  fallbackDir: Vec3 = vec3(-1, 0, 0),
+): Vec3 {
+  const d = v3Sub(p1, p0);
+  const len = v3Len(d);
+  const dir = len > 1e-4 ? v3Scale(d, 1 / len) : fallbackDir;
+  return v3Add(p0, v3Scale(dir, fullLength));
 }
 
 function readGroupVangFrac(trim: SailTrimState, groupId: string): number {
@@ -201,6 +229,54 @@ export function resolveSailClewLead(s: CustomSailBlueprint): SailClewLead {
   if (s.hasBoom) return 'traveler';
   if (s.kind === 'jib' || s.kind === 'spinnaker') return 'deckFairleads';
   return 'traveler';
+}
+
+export type SailUiCategory =
+  | 'square'
+  | 'gaff'
+  | 'junk'
+  | 'lateen'
+  | 'bermudan'
+  | 'staysail'
+  | 'spinnaker';
+
+export function isForeAndAftSailKind(kind: SailKind): boolean {
+  return kind === 'main' || kind === 'gaff' || kind === 'jib' || kind === 'sprit' || kind === 'spinnaker';
+}
+
+/**
+ * Classify any CustomSailBlueprint into its canonical spar & running-rigging sail category:
+ * - square: single perpendicular upper yard, brace lines
+ * - gaff: 4-sided mast sail with gaff or sprit upper spar (+ optional boom)
+ * - junk: balanced 4-sided battened lug with spars extending ahead of mast
+ * - lateen: triangular sail bent to a canted pivoting diagonal yard
+ * - bermudan: triangular sail bent to a mast or stay with a boom & kicker
+ * - staysail: sparless triangular or quadrangular sail bent to a stay or mast (+ optional peak halyard)
+ * - spinnaker: free-flying triangular sail (head halyard to mast, tack & clew sheets, no bent edges)
+ */
+export function resolveSailUiCategory(s: CustomSailBlueprint): SailUiCategory {
+  if (s.kind === 'square') return 'square';
+  if (s.kind === 'junk') return 'junk';
+  if (s.kind === 'lateen') return 'lateen';
+  const luffMount = resolveSailLuffMount(s);
+  if (luffMount === 'flying') return 'spinnaker';
+  const sailCut = resolveSailCut(s);
+  const headSpar = sailCut === 'quad' ? resolveSailHeadSpar(s) : 'none';
+  if (sailCut === 'quad' && headSpar !== 'none') return 'gaff';
+  if (sailCut === 'triangle' && s.hasBoom) return 'bermudan';
+  return 'staysail';
+}
+
+export function resolveStayMastId(bp: VesselBlueprint, stay: StayBlueprint, fallbackMastId: string): string {
+  if (stay.to.kind === 'mast') {
+    const toId = stay.to.mastId;
+    if (bp.masts.some((m) => m.id === toId)) return toId;
+  }
+  if (stay.from.kind === 'mast') {
+    const fromId = stay.from.mastId;
+    if (bp.masts.some((m) => m.id === fromId)) return fromId;
+  }
+  return fallbackMastId;
 }
 
 function resolveStayEndpoint(
@@ -255,23 +331,25 @@ function allocateSailGridBudget(
   // Target ideal resolution per sail scaled by sqrt(area) & aspect ratio
   const alloc = sailDrafts.map(({ sail, approxArea, aspect }) => {
     const scale = clamp(Math.sqrt(approxArea) / 7.5, 0.65, 1.4);
+    const luffMount = isForeAndAftSailKind(sail.kind) ? resolveSailLuffMount(sail) : 'mast';
+    const sailCut = isForeAndAftSailKind(sail.kind) ? resolveSailCut(sail) : 'triangle';
     let nu: number;
     let nv: number;
     if (sail.kind === 'square') {
       nu = Math.round(clamp(4 * scale, 3, 5));
       nv = Math.round(clamp(4 * scale, 3, 5));
-    } else if (sail.kind === 'main') {
+    } else if (isForeAndAftSailKind(sail.kind) && luffMount === 'mast' && sailCut === 'triangle') {
       nu = Math.round(clamp(5 * scale, 3, 6));
       nv = Math.round(clamp(7 * scale * clamp(aspect * 0.5, 0.8, 1.35), 4, 9));
-    } else if (sail.kind === 'gaff' || sail.kind === 'junk' || sail.kind === 'sprit') {
+    } else if (sail.kind === 'junk' || (isForeAndAftSailKind(sail.kind) && sailCut === 'quad')) {
       nu = Math.round(clamp(4 * scale, 3, 5));
       nv = Math.round(clamp(5 * scale, 3, 7));
     } else {
-      // jib, lateen, spinnaker
+      // stay-mounted, high-clew, flying, lateen
       nu = Math.round(clamp(4 * scale, 3, 5));
       nv = Math.round(clamp(5 * scale, 3, 7));
     }
-    return { nu, nv, area: approxArea, isSpinnaker: sail.kind === 'spinnaker' };
+    return { nu, nv, area: approxArea, isFlying: isForeAndAftSailKind(sail.kind) && luffMount === 'flying' };
   });
 
   const evalTotals = () => {
@@ -291,7 +369,7 @@ function allocateSailGridBudget(
         2 * (cNu + cNv) +
         (cNv + 1) * Math.max(0, cNu - 1) +
         (cNu + 1) * Math.max(0, cNv - 1) +
-        (a.isSpinnaker ? 2 * v : v + cNv + 2);
+        (a.isFlying ? 2 * v : v + cNv + 2);
       packed += cstVec4 + 2 * distCount + 4 * cNu + v;
     }
     return { panels, verts, tePanels, packed };
@@ -408,7 +486,14 @@ export function buildRigFromBlueprint(
     mast: ResolvedMastGeom;
     sailBp: CustomSailBlueprint;
     evalStatic: (trim: SailTrimState) => { p0: Vec3; p1: Vec3; r0: number; r1: number };
-    trackLiveCorners?: { startCorner: 'luffFoot' | 'luffHead' | 'snotter'; endCorner: 'leechFoot' | 'leechHead' | 'clew'; snotterPt?: Vec3; r0: number; r1: number };
+    trackLiveCorners?: {
+      startCorner: 'luffFoot' | 'luffHead' | 'snotter';
+      endCorner: 'leechFoot' | 'leechHead' | 'clew';
+      snotterPt?: Vec3;
+      fullLength?: number;
+      r0: number;
+      r1: number;
+    };
   }
 
   const sailSpecs: SailSpec[] = [];
@@ -436,7 +521,7 @@ export function buildRigFromBlueprint(
 
       const evalCorners = (trim: SailTrimState) => {
         const braceDeg = readGroupAngleDeg(trim, s.trimGroupId, 'square');
-        const reef = readGroupReef(trim, s.trimGroupId);
+        const reef = readSailReef(trim, s.id, s.trimGroupId);
         const braceRad = (clamp(braceDeg, -58, 58) * Math.PI) / 180;
         const zFootReef = pHeadMast.z - (pHeadMast.z - pFootMast.z) * (1 - 0.62 * reef);
         const xFootReef = pHeadMast.x + (pFootMast.x - pHeadMast.x) * (1 - 0.62 * reef);
@@ -451,7 +536,7 @@ export function buildRigFromBlueprint(
 
       const evalRigging = (trim: SailTrimState) => {
         const braceDeg = readGroupAngleDeg(trim, s.trimGroupId, 'square');
-        const reef = readGroupReef(trim, s.trimGroupId);
+        const reef = readSailReef(trim, s.id, s.trimGroupId);
         const braceRad = (clamp(braceDeg, -58, 58) * Math.PI) / 180;
         const zFootReef = pHeadMast.z - (pHeadMast.z - pFootMast.z) * (1 - 0.62 * reef);
         const xFootReef = pHeadMast.x + (pFootMast.x - pHeadMast.x) * (1 - 0.62 * reef);
@@ -502,7 +587,7 @@ export function buildRigFromBlueprint(
         mast,
         sailBp: s,
         evalStatic: (trim) => {
-          const c = evalCorners(trim);
+          const c = evalCorners(unreefedTrimForSail(trim, s.id, s.trimGroupId));
           const spanDir = v3Sub(c.luffHead, c.leechHead);
           const spanLen = Math.max(0.5, v3Len(spanDir));
           const ext = v3Scale(spanDir, 0.4 / spanLen);
@@ -528,6 +613,16 @@ export function buildRigFromBlueprint(
       const sailCut = resolveSailCut(s);
       const headSpar = sailCut === 'quad' ? resolveSailHeadSpar(s) : 'none';
       const clewLead = resolveSailClewLead(s);
+      const compiledKind: SailKind =
+        luffMount === 'flying'
+          ? 'spinnaker'
+          : sailCut === 'quad'
+            ? headSpar === 'sprit'
+              ? 'sprit'
+              : 'gaff'
+            : luffMount === 'stay' || sailCut === 'highClew'
+              ? 'jib'
+              : 'main';
 
       // 1. Resolve Luff endpoints (tack & head)
       let tack: Vec3;
@@ -674,8 +769,8 @@ export function buildRigFromBlueprint(
       };
 
       const evalCorners = (trim: SailTrimState) => {
-        const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, s.kind);
-        const reef = readGroupReef(trim, s.trimGroupId);
+        const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, compiledKind);
+        const reef = readSailReef(trim, s.id, s.trimGroupId);
         const theta = -(sheetDeg * Math.PI) / 180;
         const reefScale = 1 - 0.62 * reef;
         const headPos = v3Lerp(tack, head, reefScale);
@@ -716,7 +811,7 @@ export function buildRigFromBlueprint(
         if (sailCut === 'quad' && peakBase) {
           const peakReef = v3Lerp(tack, peakBase, reefScale);
           if (headSpar === 'none' && s.peakTrimGroupId) {
-            const peakDeg = readGroupAngleDeg(trim, s.peakTrimGroupId, s.kind);
+            const peakDeg = readGroupAngleDeg(trim, s.peakTrimGroupId, compiledKind);
             const peakTheta = -(peakDeg * Math.PI) / 180;
             const peakPhi = luffRotAngleForAzimuth(v3Sub(peakReef, tack), luffAxis, peakTheta);
             peakRot = rotAroundAxis3D(peakReef, tack, luffAxis, peakPhi);
@@ -737,10 +832,10 @@ export function buildRigFromBlueprint(
       const clewCorner: SailCornerName = sailCut === 'highClew' ? 'clew' : 'leechFoot';
 
       const evalRigging = (trim: SailTrimState) => {
-        const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, s.kind);
-        const reef = readGroupReef(trim, s.trimGroupId);
+        const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, compiledKind);
+        const reef = readSailReef(trim, s.id, s.trimGroupId);
         const vangFrac = readGroupVangFrac(trim, s.trimGroupId);
-        const car = s.kind === 'jib' && clewLead === 'deckFairleads' ? readGroupJibCarFrac(trim, s.trimGroupId) : 0;
+        const car = luffMount !== 'flying' && clewLead === 'deckFairleads' ? readGroupJibCarFrac(trim, s.trimGroupId) : 0;
         const theta = -(sheetDeg * Math.PI) / 180;
         const reefScale = 1 - 0.62 * reef;
         const headPos = v3Lerp(tack, head, reefScale);
@@ -856,9 +951,10 @@ export function buildRigFromBlueprint(
           });
         }
 
-        // Mast-base Boom Vang / Kicker (yaw-invariant along mast luffAxis on mast-mounted Bermudan mains!)
-        if (s.hasBoom && luffMount === 'mast' && sailCut === 'triangle') {
-          cables.push(computeBoomVangCable(tack, clewReef, luffAxis, deckZAtMast, vangFrac));
+        // Boom Vang / Kicker (yaw-invariant along luffAxis on all Bermudan boomed triangles, mast or stay!)
+        if (s.hasBoom && luffMount !== 'flying' && sailCut === 'triangle') {
+          const deckZAtTack = luffMount === 'mast' ? deckZAtMast : sampler.deckZAt(tack.x, luffY);
+          cables.push(computeBoomVangCable(tack, clewReef, luffAxis, deckZAtTack, vangFrac));
         }
 
         // 2c. Optional Upper Spar (Gaff / Sprit) OR Sparless Flying Peak Halyard (Fisherman!)
@@ -897,7 +993,7 @@ export function buildRigFromBlueprint(
             // Uses independent peakTrimGroupId when assigned, or follows clew sheet + twistRad when shared.
             let targetPeak: Vec3;
             if (s.peakTrimGroupId) {
-              const peakDeg = readGroupAngleDeg(trim, s.peakTrimGroupId, s.kind);
+              const peakDeg = readGroupAngleDeg(trim, s.peakTrimGroupId, compiledKind);
               const peakTheta = -(peakDeg * Math.PI) / 180;
               const peakPhi = luffRotAngleForAzimuth(v3Sub(peakReef, tack), luffAxis, peakTheta);
               targetPeak = rotAroundAxis3D(peakReef, tack, luffAxis, peakPhi);
@@ -931,18 +1027,30 @@ export function buildRigFromBlueprint(
         });
       }
       const isQuad = sailCut === 'quad';
+      const isLargeSail = Math.sqrt(Math.max(0.5, draftInfos[i].approxArea)) > 6.5;
       const highClewBoard: SailAttachmentSpec['headboardEdge'] =
         highClewRow === nv ? 'foot' : highClewRow === 0 ? 'head' : 'both';
+      const cornerMassKg: SailAttachmentSpec['cornerMassKg'] = {
+        leechFoot:
+          sailCut === 'highClew' && highClewRow > 0
+            ? 0
+            : s.hasBoom
+              ? isLargeSail ? 12.0 : 2.2
+              : isLargeSail ? 2.5 : 0.7,
+        clew: s.hasBoom ? (isLargeSail ? 12.0 : 2.2) : isLargeSail ? 2.5 : 0.7,
+        leechHead: headSpar === 'gaff' || headSpar === 'sprit' ? (isLargeSail ? 8.0 : 1.4) : 0,
+      };
       const attachment: SailAttachmentSpec = {
         pinnedEdges: luffMount === 'flying' ? [] : ['luff'],
         pinnedCorners: luffMount === 'flying' ? ['luffHead', 'luffFoot'] : [],
         sparTracks,
         lraMode: luffMount === 'flying' ? 'fromPinnedCorners' : 'fromLuff',
         loadRouteMode: isQuad ? 'clewAndPeak' : 'clew',
+        cornerMassKg,
         riggedCorners: isQuad ? ['leechFoot', 'leechHead'] : [clewCorner],
         reversibleEdges: false,
         bellyMode: 'lateral',
-        stretchCompliance: s.kind === 'spinnaker' ? 5.5e-6 : 4.2e-6,
+        stretchCompliance: luffMount === 'flying' ? 5.5e-6 : 4.2e-6,
         headboardEdge: sailCut === 'triangle' ? 'head' : sailCut === 'highClew' ? highClewBoard : 'none',
         clewVFrac: sailCut === 'highClew' ? highClewVFrac : undefined,
       };
@@ -950,25 +1058,25 @@ export function buildRigFromBlueprint(
       sailSpecs.push({
         id: s.id,
         name: s.name,
-        kind: s.kind,
+        kind: compiledKind,
         nu,
         nv,
-        camberRatio: s.kind === 'spinnaker' ? Math.max(0.16, camberRatio) : camberRatio,
+        camberRatio,
         draftPos,
         twistRad,
-        arealDensityKgM2:
-          s.kind === 'spinnaker' ? Math.max(0.24, Math.min(0.36, arealDensityKgM2)) : arealDensityKgM2,
-        battenFracs: s.kind === 'spinnaker' ? undefined : battenFracs,
+        arealDensityKgM2,
+        battenFracs: luffMount === 'flying' ? undefined : battenFracs,
         attachment,
         trimGroupId: s.trimGroupId,
         evalCorners,
         evalRigging,
       });
 
-      // 4. Optional articulated 3D spars (Boom, Gaff, Sprit)
+      // 4. Optional articulated 3D spars (Boom, Gaff, Sprit) — retain exact unreefed length when reefing or doused!
       const sparBaseR = clamp(mast.bp.baseRadius * 0.52, 0.035, 0.16);
       if (s.hasBoom) {
         const boomR = luffMount === 'stay' ? sparBaseR * 0.85 : sparBaseR;
+        const fullBoomLen = v3Len(v3Sub(clewBase, tack));
         sparDefs.push({
           kind: 'boom',
           sailIndex: i,
@@ -977,11 +1085,17 @@ export function buildRigFromBlueprint(
           evalStatic: (trim) => {
             const c = evalCorners(trim);
             const clewPt = c.leechClew ?? (sailCut === 'highClew' && highClewRow === nv ? c.leechHead : c.leechFoot);
-            return { p0: c.luffFoot, p1: clewPt, r0: boomR, r1: boomR * 0.74 };
+            return {
+              p0: c.luffFoot,
+              p1: extendSparToLength(c.luffFoot, clewPt, fullBoomLen),
+              r0: boomR,
+              r1: boomR * 0.74,
+            };
           },
           trackLiveCorners: {
             startCorner: 'luffFoot',
             endCorner: sailCut === 'highClew' ? 'clew' : 'leechFoot',
+            fullLength: fullBoomLen,
             r0: boomR,
             r1: boomR * 0.74,
           },
@@ -989,6 +1103,7 @@ export function buildRigFromBlueprint(
       }
       if (headSpar === 'gaff') {
         const gaffR = sparBaseR * 0.82;
+        const fullGaffLen = peakBase ? v3Len(v3Sub(peakBase, head)) : Math.max(1.0, s.headLength);
         sparDefs.push({
           kind: 'gaff',
           sailIndex: i,
@@ -996,12 +1111,24 @@ export function buildRigFromBlueprint(
           sailBp: s,
           evalStatic: (trim) => {
             const c = evalCorners(trim);
-            return { p0: c.luffHead, p1: c.leechHead, r0: gaffR, r1: gaffR * 0.7 };
+            return {
+              p0: c.luffHead,
+              p1: extendSparToLength(c.luffHead, c.leechHead, fullGaffLen),
+              r0: gaffR,
+              r1: gaffR * 0.7,
+            };
           },
-          trackLiveCorners: { startCorner: 'luffHead', endCorner: 'leechHead', r0: gaffR, r1: gaffR * 0.7 },
+          trackLiveCorners: {
+            startCorner: 'luffHead',
+            endCorner: 'leechHead',
+            fullLength: fullGaffLen,
+            r0: gaffR,
+            r1: gaffR * 0.7,
+          },
         });
       } else if (headSpar === 'sprit') {
         const spritR = clamp(mast.bp.baseRadius * 0.48, 0.035, 0.13);
+        const fullSpritLen = peakBase ? v3Len(v3Sub(peakBase, snotterPt)) : Math.max(1.5, s.headLength);
         sparDefs.push({
           kind: 'sprit',
           sailIndex: i,
@@ -1009,9 +1136,21 @@ export function buildRigFromBlueprint(
           sailBp: s,
           evalStatic: (trim) => {
             const c = evalCorners(trim);
-            return { p0: snotterPt, p1: c.leechHead, r0: spritR, r1: spritR * 0.65 };
+            return {
+              p0: snotterPt,
+              p1: extendSparToLength(snotterPt, c.leechHead, fullSpritLen),
+              r0: spritR,
+              r1: spritR * 0.65,
+            };
           },
-          trackLiveCorners: { startCorner: 'snotter', endCorner: 'leechHead', snotterPt, r0: spritR, r1: spritR * 0.65 },
+          trackLiveCorners: {
+            startCorner: 'snotter',
+            endCorner: 'leechHead',
+            snotterPt,
+            fullLength: fullSpritLen,
+            r0: spritR,
+            r1: spritR * 0.65,
+          },
         });
       }
     } else if (s.kind === 'lateen') {
@@ -1043,20 +1182,21 @@ export function buildRigFromBlueprint(
         Math.max(deckZAtMast + 0.65, tackBase.z + 0.15),
       );
       const pivotX = pHalyard.x;
+      const yardAnchor = v3Lerp(tackBase, peakBase, fwdFrac);
       const travX = clamp(clewBase.x - 0.35, -sampler.length * 0.48, sampler.length * 0.45);
       const travZ = Math.max(0.4, sampler.deckZAt(travX, mastY));
 
       const evalCorners = (trim: SailTrimState) => {
         const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, 'lateen');
-        const reef = readGroupReef(trim, s.trimGroupId);
+        const reef = readSailReef(trim, s.id, s.trimGroupId);
         // Lateen yard pivots around mast (~65% of sheet angle so yard swings smoothly out to leeward)
         const thetaClew = -(sheetDeg * Math.PI) / 180;
         const thetaYard = thetaClew * 0.68;
         const leeY = (isLeewardPort(sheetDeg, trim) ? 1 : -1) * yOffsetYard;
         const reefScale = 1 - 0.55 * reef;
 
-        const tackReef = v3Lerp(pHalyard, tackBase, reefScale);
-        const peakReef = v3Lerp(pHalyard, peakBase, reefScale);
+        const tackReef = v3Lerp(yardAnchor, tackBase, reefScale);
+        const peakReef = v3Lerp(yardAnchor, peakBase, reefScale);
         const clewReef = v3Lerp(tackReef, clewBase, 0.3 + 0.7 * reefScale);
 
         const tackRot = rotAroundAxisZ(vec3(tackReef.x, mastY + leeY, tackReef.z), pivotX, mastY, thetaYard);
@@ -1070,10 +1210,10 @@ export function buildRigFromBlueprint(
 
       const evalRigging = (trim: SailTrimState) => {
         const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, 'lateen');
-        const reef = readGroupReef(trim, s.trimGroupId);
+        const reef = readSailReef(trim, s.id, s.trimGroupId);
         const thetaClew = -(sheetDeg * Math.PI) / 180;
         const reefScale = 1 - 0.55 * reef;
-        const tackReef = v3Lerp(pHalyard, tackBase, reefScale);
+        const tackReef = v3Lerp(yardAnchor, tackBase, reefScale);
         const clewReef = v3Lerp(tackReef, clewBase, 0.3 + 0.7 * reefScale);
         const targetClew = rotAroundAxisZ(clewReef, pivotX, mastY, thetaClew);
         const travAnchor = vec3(travX, mastY, travZ);
@@ -1121,7 +1261,7 @@ export function buildRigFromBlueprint(
         mast,
         sailBp: s,
         evalStatic: (trim) => {
-          const c = evalCorners(trim);
+          const c = evalCorners(unreefedTrimForSail(trim, s.id, s.trimGroupId));
           return { p0: c.luffFoot, p1: c.luffHead, r0: yardR, r1: yardR * 0.55 };
         },
       });
@@ -1151,7 +1291,7 @@ export function buildRigFromBlueprint(
 
       const evalCorners = (trim: SailTrimState) => {
         const sheetDeg = readGroupAngleDeg(trim, s.trimGroupId, 'junk');
-        const reef = readGroupReef(trim, s.trimGroupId);
+        const reef = readSailReef(trim, s.id, s.trimGroupId);
         const theta = -(sheetDeg * Math.PI) / 180;
         const thetaSign = Math.abs(theta) > 1e-6 ? Math.sign(theta) : (isLeewardPort(sheetDeg, trim) ? -1 : 1);
         const thetaHead = theta + thetaSign * twistRad;
@@ -1212,6 +1352,8 @@ export function buildRigFromBlueprint(
       });
 
       const sparR = clamp(mast.bp.baseRadius * 0.45, 0.035, 0.12);
+      const fullJunkYardLen = v3Len(v3Sub(leechHeadBase, luffHeadBase));
+      const fullJunkBoomLen = v3Len(v3Sub(clewBase, tackBase));
       sparDefs.push(
         {
           kind: 'junkYard',
@@ -1220,7 +1362,16 @@ export function buildRigFromBlueprint(
           sailBp: s,
           evalStatic: (trim) => {
             const c = evalCorners(trim);
-            return { p0: c.luffHead, p1: c.leechHead, r0: sparR, r1: sparR * 0.78 };
+            const parrel = v3Lerp(c.luffHead, c.leechHead, bal);
+            const d = v3Sub(c.leechHead, c.luffHead);
+            const dLen = v3Len(d);
+            const dir = dLen > 1e-4 ? v3Scale(d, 1 / dLen) : vec3(-1, 0, 0);
+            return {
+              p0: v3Sub(parrel, v3Scale(dir, fullJunkYardLen * bal)),
+              p1: v3Add(parrel, v3Scale(dir, fullJunkYardLen * (1 - bal))),
+              r0: sparR,
+              r1: sparR * 0.78,
+            };
           },
         },
         {
@@ -1230,9 +1381,20 @@ export function buildRigFromBlueprint(
           sailBp: s,
           evalStatic: (trim) => {
             const c = evalCorners(trim);
-            return { p0: c.luffFoot, p1: c.leechFoot, r0: sparR, r1: sparR * 0.8 };
+            return {
+              p0: c.luffFoot,
+              p1: extendSparToLength(c.luffFoot, c.leechFoot, fullJunkBoomLen),
+              r0: sparR,
+              r1: sparR * 0.8,
+            };
           },
-          trackLiveCorners: { startCorner: 'luffFoot', endCorner: 'leechFoot', r0: sparR, r1: sparR * 0.8 },
+          trackLiveCorners: {
+            startCorner: 'luffFoot',
+            endCorner: 'leechFoot',
+            fullLength: fullJunkBoomLen,
+            r0: sparR,
+            r1: sparR * 0.8,
+          },
         },
       );
     }
@@ -1254,6 +1416,57 @@ export function buildRigFromBlueprint(
     }
     return caps.slice(0, 32);
   };
+
+  const resolveSparEndpoint = (
+    sd: SparDef,
+    trim: SailTrimState,
+    livePositions?: Float32Array,
+    clothTopo?: SailClothTopology,
+  ): { p0: Vec3; p1: Vec3; r0: number; r1: number } => {
+    if (
+      livePositions &&
+      clothTopo &&
+      sd.trackLiveCorners &&
+      sd.sailIndex < clothTopo.sails.length &&
+      clothTopo.sails[sd.sailIndex].vertCount > 0
+    ) {
+      const sr = clothTopo.sails[sd.sailIndex];
+      const tc = sd.trackLiveCorners;
+      const p0 =
+        tc.startCorner === 'snotter' && tc.snotterPt
+          ? tc.snotterPt
+          : (() => {
+              const idx = (tc.startCorner === 'luffFoot' ? sr.vLuffFoot : sr.vLuffHead) * 3;
+              return vec3(livePositions[idx], livePositions[idx + 1], livePositions[idx + 2]);
+            })();
+      const eIdx =
+        (tc.endCorner === 'clew'
+          ? sr.vClew
+          : tc.endCorner === 'leechFoot'
+            ? sr.vLeechFoot
+            : sr.vLeechHead) * 3;
+      const rawP1 = vec3(livePositions[eIdx], livePositions[eIdx + 1], livePositions[eIdx + 2]);
+      const p1 = tc.fullLength !== undefined ? extendSparToLength(p0, rawP1, tc.fullLength) : rawP1;
+      return { p0, p1, r0: tc.r0, r1: tc.r1 };
+    }
+    return sd.evalStatic(trim);
+  };
+
+  const evalSparSegments = (
+    trim: SailTrimState,
+    livePositions?: Float32Array,
+    clothTopo?: SailClothTopology,
+  ) =>
+    sparDefs.map((sd) => {
+      const seg = resolveSparEndpoint(sd, trim, livePositions, clothTopo);
+      return {
+        kind: sd.kind,
+        sailId: sd.sailBp.id,
+        p0: seg.p0,
+        p1: seg.p1,
+        length: v3Len(v3Sub(seg.p1, seg.p0)),
+      };
+    });
 
   // Build 3D visual spar mesh (masts, spreaders, bowsprit, yards, live-tracked booms/gaffs/sprits!)
   const buildSpars = (
@@ -1302,28 +1515,8 @@ export function buildRigFromBlueprint(
     }
 
     for (const sd of sparDefs) {
-      if (livePositions && clothTopo && sd.trackLiveCorners && sd.sailIndex < clothTopo.sails.length) {
-        const sr = clothTopo.sails[sd.sailIndex];
-        const tc = sd.trackLiveCorners;
-        const p0 =
-          tc.startCorner === 'snotter' && tc.snotterPt
-            ? tc.snotterPt
-            : (() => {
-                const idx = (tc.startCorner === 'luffFoot' ? sr.vLuffFoot : sr.vLuffHead) * 3;
-                return vec3(livePositions[idx], livePositions[idx + 1], livePositions[idx + 2]);
-              })();
-        const eIdx =
-          (tc.endCorner === 'clew'
-            ? sr.vClew
-            : tc.endCorner === 'leechFoot'
-              ? sr.vLeechFoot
-              : sr.vLeechHead) * 3;
-        const p1 = vec3(livePositions[eIdx], livePositions[eIdx + 1], livePositions[eIdx + 2]);
-        appendTaperedSpar(positions, normals, indices, p0, p1, tc.r0, tc.r1);
-      } else {
-        const st = sd.evalStatic(trim);
-        appendTaperedSpar(positions, normals, indices, st.p0, st.p1, st.r0, st.r1);
-      }
+      const seg = resolveSparEndpoint(sd, trim, livePositions, clothTopo);
+      appendTaperedSpar(positions, normals, indices, seg.p0, seg.p1, seg.r0, seg.r1);
     }
 
     return {
@@ -1520,6 +1713,7 @@ export function buildRigFromBlueprint(
     mastEndpoints,
     stayEndpoints: stayMap,
     sailPreviewCorners,
+    evalSparSegments,
   };
 }
 
@@ -1535,12 +1729,16 @@ export function createInitialBlueprintTrim(
   const groupAnglesDeg: Record<string, number> = {};
   const groupVangFrac: Record<string, number> = {};
   const groupJibCarFrac: Record<string, number> = {};
+  const sailReefFrac: Record<string, number> = {};
   for (const g of bp.trimGroups) {
     groupAnglesDeg[g.id] = g.controlKind === 'brace' ? previewBraceDeg : previewSheetDeg;
     if (g.controlKind === 'sheet') {
       groupVangFrac[g.id] = base.vangFrac ?? 0.75;
       groupJibCarFrac[g.id] = base.jibCarFrac ?? 0;
     }
+  }
+  for (const s of bp.sails) {
+    sailReefFrac[s.id] = 0;
   }
   return {
     ...base,
@@ -1552,6 +1750,7 @@ export function createInitialBlueprintTrim(
     groupAnglesDeg,
     groupVangFrac,
     groupJibCarFrac,
+    sailReefFrac,
   };
 }
 
@@ -1563,6 +1762,7 @@ export function computeBlueprintAutoTrim(
   bp: VesselBlueprint,
   awaRad: number,
   currentReefFrac: number,
+  currentSailReefFrac?: Record<string, number>,
 ): SailTrimState {
   const base = computeAutoSailTrim(awaRad, currentReefFrac, 'custom');
   const absAwaDeg = Math.abs((awaRad * 180) / Math.PI);
@@ -1571,6 +1771,10 @@ export function computeBlueprintAutoTrim(
   const groupAnglesDeg: Record<string, number> = {};
   const groupVangFrac: Record<string, number> = {};
   const groupJibCarFrac: Record<string, number> = {};
+  const sailReefFrac: Record<string, number> = {};
+  for (const s of bp.sails) {
+    sailReefFrac[s.id] = currentSailReefFrac?.[s.id] ?? currentReefFrac;
+  }
   for (const g of bp.trimGroups) {
     if (g.controlKind === 'brace') {
       groupAnglesDeg[g.id] = base.yardBraceDeg;
@@ -1581,8 +1785,15 @@ export function computeBlueprintAutoTrim(
       const isPeakOnlyGroup = members.length === 0 && peakMembers.length > 0;
       const isHeadsailGroup =
         members.length > 0 &&
-        members.every((m) => resolveSailClewLead(m) === 'deckFairleads' && (m.kind === 'jib' || m.kind === 'spinnaker'));
-      const isSpinnakerOnly = members.length > 0 && members.every((m) => m.kind === 'spinnaker');
+        members.every(
+          (m) =>
+            isForeAndAftSailKind(m.kind) &&
+            resolveSailClewLead(m) === 'deckFairleads' &&
+            resolveSailLuffMount(m) !== 'mast',
+        );
+      const isSpinnakerOnly =
+        members.length > 0 &&
+        members.every((m) => isForeAndAftSailKind(m.kind) && resolveSailLuffMount(m) === 'flying');
       if (isPeakOnlyGroup) {
         const meanTwist =
           peakMembers.reduce((acc, m) => acc + clamp(m.twistDeg, 0, 22), 0) / peakMembers.length;
@@ -1606,6 +1817,7 @@ export function computeBlueprintAutoTrim(
     groupAnglesDeg,
     groupVangFrac,
     groupJibCarFrac,
+    sailReefFrac,
   };
 }
 
@@ -1619,6 +1831,54 @@ export function getActiveTrimGroups(bp: VesselBlueprint): TrimGroupBlueprint[] {
     if (s.peakTrimGroupId) used.add(s.peakTrimGroupId);
   }
   return bp.trimGroups.filter((g) => used.has(g.id));
+}
+
+/**
+ * Immutably move an item from `fromIdx` to before/after `targetIdx`.
+ */
+export function reorderListItem<T>(
+  list: readonly T[],
+  fromIdx: number,
+  targetIdx: number,
+  placeAfter: boolean,
+): T[] {
+  if (fromIdx < 0 || fromIdx >= list.length || targetIdx < 0 || targetIdx >= list.length) {
+    return [...list];
+  }
+  const copy = [...list];
+  const [moved] = copy.splice(fromIdx, 1);
+  let insertIdx = targetIdx + (placeAfter ? 1 : 0);
+  if (fromIdx < insertIdx) insertIdx -= 1;
+  insertIdx = Math.max(0, Math.min(copy.length, insertIdx));
+  copy.splice(insertIdx, 0, moved);
+  return copy;
+}
+
+/**
+ * Reorder `bp.trimGroups` to match the first-appearance order of channels across `bp.sails`
+ * (preserving any unused channels at the end in their existing relative order), so dragging
+ * sail channel assignments directly updates the live Sea Trials control channel order.
+ */
+export function syncTrimGroupOrderFromSails(bp: VesselBlueprint): void {
+  const byId = new Map(bp.trimGroups.map((g) => [g.id, g]));
+  const ordered: TrimGroupBlueprint[] = [];
+  const seen = new Set<string>();
+  const pushGroup = (id: string | undefined) => {
+    if (!id || seen.has(id)) return;
+    const g = byId.get(id);
+    if (g) {
+      seen.add(id);
+      ordered.push(g);
+    }
+  };
+  for (const s of bp.sails) {
+    pushGroup(s.trimGroupId);
+    pushGroup(s.peakTrimGroupId);
+  }
+  for (const g of bp.trimGroups) {
+    if (!seen.has(g.id)) ordered.push(g);
+  }
+  bp.trimGroups = ordered;
 }
 
 /**
@@ -1651,6 +1911,7 @@ export function createDefaultSailForMast(
   kind: SailKind,
   mast: MastBlueprint,
   index: number,
+  targetStayId?: string,
 ): CustomSailBlueprint {
   const L = bp.hull.length;
   const H = mast.height;
@@ -1697,11 +1958,14 @@ export function createDefaultSailForMast(
   if (kind === 'jib') {
     const groupId = ensureGroup('sheet', 'headsails', 'Headsails / Jibs');
     bp.stays ??= [];
-    let stay = bp.stays.find(
-      (st) =>
-        (st.to.kind === 'mast' && st.to.mastId === mast.id && st.from.kind !== 'mast') ||
-        (st.from.kind === 'mast' && st.from.mastId === mast.id && st.to.kind !== 'mast'),
-    ) ?? bp.stays[0];
+    let stay =
+      (targetStayId ? bp.stays.find((st) => st.id === targetStayId) : undefined) ??
+      bp.stays.find(
+        (st) =>
+          (st.to.kind === 'mast' && st.to.mastId === mast.id && st.from.kind !== 'mast') ||
+          (st.from.kind === 'mast' && st.from.mastId === mast.id && st.to.kind !== 'mast'),
+      ) ??
+      bp.stays[0];
     if (!stay) {
       stay = {
         id: `stay_${Date.now().toString(36)}_${bp.stays.length}`,
@@ -1711,15 +1975,31 @@ export function createDefaultSailForMast(
       };
       bp.stays.push(stay);
     }
+    const resolvedMastId = resolveStayMastId(bp, stay, mast.id);
+    const estStayFoot = (() => {
+      const epX = (ep: StayEndpoint): number => {
+        if (ep.kind === 'bowspritTip' && bp.bowsprit.enabled) return L * 0.5 + bp.bowsprit.length;
+        if (ep.kind === 'bowspritMid' && bp.bowsprit.enabled) return L * 0.5 + bp.bowsprit.length * 0.5;
+        if (ep.kind === 'deck') return ep.xFrac * L;
+        if (ep.kind === 'mast') {
+          const m = bp.masts.find((x) => x.id === ep.mastId);
+          return (m?.xFrac ?? 0) * L;
+        }
+        return L * 0.48;
+      };
+      const dx = Math.abs(epX(stay.from) - epX(stay.to));
+      if (dx > 1.0) return Math.round(clamp(dx * 0.95, 2.2, Math.max(14, L * 0.55)) * 2) / 2;
+      return Math.round(clamp(L * 0.44, 2.5, 14) * 2) / 2;
+    })();
     return {
       id,
-      name: `Jib #${index + 1}`,
+      name: targetStayId ? `${stay.name} Sail` : `Jib #${index + 1}`,
       kind: 'jib',
-      mastId: mast.id,
+      mastId: resolvedMastId,
       trimGroupId: groupId,
       zFootFrac: 0.1,
       zHeadFrac: 0.92,
-      footLength: Math.round(clamp(L * 0.44, 2.5, 14) * 2) / 2,
+      footLength: estStayFoot,
       headLength: 0.5,
       peakAngleDeg: 0,
       balanceFrac: 0,
@@ -1948,6 +2228,7 @@ export function createComposableSailPreset(
   preset: ComposableSailPresetKind,
   selectedMast: MastBlueprint,
   index: number,
+  targetStayId?: string,
 ): CustomSailBlueprint {
   if (!bp.stays) bp.stays = [];
   const L = bp.hull.length;
@@ -1968,9 +2249,11 @@ export function createComposableSailPreset(
 
   if (preset === 'boomed_staysail') {
     // (A) Boomed Main Staysail: luff on stay from foremast gooseneck -> 76% aft mainmast, boomed foot!
-    let stay = bp.stays.find(
-      (st) => st.from.kind === 'mast' && st.to.kind === 'mast' && st.to.zFrac < 0.88,
-    );
+    let stay =
+      (targetStayId ? bp.stays.find((st) => st.id === targetStayId) : undefined) ??
+      bp.stays.find(
+        (st) => st.from.kind === 'mast' && st.to.kind === 'mast' && st.to.zFrac < 0.88,
+      );
     if (!stay && sorted.length >= 2) {
       stay = {
         id: `stay_main_staysail_${Date.now().toString(36)}`,
@@ -2080,5 +2363,136 @@ export function createComposableSailPreset(
     clewLead: 'mastBlock',
     clewMastId: aftMast.id,
     clewMastHeightFrac: 0.48,
+  };
+}
+
+/**
+ * Create a new CustomSailBlueprint for one of the 7 spar & running-rigging sail categories,
+ * honoring `targetStayId` when adding a stay-bent Bermudan or Staysail.
+ */
+export function createSailForCategory(
+  bp: VesselBlueprint,
+  category: SailUiCategory,
+  mast: MastBlueprint,
+  index: number,
+  targetStayId?: string,
+): CustomSailBlueprint {
+  const L = bp.hull.length;
+
+  if (category === 'square' || category === 'lateen' || category === 'junk') {
+    return createDefaultSailForMast(bp, category, mast, index);
+  }
+
+  if (category === 'gaff') {
+    const s = createDefaultSailForMast(bp, 'gaff', mast, index);
+    return {
+      ...s,
+      luffMount: 'mast',
+      sailCut: 'quad',
+      headSpar: 'gaff',
+      hasBoom: true,
+      clewLead: 'traveler',
+    };
+  }
+
+  if (category === 'spinnaker') {
+    const s = createDefaultSailForMast(bp, 'spinnaker', mast, index);
+    return {
+      ...s,
+      luffMount: 'flying',
+      sailCut: 'triangle',
+      headSpar: 'none',
+      hasBoom: false,
+      clewLead: 'deckFairleads',
+    };
+  }
+
+  if (category === 'bermudan') {
+    if (targetStayId && (bp.stays ?? []).some((st) => st.id === targetStayId)) {
+      const stay = bp.stays!.find((st) => st.id === targetStayId)!;
+      const base = createDefaultSailForMast(bp, 'jib', mast, index, targetStayId);
+      return {
+        ...base,
+        name: `${stay.name} Bermudan`,
+        hasBoom: true,
+        battenCount: 2,
+        luffMount: 'stay',
+        stayId: stay.id,
+        sailCut: 'triangle',
+        headSpar: 'none',
+        clewLead: 'traveler',
+      };
+    }
+    const s = createDefaultSailForMast(bp, 'main', mast, index);
+    return {
+      ...s,
+      luffMount: 'mast',
+      sailCut: 'triangle',
+      headSpar: 'none',
+      hasBoom: true,
+      clewLead: 'traveler',
+    };
+  }
+
+  // 'staysail': sparless triangular/quad sail bent to a Stay OR a Mast
+  if (targetStayId && (bp.stays ?? []).some((st) => st.id === targetStayId)) {
+    const stay = bp.stays!.find((st) => st.id === targetStayId)!;
+    const base = createDefaultSailForMast(bp, 'jib', mast, index, targetStayId);
+    return {
+      ...base,
+      name: `${stay.name} Staysail`,
+      hasBoom: false,
+      luffMount: 'stay',
+      stayId: stay.id,
+      sailCut: 'triangle',
+      headSpar: 'none',
+      clewLead: 'deckFairleads',
+    };
+  }
+
+  // Mast-bent sparless Staysail (e.g. inter-mast or mast-luffed staysail)
+  const ensureSheetGroup = (): string => {
+    const existing = bp.trimGroups.find((g) => g.controlKind === 'sheet');
+    if (existing) return existing.id;
+    const newId = `staysail_sheet_${bp.trimGroups.length + 1}`;
+    bp.trimGroups.push({ id: newId, name: 'Staysail Sheet', controlKind: 'sheet' });
+    return newId;
+  };
+  const otherMast =
+    bp.masts.find((m) => m.id !== mast.id && m.xFrac < mast.xFrac) ??
+    bp.masts.find((m) => m.id !== mast.id);
+  const footLen = otherMast
+    ? Math.round(clamp(Math.abs(mast.xFrac - otherMast.xFrac) * L * 0.85, 2.2, L * 0.42) * 2) / 2
+    : Math.round(clamp(L * 0.40, 2.5, 11) * 2) / 2;
+
+  return {
+    id: `sail_${Date.now().toString(36)}_${index}`,
+    name: `${mast.name} Staysail`,
+    kind: 'jib',
+    mastId: mast.id,
+    trimGroupId: ensureSheetGroup(),
+    zFootFrac: 0.12,
+    zHeadFrac: 0.92,
+    footLength: footLen,
+    headLength: Math.max(1.8, Math.round(footLen * 0.85 * 2) / 2),
+    peakAngleDeg: 24,
+    balanceFrac: 0,
+    hasBoom: false,
+    tackTarget: 'bow',
+    tackHeightFrac: 0.12,
+    fairleadSpreadFrac: 0.60,
+    camberRatio: 0.11,
+    draftPos: 0.40,
+    twistDeg: 6,
+    arealDensityKgM2: 0.36,
+    battenCount: 0,
+    luffMount: 'mast',
+    sailCut: 'triangle',
+    headSpar: 'none',
+    clewLead: otherMast ? 'mastBlock' : 'deckFairleads',
+    clewMastId: otherMast?.id,
+    clewMastHeightFrac: 0.48,
+    peakMastId: otherMast?.id,
+    peakHeightFrac: 0.96,
   };
 }

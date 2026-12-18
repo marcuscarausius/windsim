@@ -1,7 +1,7 @@
 import '../style.css';
 import './designer.css';
 import { applyRuddersDeflection } from '../geometry/mesh';
-import { BuiltSailMesh, buildSailMesh } from '../geometry/sailplan';
+import { BuiltSailMesh, SailTrimState, buildSailMesh } from '../geometry/sailplan';
 import { quatFromEulerZYX, quatRotateVec3, quatToEulerZYX } from '../math/quat';
 import { Vec3, v3Add, v3Dot, v3Len, v3Scale, v3Sub, vec3 } from '../math/vec3';
 import {
@@ -53,11 +53,13 @@ import { OrbitCamera } from '../render/orbitCamera';
 import { DebugLineSegment, RenderOptions, WebGPURenderer } from '../render/webgpuRenderer';
 import { SolverMode } from '../ui/hud';
 import {
+  DesignStep,
   DesignViewOptions,
   DesignerAppMode,
   DesignerUiController,
   TestDriveState,
 } from './designerUi';
+import { buildPayloadIndicatorLines, buildPayloadVisualMesh } from './payloadGeometry';
 import {
   BuiltHullAssembly,
   buildBlueprintMassItems,
@@ -226,6 +228,8 @@ async function bootstrapDesigner(): Promise<void> {
   let selectedMastId: string | null = null;
   let selectedSailId: string | null = null;
   let selectedStayId: string | null = null;
+  let selectedPayloadId: string | null = null;
+  let activeDesignStep: DesignStep = 'hull';
 
   // Build initial hull & rig assembly
   let hullAssembly: BuiltHullAssembly = buildHullAssemblyFromBlueprint(blueprint);
@@ -286,8 +290,16 @@ async function bootstrapDesigner(): Promise<void> {
   let stepOnceRequested = false;
   let simTime = 0;
   let appliedRudderDeg = 0;
-  let lastReefFrac = 0;
+  let lastReefKey = '';
   let lastTrimKey = '';
+
+  const computeReefKey = (t: SailTrimState): string => {
+    const entries = Object.entries(t.sailReefFrac ?? {})
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([id, v]) => `${id}:${v.toFixed(2)}`)
+      .join(',');
+    return `${t.reefFrac.toFixed(2)}|${entries}`;
+  };
 
   let testDrive: TestDriveState = {
     mode: 'sail',
@@ -402,6 +414,7 @@ async function bootstrapDesigner(): Promise<void> {
     } else if (kind === 'rig') {
       renderer.updateRigAndSailMeshes(rigResult.initialSpars, sailMesh);
     }
+    renderer.updatePayloadMesh(buildPayloadVisualMesh(massItems, hullAssembly.sampler));
 
     const calmSea = createDefaultSeaState(0);
     const noDamp = defaultHydroDamping(false);
@@ -437,25 +450,45 @@ async function bootstrapDesigner(): Promise<void> {
 
   function rebuildTestSailsIfNeeded(force = false): void {
     const t = testDrive.sailTrim;
+    const reefKey = computeReefKey(t);
+    const gStr = Object.entries(t.groupAnglesDeg ?? {})
+      .map(([k, v]) => `${k}:${v.toFixed(1)}`)
+      .join(',');
+    const key = `${gStr}_${reefKey}_${t.camberSign}_${clothFsiEnabled}`;
+    const prevMask = (sailMesh.clothTopology?.sails ?? []).map((sr) => (sr.vertCount > 0 ? '1' : '0')).join('');
+    const prevPanelCount = sailMesh.panels.length;
+
     if (clothFsiEnabled && !force) {
-      if (Math.abs(t.reefFrac - lastReefFrac) > 0.01) {
-        lastReefFrac = t.reefFrac;
+      if (reefKey !== lastReefKey) {
+        lastReefKey = reefKey;
+        lastTrimKey = key;
         sailMesh = buildSailMesh(rigResult.sailPlan, t, 2);
+        const newMask = (sailMesh.clothTopology?.sails ?? []).map((sr) => (sr.vertCount > 0 ? '1' : '0')).join('');
+        if (newMask !== prevMask || sailMesh.panels.length !== prevPanelCount) {
+          aeroGPU.reset();
+          aeroCPU.reset();
+        }
         clothGPU.uploadMeshTopology(sailMesh);
         clothCPU.initFromMesh(sailMesh);
         const spars = rigResult.sailPlan.buildSpars(t, sailMesh.positions, sailMesh.clothTopology);
         renderer.updateRigAndSailMeshes(spars, sailMesh);
+      } else if (sailMesh.panels.length === 0 && key !== lastTrimKey) {
+        // All sails currently doused: keep bare spars swinging smoothly with trim/auto-trim!
+        lastTrimKey = key;
+        const spars = rigResult.sailPlan.buildSpars(t, sailMesh.positions, sailMesh.clothTopology);
+        renderer.updateRigMesh(spars);
       }
       return;
     }
-    const gStr = Object.entries(t.groupAnglesDeg ?? {})
-      .map(([k, v]) => `${k}:${v.toFixed(1)}`)
-      .join(',');
-    const key = `${gStr}_${t.reefFrac.toFixed(2)}_${t.camberSign}_${clothFsiEnabled}`;
     if (!force && key === lastTrimKey) return;
     lastTrimKey = key;
-    lastReefFrac = t.reefFrac;
+    lastReefKey = reefKey;
     sailMesh = buildSailMesh(rigResult.sailPlan, t, 2);
+    const newMask = (sailMesh.clothTopology?.sails ?? []).map((sr) => (sr.vertCount > 0 ? '1' : '0')).join('');
+    if (newMask !== prevMask || sailMesh.panels.length !== prevPanelCount) {
+      aeroGPU.reset();
+      aeroCPU.reset();
+    }
     clothGPU.uploadMeshTopology(sailMesh);
     clothCPU.initFromMesh(sailMesh);
     const spars = rigResult.sailPlan.buildSpars(t, sailMesh.positions, sailMesh.clothTopology);
@@ -519,7 +552,7 @@ async function bootstrapDesigner(): Promise<void> {
     clothCPU.initFromMesh(sailMesh);
     const spars = rigResult.sailPlan.buildSpars(testDrive.sailTrim, sailMesh.positions, sailMesh.clothTopology);
     lastTrimKey = '';
-    lastReefFrac = 0;
+    lastReefKey = computeReefKey(testDrive.sailTrim);
 
     wakeConfig = createKelvinWakeConfig(
       Math.max(hullAssembly.sampler.length, hullAssembly.sampler.overallBeam),
@@ -549,6 +582,7 @@ async function bootstrapDesigner(): Promise<void> {
       panelGPU.triCpBuffer,
       aeroGPU.panelCpBuffer,
     );
+    renderer.updatePayloadMesh(buildPayloadVisualMesh(massItems, hullAssembly.sampler));
 
     testRenderOpts = {
       ...testRenderOpts,
@@ -605,7 +639,8 @@ async function bootstrapDesigner(): Promise<void> {
         selectedMastId = blueprint.masts[0]?.id ?? null;
         selectedSailId = blueprint.sails[0]?.id ?? null;
         selectedStayId = blueprint.stays?.[0]?.id ?? null;
-        ui.setBlueprint(blueprint, tplId, tplId !== 'blank_hull');
+        selectedPayloadId = blueprint.mass.customItems[0]?.id ?? null;
+        ui.setBlueprint(blueprint, tplId);
         rebuildDesignScene('hull', true);
       },
       onImportBlueprint: (imported) => {
@@ -613,7 +648,8 @@ async function bootstrapDesigner(): Promise<void> {
         selectedMastId = blueprint.masts[0]?.id ?? null;
         selectedSailId = blueprint.sails[0]?.id ?? null;
         selectedStayId = blueprint.stays?.[0]?.id ?? null;
-        ui.setBlueprint(blueprint, undefined, true);
+        selectedPayloadId = blueprint.mass.customItems[0]?.id ?? null;
+        ui.setBlueprint(blueprint);
         rebuildDesignScene('hull', true);
       },
       onExportBlueprint: () => {
@@ -639,6 +675,10 @@ async function bootstrapDesigner(): Promise<void> {
         selectedMastId = sel.mastId;
         selectedSailId = sel.sailId;
         selectedStayId = sel.stayId ?? null;
+        selectedPayloadId = sel.payloadId ?? null;
+      },
+      onActiveStepChanged: (step) => {
+        activeDesignStep = step;
       },
       onDesignViewOptionsChanged: (opts) => {
         const trimChanged =
@@ -734,6 +774,7 @@ async function bootstrapDesigner(): Promise<void> {
               groupAnglesDeg: { ...(testDrive.sailTrim.groupAnglesDeg ?? {}) },
               groupVangFrac: { ...(testDrive.sailTrim.groupVangFrac ?? {}) },
               groupJibCarFrac: { ...(testDrive.sailTrim.groupJibCarFrac ?? {}) },
+              sailReefFrac: { ...(testDrive.sailTrim.sailReefFrac ?? {}) },
             };
             const cpuMesh = buildSailMesh(rigResult.sailPlan, trimSnap, 2);
             const gpuMesh = buildSailMesh(rigResult.sailPlan, trimSnap, 2);
@@ -820,6 +861,7 @@ async function bootstrapDesigner(): Promise<void> {
         massProps = computeMassProperties(massItems);
         remapStateForNewMassProps(bodyState, oldMass, massProps);
         stability = computeStabilityCurve(hullAssembly.mesh, massProps, 160, 5);
+        renderer.updatePayloadMesh(buildPayloadVisualMesh(massItems, hullAssembly.sampler));
       },
     },
   );
@@ -885,6 +927,17 @@ async function bootstrapDesigner(): Promise<void> {
           selectedStayId,
         );
 
+        const hullOriginW = getHullOriginWorld(bodyState, massProps);
+        const xrayLines = buildPayloadIndicatorLines(
+          massItems,
+          hullOriginW,
+          bodyState.quat,
+          hullAssembly.sampler,
+          selectedPayloadId,
+          true,
+          activeDesignStep === 'payload',
+        );
+
         const designRenderOpts: RenderOptions = {
           vizMode: designViewOpts.wireframeMode ? 2 : 0,
           waterAlpha: 0.0,
@@ -899,6 +952,7 @@ async function bootstrapDesigner(): Promise<void> {
           showRiggingLines: designViewOpts.showRigging,
           clearColor: DESIGN_CLEAR_COLOR,
           customLines: overlayLines,
+          xrayLines,
           cameraFollowHull: false,
         };
 
@@ -1150,6 +1204,22 @@ async function bootstrapDesigner(): Promise<void> {
           hydroGPU.dispatchMetricsOnly(bodyState, massProps, sea, simTime, damping, wakeConfig);
         }
 
+        const testHullOrigin = getHullOriginWorld(bodyState, massProps);
+        const testFrameOpts: RenderOptions = testRenderOpts.showMassBoxes
+          ? {
+              ...testRenderOpts,
+              xrayLines: buildPayloadIndicatorLines(
+                massItems,
+                testHullOrigin,
+                bodyState.quat,
+                hullAssembly.sampler,
+                null,
+                true,
+                false,
+              ),
+            }
+          : testRenderOpts;
+
         renderer.render(
           camera,
           bodyState,
@@ -1162,7 +1232,7 @@ async function bootstrapDesigner(): Promise<void> {
           sea,
           wakeConfig,
           simTime,
-          testRenderOpts,
+          testFrameOpts,
           hullAssembly.sampler.length,
         );
 

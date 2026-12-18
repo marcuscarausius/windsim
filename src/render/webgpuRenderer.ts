@@ -24,6 +24,13 @@ export interface DebugLineSegment {
   bl: number;
 }
 
+export interface ColoredVisualMesh {
+  positions: Float32Array;
+  normals: Float32Array;
+  colors: Float32Array;
+  indices: Uint32Array;
+}
+
 export interface RenderOptions {
   vizMode: HullVizMode;
   waterAlpha: number;
@@ -42,6 +49,8 @@ export interface RenderOptions {
   clearColor?: { r: number; g: number; b: number; a: number };
   /** Optional extra 3D debug/overlay line segments in world coordinates (grid, CE/CLR markers, selection highlights) */
   customLines?: readonly DebugLineSegment[];
+  /** Optional X-ray overlay line segments rendered through solid hull geometry (cargo hold indicators, selected payload frames) */
+  xrayLines?: readonly DebugLineSegment[];
   /** Whether camera follows hull origin XY (defaults to true) */
   cameraFollowHull?: boolean;
 }
@@ -49,6 +58,7 @@ export interface RenderOptions {
 // SceneUniforms: 2 mat4 (32) + 5 vec4 (20) + 4*2 vec4 waves (32) = 84 floats = 336 bytes
 const SCENE_UNIFORM_FLOATS = 84;
 const MAX_DEBUG_LINE_VERTS = 24000;
+const MAX_XRAY_LINE_VERTS = 8000;
 
 export class WebGPURenderer {
   public device!: GPUDevice;
@@ -68,9 +78,11 @@ export class WebGPURenderer {
 
   private hullPipeline!: GPURenderPipeline;
   private rigPipeline!: GPURenderPipeline;
+  private payloadPipeline!: GPURenderPipeline;
   private sailPipeline!: GPURenderPipeline;
   private waterPipeline!: GPURenderPipeline;
   private linePipeline!: GPURenderPipeline;
+  private xrayLinePipeline!: GPURenderPipeline;
 
   private hullVertexBuffer?: GPUBuffer;
   private hullVertexCount = 0;
@@ -78,6 +90,10 @@ export class WebGPURenderer {
   private rigVertexBuffer?: GPUBuffer;
   private rigIndexBuffer?: GPUBuffer;
   private rigIndexCount = 0;
+
+  private payloadVertexBuffer?: GPUBuffer;
+  private payloadIndexBuffer?: GPUBuffer;
+  private payloadIndexCount = 0;
 
   private sailVertexBuffer?: GPUBuffer;
   private sailVertexCount = 0;
@@ -91,6 +107,10 @@ export class WebGPURenderer {
   private lineVertexBuffer!: GPUBuffer;
   private lineData = new Float32Array(MAX_DEBUG_LINE_VERTS * 6);
   private lineVertCount = 0;
+
+  private xrayLineVertexBuffer!: GPUBuffer;
+  private xrayLineData = new Float32Array(MAX_XRAY_LINE_VERTS * 6);
+  private xrayLineVertCount = 0;
 
   private currentHullMesh?: HullMesh;
 
@@ -162,6 +182,12 @@ export class WebGPURenderer {
       label: 'WindSim Render Shaders',
       code: renderWgsl,
     });
+    const compInfo = await shaderModule.getCompilationInfo();
+    for (const msg of compInfo.messages) {
+      if (msg.type === 'error') {
+        console.error(`[WGSL Render Error] L${msg.lineNum}:${msg.linePos} ${msg.message}`);
+      }
+    }
     const pipelineLayout = this.device.createPipelineLayout({
       bindGroupLayouts: [this.bindGroupLayout],
     });
@@ -214,6 +240,33 @@ export class WebGPURenderer {
       fragment: {
         module: shaderModule,
         entryPoint: 'fsRig',
+        targets: [{ format: this.format }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+      multisample: { count: sampleCount },
+    });
+
+    this.payloadPipeline = this.device.createRenderPipeline({
+      label: 'Payload (Cannons & Cargo) Pipeline',
+      layout: pipelineLayout,
+      vertex: {
+        module: shaderModule,
+        entryPoint: 'vsPayload',
+        buffers: [
+          {
+            arrayStride: 9 * 4,
+            attributes: [
+              { shaderLocation: 0, offset: 0, format: 'float32x3' },
+              { shaderLocation: 1, offset: 3 * 4, format: 'float32x3' },
+              { shaderLocation: 2, offset: 6 * 4, format: 'float32x3' },
+            ],
+          },
+        ],
+      },
+      fragment: {
+        module: shaderModule,
+        entryPoint: 'fsPayload',
         targets: [{ format: this.format }],
       },
       primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
@@ -308,6 +361,46 @@ export class WebGPURenderer {
     this.lineVertexBuffer = this.device.createBuffer({
       label: 'Debug Lines VB',
       size: this.lineData.byteLength,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+
+    this.xrayLinePipeline = this.device.createRenderPipeline({
+      label: 'X-Ray Overlay Lines Pipeline',
+      layout: pipelineLayout,
+      vertex: {
+        module: shaderModule,
+        entryPoint: 'vsLines',
+        buffers: [
+          {
+            arrayStride: 6 * 4,
+            attributes: [
+              { shaderLocation: 0, offset: 0, format: 'float32x3' },
+              { shaderLocation: 1, offset: 3 * 4, format: 'float32x3' },
+            ],
+          },
+        ],
+      },
+      fragment: {
+        module: shaderModule,
+        entryPoint: 'fsXrayLines',
+        targets: [
+          {
+            format: this.format,
+            blend: {
+              color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+              alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            },
+          },
+        ],
+      },
+      primitive: { topology: 'line-list' },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
+      multisample: { count: sampleCount },
+    });
+
+    this.xrayLineVertexBuffer = this.device.createBuffer({
+      label: 'X-Ray Lines VB',
+      size: this.xrayLineData.byteLength,
       usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
     });
 
@@ -420,6 +513,48 @@ export class WebGPURenderer {
     } else {
       this.rigIndexCount = 0;
     }
+  }
+
+  public updatePayloadMesh(payload: ColoredVisualMesh | null): void {
+    if (!payload || payload.positions.length === 0 || payload.indices.length === 0) {
+      this.payloadIndexCount = 0;
+      return;
+    }
+    const vertCount = payload.positions.length / 3;
+    this.payloadIndexCount = payload.indices.length;
+    const data = new Float32Array(vertCount * 9);
+    for (let i = 0; i < vertCount; i++) {
+      const dst = i * 9;
+      const src = i * 3;
+      data[dst + 0] = payload.positions[src + 0];
+      data[dst + 1] = payload.positions[src + 1];
+      data[dst + 2] = payload.positions[src + 2];
+      data[dst + 3] = payload.normals[src + 0];
+      data[dst + 4] = payload.normals[src + 1];
+      data[dst + 5] = payload.normals[src + 2];
+      data[dst + 6] = payload.colors[src + 0];
+      data[dst + 7] = payload.colors[src + 1];
+      data[dst + 8] = payload.colors[src + 2];
+    }
+    if (!this.payloadVertexBuffer || this.payloadVertexBuffer.size !== data.byteLength) {
+      this.payloadVertexBuffer?.destroy();
+      this.payloadVertexBuffer = this.device.createBuffer({
+        label: 'Payload VB',
+        size: data.byteLength,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    this.device.queue.writeBuffer(this.payloadVertexBuffer, 0, data);
+
+    if (!this.payloadIndexBuffer || this.payloadIndexBuffer.size !== payload.indices.byteLength) {
+      this.payloadIndexBuffer?.destroy();
+      this.payloadIndexBuffer = this.device.createBuffer({
+        label: 'Payload IB',
+        size: payload.indices.byteLength,
+        usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    this.device.queue.writeBuffer(this.payloadIndexBuffer, 0, payload.indices as GPUAllowSharedBufferSource);
   }
 
   public updateSailClothVertices(sailMesh: BuiltSailMesh): void {
@@ -713,7 +848,11 @@ export class WebGPURenderer {
         const taut = dist >= cable.restLen * 0.96;
         // Boom Vang / Kicker: render diagonally from mast base up to ~34% along the live boom!
         let pAttachLocal = vLocal;
-        if (cable.visualBoomFrac !== undefined && cable.sailIndex < topo.sails.length) {
+        if (
+          cable.visualBoomFrac !== undefined &&
+          cable.sailIndex < topo.sails.length &&
+          topo.sails[cable.sailIndex].vLuffFoot >= 0
+        ) {
           const ti = topo.sails[cable.sailIndex].vLuffFoot * 3;
           const vTack = vec3(pos[ti], pos[ti + 1], pos[ti + 2]);
           pAttachLocal = v3Lerp(vTack, vLocal, cable.visualBoomFrac);
@@ -816,6 +955,34 @@ export class WebGPURenderer {
         this.lineData.subarray(0, this.lineVertCount * 6),
       );
     }
+
+    this.xrayLineVertCount = 0;
+    if (opts.xrayLines && opts.xrayLines.length > 0) {
+      for (const seg of opts.xrayLines) {
+        if (this.xrayLineVertCount + 2 > MAX_XRAY_LINE_VERTS) break;
+        const o = this.xrayLineVertCount * 6;
+        this.xrayLineData[o + 0] = seg.a.x;
+        this.xrayLineData[o + 1] = seg.a.y;
+        this.xrayLineData[o + 2] = seg.a.z;
+        this.xrayLineData[o + 3] = seg.r;
+        this.xrayLineData[o + 4] = seg.g;
+        this.xrayLineData[o + 5] = seg.bl;
+        this.xrayLineData[o + 6] = seg.b.x;
+        this.xrayLineData[o + 7] = seg.b.y;
+        this.xrayLineData[o + 8] = seg.b.z;
+        this.xrayLineData[o + 9] = seg.r;
+        this.xrayLineData[o + 10] = seg.g;
+        this.xrayLineData[o + 11] = seg.bl;
+        this.xrayLineVertCount += 2;
+      }
+      if (this.xrayLineVertCount > 0) {
+        this.device.queue.writeBuffer(
+          this.xrayLineVertexBuffer,
+          0,
+          this.xrayLineData.subarray(0, this.xrayLineVertCount * 6),
+        );
+      }
+    }
   }
 
   public render(
@@ -913,6 +1080,13 @@ export class WebGPURenderer {
       pass.drawIndexed(this.rigIndexCount);
     }
 
+    if (this.payloadVertexBuffer && this.payloadIndexBuffer && this.payloadIndexCount > 0) {
+      pass.setPipeline(this.payloadPipeline);
+      pass.setVertexBuffer(0, this.payloadVertexBuffer);
+      pass.setIndexBuffer(this.payloadIndexBuffer, 'uint32');
+      pass.drawIndexed(this.payloadIndexCount);
+    }
+
     if (this.sailVertexBuffer && this.sailVertexCount > 0) {
       pass.setPipeline(this.sailPipeline);
       pass.setVertexBuffer(0, this.sailVertexBuffer);
@@ -926,16 +1100,16 @@ export class WebGPURenderer {
       pass.drawIndexed(this.waterIndexCount);
     }
 
-    if (opts.customLines) {
-      for (const seg of opts.customLines) {
-        this.pushLine(seg.a, seg.b, seg.r, seg.g, seg.bl);
-      }
-    }
-
     if (this.lineVertCount > 0) {
       pass.setPipeline(this.linePipeline);
       pass.setVertexBuffer(0, this.lineVertexBuffer);
       pass.draw(this.lineVertCount);
+    }
+
+    if (this.xrayLineVertCount > 0) {
+      pass.setPipeline(this.xrayLinePipeline);
+      pass.setVertexBuffer(0, this.xrayLineVertexBuffer);
+      pass.draw(this.xrayLineVertCount);
     }
 
     pass.end();
