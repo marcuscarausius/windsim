@@ -218,6 +218,17 @@ export class HydrostaticsGPU {
     this.device.queue.writeBuffer(this.uniformBuffer, 0, d);
   }
 
+  public uploadCpuTriMetrics(triMetrics: Float32Array): void {
+    if (!this.triMetricsBuffer || triMetrics.length === 0) return;
+    const maxFloats = this.triangleCount * 4;
+    const count = Math.min(maxFloats, triMetrics.length);
+    this.device.queue.writeBuffer(
+      this.triMetricsBuffer,
+      0,
+      triMetrics.subarray(0, count) as Float32Array<ArrayBuffer>,
+    );
+  }
+
   public dispatchMetricsOnly(
     state: RigidBodyState,
     massProps: MassProperties,

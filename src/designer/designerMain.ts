@@ -48,6 +48,11 @@ import {
 } from '../physics/sailClothCpu';
 import { SailClothGPU } from '../physics/sailClothGpu';
 import { StabilitySummary, computeStabilityCurve } from '../physics/stability';
+import {
+  WasmPhysicsRuntime,
+  WasmVesselEngine,
+  loadWasmPhysicsRuntime,
+} from '../physics/wasmPhysics';
 import { createDefaultSeaState } from '../physics/waterSurface';
 import { OrbitCamera } from '../render/orbitCamera';
 import { DebugLineSegment, RenderOptions, WebGPURenderer } from '../render/webgpuRenderer';
@@ -266,6 +271,16 @@ async function bootstrapDesigner(): Promise<void> {
   const clothGPU = new SailClothGPU(renderer.device);
   const clothCPU = new SailClothCPU();
 
+  // Load unified C++17 + Google Highway WASM SIMD128 engine (4-worker pthreads when cross-origin isolated, auto-fallback to 1T)
+  let wasmRuntime: WasmPhysicsRuntime | null = null;
+  let wasmEngine: WasmVesselEngine | null = null;
+  try {
+    wasmRuntime = await loadWasmPhysicsRuntime();
+    wasmEngine = wasmRuntime.createVessel();
+  } catch (err) {
+    console.warn('[WindSim Shipyard] C++ WASM physics failed to load; falling back to WebGPU compute:', err);
+  }
+
   const panelConfig = defaultPanelHydroConfig(true);
   panelConfig.solverIterations = 14;
   const aeroConfig = defaultAeroVlmConfig(true);
@@ -285,7 +300,7 @@ async function bootstrapDesigner(): Promise<void> {
   }
   syncDampingForActiveSolvers();
 
-  let solverMode: SolverMode = 'gpu';
+  let solverMode: SolverMode = wasmEngine ? 'wasm' : 'gpu';
   let paused = false;
   let stepOnceRequested = false;
   let simTime = 0;
@@ -370,6 +385,10 @@ async function bootstrapDesigner(): Promise<void> {
       wakeGPU.uploadMesh(hullAssembly.mesh);
       wakeCPU = new KelvinWakeCPU(wakeConfig);
       hydroGPU.uploadMesh(hullAssembly.mesh);
+      if (wasmEngine) {
+        wasmEngine.uploadHullMesh(hullAssembly.mesh);
+        wasmEngine.setWakeConfig(wakeConfig);
+      }
     }
 
     if (kind === 'hull' || kind === 'rig') {
@@ -446,6 +465,7 @@ async function bootstrapDesigner(): Promise<void> {
     renderer.updateHullVertices(hullAssembly.mesh);
     hydroGPU.updateVertexPositions(hullAssembly.mesh);
     wakeGPU.updateVertexPositions(hullAssembly.mesh);
+    wasmEngine?.updateHullPositions(hullAssembly.mesh);
   }
 
   function rebuildTestSailsIfNeeded(force = false): void {
@@ -467,9 +487,11 @@ async function bootstrapDesigner(): Promise<void> {
         if (newMask !== prevMask || sailMesh.panels.length !== prevPanelCount) {
           aeroGPU.reset();
           aeroCPU.reset();
+          wasmEngine?.resetAero();
         }
         clothGPU.uploadMeshTopology(sailMesh);
         clothCPU.initFromMesh(sailMesh);
+        wasmEngine?.uploadSailMesh(sailMesh);
         const spars = rigResult.sailPlan.buildSpars(t, sailMesh.positions, sailMesh.clothTopology);
         renderer.updateRigAndSailMeshes(spars, sailMesh);
       } else if (sailMesh.panels.length === 0 && key !== lastTrimKey) {
@@ -488,9 +510,11 @@ async function bootstrapDesigner(): Promise<void> {
     if (newMask !== prevMask || sailMesh.panels.length !== prevPanelCount) {
       aeroGPU.reset();
       aeroCPU.reset();
+      wasmEngine?.resetAero();
     }
     clothGPU.uploadMeshTopology(sailMesh);
     clothCPU.initFromMesh(sailMesh);
+    wasmEngine?.uploadSailMesh(sailMesh);
     const spars = rigResult.sailPlan.buildSpars(t, sailMesh.positions, sailMesh.clothTopology);
     renderer.updateRigAndSailMeshes(spars, sailMesh);
   }
@@ -568,6 +592,12 @@ async function bootstrapDesigner(): Promise<void> {
     aeroGPU.reset();
     aeroCPU.reset();
     clothGPU.reset();
+    if (wasmEngine) {
+      wasmEngine.reset();
+      wasmEngine.uploadHullMesh(hullAssembly.mesh);
+      wasmEngine.setWakeConfig(wakeConfig);
+      wasmEngine.uploadSailMesh(sailMesh);
+    }
     lastPanel = null;
     lastAero = null;
     lastCloth = null;
@@ -615,6 +645,7 @@ async function bootstrapDesigner(): Promise<void> {
     applyRuddersDeflection(hullAssembly.basePositions, hullAssembly.mesh, hullAssembly.rudders, 0);
     renderer.updateHullVertices(hullAssembly.mesh);
     hydroGPU.updateVertexPositions(hullAssembly.mesh);
+    wasmEngine?.updateHullPositions(hullAssembly.mesh);
 
     lastPanel = null;
     lastAero = null;
@@ -622,6 +653,7 @@ async function bootstrapDesigner(): Promise<void> {
     wakeGPU.reset();
     panelGPU.reset();
     aeroGPU.reset();
+    wasmEngine?.reset();
 
     ui.setMode('design');
     rebuildDesignScene('rig', true);
@@ -713,6 +745,7 @@ async function bootstrapDesigner(): Promise<void> {
         testRenderOpts = { ...opts, hideWater: false, clearColor: OCEAN_CLEAR_COLOR, cameraFollowHull: true };
       },
       onSolverModeChanged: (mode) => {
+        if (mode === 'wasm' && !wasmEngine) return;
         solverMode = mode;
         wakeGPU.reset();
         wakeCPU.reset();
@@ -720,8 +753,12 @@ async function bootstrapDesigner(): Promise<void> {
         panelCPU.reset();
         aeroGPU.reset();
         aeroCPU.reset();
+        wasmEngine?.reset();
         if (mode === 'gpu') clothGPU.syncStateFromMesh(sailMesh);
-        else clothCPU.initFromMesh(sailMesh);
+        else if (mode === 'wasm') {
+          wasmEngine?.uploadSailMesh(sailMesh);
+          wasmEngine?.syncSailPositions(sailMesh);
+        } else clothCPU.initFromMesh(sailMesh);
       },
       onRunParityCheck: async () => {
         const snapMesh = hullAssembly.mesh;
@@ -736,78 +773,168 @@ async function bootstrapDesigner(): Promise<void> {
         };
         const parityDamp = { ...damping, wakeEnabled: false };
 
-        const t0 = performance.now();
-        const cpuH = computeHydrostaticsCPU(snapMesh, snapState, snapMass, sea, snapTime, parityDamp);
-        const cpuHMs = performance.now() - t0;
-        const t1 = performance.now();
-        const gpuH = await hydroGPU.compute(snapState, snapMass, sea, snapTime, parityDamp, wakeConfig);
-        const gpuHMs = performance.now() - t1;
-        const hFErr = v3Len(v3Sub(gpuH.forceWorld, cpuH.forceWorld)) / Math.max(1, v3Len(cpuH.forceWorld));
-
-        const pCfg = { ...panelConfig, solverIterations: 18 };
-        const tp0 = performance.now();
-        const cpuP = new PanelHydroCPU().solve(snapMesh, snapState, snapMass, pCfg, hullAssembly.sampler.length);
-        const cpuPMs = performance.now() - tp0;
-        panelGPU.reset();
-        const tp1 = performance.now();
-        const gpuP = await panelGPU.solve(snapMesh, snapState, snapMass, pCfg, hullAssembly.sampler.length);
-        const gpuPMs = performance.now() - tp1;
-        const pFErr = v3Len(v3Sub(gpuP.forceWorld, cpuP.forceWorld)) / Math.max(10, v3Len(cpuP.forceWorld));
-
-        let aeroLine = '3D UVLM: (no sails)';
-        let clothLine = 'XPBD Cloth: (no sails)';
-        if (sailMesh.panels.length > 0 && windConfig.trueWindSpeed10 > 0.1) {
-          const aCfg = { ...aeroConfig, solverIterations: 18 };
-          const ta0 = performance.now();
-          const cpuA = new AeroVlmCPU().solve(sailMesh, snapState, snapMass, windConfig, aCfg, 0.016);
-          const cpuAMs = performance.now() - ta0;
-          aeroGPU.reset();
-          const ta1 = performance.now();
-          const gpuA = await aeroGPU.solve(sailMesh, snapState, snapMass, windConfig, aCfg, 0.016);
-          const gpuAMs = performance.now() - ta1;
-          const aFErr = v3Len(v3Sub(gpuA.forceWorld, cpuA.forceWorld)) / Math.max(1, v3Len(cpuA.forceWorld));
-          aeroLine = `3D UVLM (${gpuA.panelCount}p): CPU ${cpuAMs.toFixed(1)}ms · GPU ${gpuAMs.toFixed(1)}ms | F ${(aFErr * 100).toExponential(1)}%`;
-
-          if (sailMesh.clothTopology) {
-            const trimSnap = {
-              ...testDrive.sailTrim,
-              groupAnglesDeg: { ...(testDrive.sailTrim.groupAnglesDeg ?? {}) },
-              groupVangFrac: { ...(testDrive.sailTrim.groupVangFrac ?? {}) },
-              groupJibCarFrac: { ...(testDrive.sailTrim.groupJibCarFrac ?? {}) },
-              sailReefFrac: { ...(testDrive.sailTrim.sailReefFrac ?? {}) },
-            };
-            const cpuMesh = buildSailMesh(rigResult.sailPlan, trimSnap, 2);
-            const gpuMesh = buildSailMesh(rigResult.sailPlan, trimSnap, 2);
-            const pClothCpu = new SailClothCPU();
-            pClothCpu.initFromMesh(cpuMesh);
-            const pClothGpu = new SailClothGPU(renderer.device);
-            pClothGpu.uploadMeshTopology(gpuMesh);
-
-            const tc0 = performance.now();
-            pClothCpu.step(rigResult.sailPlan, trimSnap, cpuMesh, snapState, cpuA.panelForces, 0.016, clothConfig);
-            const cpuCMs = performance.now() - tc0;
-            const tc1 = performance.now();
-            await pClothGpu.step(rigResult.sailPlan, trimSnap, gpuMesh, snapState, cpuA.panelForces, 0.016, clothConfig);
-            const gpuCMs = performance.now() - tc1;
-            pClothGpu.destroy();
-
-            let diffSq = 0, refSq = 0;
-            for (let i = 0; i < cpuMesh.positions.length; i++) {
-              const d = gpuMesh.positions[i] - cpuMesh.positions[i];
-              diffSq += d * d;
-              refSq += cpuMesh.positions[i] * cpuMesh.positions[i];
-            }
-            const cRelErr = Math.sqrt(diffSq) / Math.max(1e-4, Math.sqrt(refSq));
-            clothLine = `XPBD Cloth (${cpuMesh.clothTopology?.vertCount ?? 0}v): CPU ${cpuCMs.toFixed(1)}ms · GPU ${gpuCMs.toFixed(1)}ms | Pos ${(cRelErr * 100).toExponential(1)}%`;
-          }
+        const parityWasm = wasmRuntime ? wasmRuntime.createVessel() : null;
+        if (parityWasm) {
+          parityWasm.uploadHullMesh(snapMesh);
+          parityWasm.setWakeConfig(wakeConfig);
         }
 
-        return [
-          `Hydro (${snapMesh.triangleCount}t): CPU ${cpuHMs.toFixed(1)}ms · GPU ${gpuHMs.toFixed(1)}ms | F ${(hFErr * 100).toExponential(1)}%`,
-          `3D BEM (${gpuP.activePanelCount}p): CPU ${cpuPMs.toFixed(0)}ms · GPU ${gpuPMs.toFixed(1)}ms | F ${(pFErr * 100).toExponential(1)}%`,
-          aeroLine,
-          clothLine,
-        ].join('\n');
+        try {
+          // 1. Hydrostatics: CPU vs WASM vs GPU
+          const t0 = performance.now();
+          const cpuH = computeHydrostaticsCPU(snapMesh, snapState, snapMass, sea, snapTime, parityDamp);
+          const cpuHMs = performance.now() - t0;
+          let wasmHLine = '';
+          if (parityWasm) {
+            const tw0 = performance.now();
+            const wasmH = parityWasm.computeHydrostatics(snapState, snapMass, sea, snapTime, parityDamp, false);
+            const wasmHMs = performance.now() - tw0;
+            const whErr = v3Len(v3Sub(wasmH.forceWorld, cpuH.forceWorld)) / Math.max(1, v3Len(cpuH.forceWorld));
+            wasmHLine = ` · WASM ${wasmHMs.toFixed(2)}ms (${(whErr * 100).toExponential(1)}%)`;
+          }
+          const t1 = performance.now();
+          const gpuH = await hydroGPU.compute(snapState, snapMass, sea, snapTime, parityDamp, wakeConfig);
+          const gpuHMs = performance.now() - t1;
+          const hFErr = v3Len(v3Sub(gpuH.forceWorld, cpuH.forceWorld)) / Math.max(1, v3Len(cpuH.forceWorld));
+
+          // 2. Kelvin Wake 128x128: CPU vs WASM
+          let wakeLine = 'Wake (128²): (WASM unavailable)';
+          if (parityWasm) {
+            const refWake = new KelvinWakeCPU(wakeConfig);
+            const twc0 = performance.now();
+            refWake.scatterHullSources(snapMesh, snapState, snapMass, sea, snapTime);
+            refWake.stepSpectral(0.016, snapState.posCG.x, snapState.posCG.y);
+            const cpuWMs = performance.now() - twc0;
+            const tww0 = performance.now();
+            parityWasm.stepKelvinWake(snapState, snapMass, sea, snapTime, 0.016);
+            const wasmWMs = performance.now() - tww0;
+            const wSurf = parityWasm.getWakeEtaSurface();
+            let wDiff = 0, wRef = 0;
+            for (let i = 0; i < refWake.etaSurface.length; i++) {
+              const d = wSurf[i] - refWake.etaSurface[i];
+              wDiff += d * d;
+              wRef += refWake.etaSurface[i] * refWake.etaSurface[i];
+            }
+            const wErr = Math.sqrt(wDiff) / Math.max(1e-6, Math.sqrt(wRef));
+            wakeLine = `Wake (128²): CPU ${cpuWMs.toFixed(1)}ms · WASM ${wasmWMs.toFixed(2)}ms | η ${(wErr * 100).toExponential(1)}%`;
+          }
+
+          // 3. 3D Hull BEM: CPU vs WASM vs GPU
+          const pCfg = { ...panelConfig, solverIterations: 18 };
+          const tp0 = performance.now();
+          const cpuP = new PanelHydroCPU().solve(snapMesh, snapState, snapMass, pCfg, hullAssembly.sampler.length);
+          const cpuPMs = performance.now() - tp0;
+          let wasmPLine = '';
+          if (parityWasm) {
+            const tpw0 = performance.now();
+            const wasmP = parityWasm.solvePanelHydro(snapState, snapMass, pCfg, hullAssembly.sampler.length);
+            const wasmPMs = performance.now() - tpw0;
+            const wpErr = v3Len(v3Sub(wasmP.forceWorld, cpuP.forceWorld)) / Math.max(10, v3Len(cpuP.forceWorld));
+            wasmPLine = ` · WASM ${wasmPMs.toFixed(1)}ms (${(wpErr * 100).toExponential(1)}%)`;
+          }
+          panelGPU.reset();
+          const tp1 = performance.now();
+          const gpuP = await panelGPU.solve(snapMesh, snapState, snapMass, pCfg, hullAssembly.sampler.length);
+          const gpuPMs = performance.now() - tp1;
+          const pFErr = v3Len(v3Sub(gpuP.forceWorld, cpuP.forceWorld)) / Math.max(10, v3Len(cpuP.forceWorld));
+
+          let aeroLine = '3D UVLM: (no sails)';
+          let clothLine = 'XPBD Cloth: (no sails)';
+          if (sailMesh.panels.length > 0 && windConfig.trueWindSpeed10 > 0.1) {
+            const aCfg = { ...aeroConfig, solverIterations: 18 };
+            const ta0 = performance.now();
+            const cpuA = new AeroVlmCPU().solve(sailMesh, snapState, snapMass, windConfig, aCfg, 0.016);
+            const cpuAMs = performance.now() - ta0;
+
+            let wasmALine = '';
+            if (parityWasm) {
+              parityWasm.uploadSailMesh(sailMesh);
+              parityWasm.syncSailPositions(sailMesh);
+              const taw0 = performance.now();
+              const wasmA = parityWasm.solveAeroVlm(snapState, snapMass, windConfig, aCfg, 0.016, false);
+              const wasmAMs = performance.now() - taw0;
+              const waErr = v3Len(v3Sub(wasmA.forceWorld, cpuA.forceWorld)) / Math.max(1, v3Len(cpuA.forceWorld));
+              wasmALine = ` · WASM ${wasmAMs.toFixed(2)}ms (${(waErr * 100).toExponential(1)}%)`;
+            }
+
+            aeroGPU.reset();
+            const ta1 = performance.now();
+            const gpuA = await aeroGPU.solve(sailMesh, snapState, snapMass, windConfig, aCfg, 0.016);
+            const gpuAMs = performance.now() - ta1;
+            const aFErr = v3Len(v3Sub(gpuA.forceWorld, cpuA.forceWorld)) / Math.max(1, v3Len(cpuA.forceWorld));
+            aeroLine = `3D UVLM (${gpuA.panelCount}p): CPU ${cpuAMs.toFixed(1)}ms${wasmALine} · GPU ${gpuAMs.toFixed(1)}ms (${(aFErr * 100).toExponential(1)}%)`;
+
+            if (sailMesh.clothTopology) {
+              const trimSnap = {
+                ...testDrive.sailTrim,
+                groupAnglesDeg: { ...(testDrive.sailTrim.groupAnglesDeg ?? {}) },
+                groupVangFrac: { ...(testDrive.sailTrim.groupVangFrac ?? {}) },
+                groupJibCarFrac: { ...(testDrive.sailTrim.groupJibCarFrac ?? {}) },
+                sailReefFrac: { ...(testDrive.sailTrim.sailReefFrac ?? {}) },
+              };
+              const cpuMesh = buildSailMesh(rigResult.sailPlan, trimSnap, 2);
+              const gpuMesh = buildSailMesh(rigResult.sailPlan, trimSnap, 2);
+              const pClothCpu = new SailClothCPU();
+              pClothCpu.initFromMesh(cpuMesh);
+              const pClothGpu = new SailClothGPU(renderer.device);
+              pClothGpu.uploadMeshTopology(gpuMesh);
+
+              const tc0 = performance.now();
+              pClothCpu.step(rigResult.sailPlan, trimSnap, cpuMesh, snapState, cpuA.panelForces, 0.016, clothConfig);
+              const cpuCMs = performance.now() - tc0;
+
+              let wasmCLine = '';
+              if (parityWasm) {
+                const wasmMesh = buildSailMesh(rigResult.sailPlan, trimSnap, 2);
+                parityWasm.uploadSailMesh(wasmMesh);
+                const tcw0 = performance.now();
+                parityWasm.stepSailCloth(
+                  rigResult.sailPlan,
+                  trimSnap,
+                  wasmMesh,
+                  snapState,
+                  snapMass,
+                  cpuA.panelForces,
+                  0.016,
+                  clothConfig,
+                );
+                const wasmCMs = performance.now() - tcw0;
+                let wDiff = 0, wRef = 0;
+                for (let i = 0; i < cpuMesh.positions.length; i++) {
+                  const d = wasmMesh.positions[i] - cpuMesh.positions[i];
+                  wDiff += d * d;
+                  wRef += cpuMesh.positions[i] * cpuMesh.positions[i];
+                }
+                const wcErr = Math.sqrt(wDiff) / Math.max(1e-4, Math.sqrt(wRef));
+                wasmCLine = ` · WASM ${wasmCMs.toFixed(2)}ms (${(wcErr * 100).toExponential(1)}%)`;
+              }
+
+              const tc1 = performance.now();
+              await pClothGpu.step(rigResult.sailPlan, trimSnap, gpuMesh, snapState, cpuA.panelForces, 0.016, clothConfig);
+              const gpuCMs = performance.now() - tc1;
+              pClothGpu.destroy();
+
+              let diffSq = 0, refSq = 0;
+              for (let i = 0; i < cpuMesh.positions.length; i++) {
+                const d = gpuMesh.positions[i] - cpuMesh.positions[i];
+                diffSq += d * d;
+                refSq += cpuMesh.positions[i] * cpuMesh.positions[i];
+              }
+              const cRelErr = Math.sqrt(diffSq) / Math.max(1e-4, Math.sqrt(refSq));
+              clothLine = `XPBD Cloth (${cpuMesh.clothTopology?.vertCount ?? 0}v): CPU ${cpuCMs.toFixed(1)}ms${wasmCLine} · GPU ${gpuCMs.toFixed(1)}ms (${(cRelErr * 100).toExponential(1)}%)`;
+            }
+          }
+
+          return [
+            `Hydro (${snapMesh.triangleCount}t): CPU ${cpuHMs.toFixed(1)}ms${wasmHLine} · GPU ${gpuHMs.toFixed(1)}ms (${(hFErr * 100).toExponential(1)}%)`,
+            wakeLine,
+            `3D BEM (${gpuP.activePanelCount}p): CPU ${cpuPMs.toFixed(0)}ms${wasmPLine} · GPU ${gpuPMs.toFixed(1)}ms (${(pFErr * 100).toExponential(1)}%)`,
+            aeroLine,
+            clothLine,
+          ].join('\n');
+        } finally {
+          parityWasm?.destroy();
+        }
       },
       onWakeEnabledChanged: (enabled) => {
         damping.wakeEnabled = enabled;
@@ -815,6 +942,7 @@ async function bootstrapDesigner(): Promise<void> {
         if (!enabled) {
           wakeGPU.reset();
           wakeCPU.reset();
+          wasmEngine?.resetWake();
         }
       },
       onPanelBemEnabledChanged: (enabled) => {
@@ -824,6 +952,7 @@ async function bootstrapDesigner(): Promise<void> {
           lastPanel = null;
           panelGPU.reset();
           panelCPU.reset();
+          wasmEngine?.resetPanel();
         }
       },
       onClothFsiEnabledChanged: (enabled) => {
@@ -838,6 +967,7 @@ async function bootstrapDesigner(): Promise<void> {
         aeroConfig.enableFreeWake = enabled;
         aeroGPU.freeWake.reset();
         aeroCPU.freeWake.reset();
+        wasmEngine?.resetFreeWake();
       },
       onTogglePause: () => {
         paused = !paused;
@@ -865,6 +995,9 @@ async function bootstrapDesigner(): Promise<void> {
       },
     },
   );
+
+  // Inform UI about C++ Highway WASM backend availability (active by default in Shipyard!)
+  ui.setWasmStatus(Boolean(wasmRuntime), wasmRuntime ? wasmRuntime.shortLabel : 'C++ WASM', solverMode === 'wasm');
 
   // Initial upload & studio camera framing
   rebuildDesignScene('hull', true);
@@ -976,7 +1109,7 @@ async function bootstrapDesigner(): Promise<void> {
         const shouldStep = !paused || stepOnceRequested;
         if (shouldStep) {
           stepOnceRequested = false;
-          const substeps = solverMode === 'gpu' ? 2 : 1;
+          const substeps = solverMode === 'cpu' ? 1 : 2;
           const dt = Math.min(frameDt, 1 / 45) / substeps;
           const tCompStart = performance.now();
 
@@ -1043,6 +1176,14 @@ async function bootstrapDesigner(): Promise<void> {
                 panelConfig,
                 hullAssembly.sampler.length,
               );
+            } else if (solverMode === 'wasm' && wasmEngine) {
+              lastPanel = wasmEngine.solvePanelHydro(
+                bodyState,
+                massProps,
+                panelConfig,
+                hullAssembly.sampler.length,
+              );
+              panelGPU.uploadCpuCp(lastPanel.triCp);
             } else {
               lastPanel = panelCPU.solve(
                 hullAssembly.mesh,
@@ -1062,6 +1203,16 @@ async function bootstrapDesigner(): Promise<void> {
             const dtAero = Math.min(frameDt, 1 / 35);
             if (solverMode === 'gpu') {
               lastAero = await aeroGPU.solve(sailMesh, bodyState, massProps, windConfig, aeroConfig, dtAero);
+            } else if (solverMode === 'wasm' && wasmEngine) {
+              lastAero = wasmEngine.solveAeroVlm(
+                bodyState,
+                massProps,
+                windConfig,
+                aeroConfig,
+                dtAero,
+                clothFsiEnabled && Boolean(sailMesh.clothTopology),
+              );
+              aeroGPU.uploadCpuCp(lastAero.panelCp);
             } else {
               lastAero = aeroCPU.solve(sailMesh, bodyState, massProps, windConfig, aeroConfig, dtAero);
               aeroGPU.uploadCpuCp(lastAero.panelCp);
@@ -1076,6 +1227,17 @@ async function bootstrapDesigner(): Promise<void> {
                   sailMesh,
                   bodyState,
                   fCloth,
+                  dtAero,
+                  clothConfig,
+                );
+              } else if (solverMode === 'wasm' && wasmEngine) {
+                lastCloth = wasmEngine.stepSailCloth(
+                  rigResult.sailPlan,
+                  testDrive.sailTrim,
+                  sailMesh,
+                  bodyState,
+                  massProps,
+                  null,
                   dtAero,
                   clothConfig,
                 );
@@ -1119,6 +1281,18 @@ async function bootstrapDesigner(): Promise<void> {
                 wakeGPU.step(bodyState, massProps, sea, simTime, dt);
               }
               lastHydro = await hydroGPU.compute(bodyState, massProps, sea, simTime, damping, wakeConfig);
+            } else if (solverMode === 'wasm' && wasmEngine) {
+              const isLastSub = s === substeps - 1;
+              if (damping.wakeEnabled) {
+                const packedWake = wasmEngine.stepKelvinWake(bodyState, massProps, sea, simTime, dt);
+                if (isLastSub) {
+                  wakeGPU.uploadBandsPacked(packedWake);
+                }
+              }
+              lastHydro = wasmEngine.computeHydrostatics(bodyState, massProps, sea, simTime, damping, isLastSub);
+              if (isLastSub && lastHydro.triMetrics) {
+                hydroGPU.uploadCpuTriMetrics(lastHydro.triMetrics);
+              }
             } else {
               if (damping.wakeEnabled) {
                 wakeCPU.scatterHullSources(hullAssembly.mesh, bodyState, massProps, sea, simTime);
@@ -1146,6 +1320,7 @@ async function bootstrapDesigner(): Promise<void> {
             if (!hydroOk) {
               wakeGPU.reset();
               wakeCPU.reset();
+              wasmEngine?.resetWake();
             }
             let totalForce = hydroOk ? v3Add(lastHydro.forceWorld, gravityForce(massProps)) : vec3(0, 0, 0);
             let totalTorque = hydroOk ? lastHydro.torqueWorld : vec3(0, 0, 0);
@@ -1157,6 +1332,7 @@ async function bootstrapDesigner(): Promise<void> {
               } else {
                 panelGPU.reset();
                 panelCPU.reset();
+                wasmEngine?.resetPanel();
                 lastPanel = null;
               }
             }
@@ -1169,6 +1345,7 @@ async function bootstrapDesigner(): Promise<void> {
                 } else {
                   aeroGPU.reset();
                   aeroCPU.reset();
+                  wasmEngine?.resetAero();
                   lastAero = null;
                 }
               }
@@ -1185,7 +1362,11 @@ async function bootstrapDesigner(): Promise<void> {
               totalForce = v3Add(totalForce, v3Scale(fwdH, driveForceMag));
             }
 
-            stepRigidBodyStabilized(bodyState, massProps, totalForce, totalTorque, dt);
+            if (solverMode === 'wasm' && wasmEngine) {
+              wasmEngine.stepRigidBodyStabilized(bodyState, massProps, totalForce, totalTorque, dt);
+            } else {
+              stepRigidBodyStabilized(bodyState, massProps, totalForce, totalTorque, dt);
+            }
 
             if (!isFiniteRigidBody(bodyState)) {
               console.warn('[WindSim Shipyard] Non-finite rigid body state recovered to equilibrium.');
@@ -1289,6 +1470,10 @@ async function bootstrapDesigner(): Promise<void> {
               fps: fpsSmooth,
               computeMs: computeMsSmooth,
               solverMode,
+              solverLabel:
+                solverMode === 'wasm' && wasmRuntime
+                  ? wasmRuntime.shortLabel
+                  : solverMode.toUpperCase(),
               triCount: hullAssembly.mesh.triangleCount,
             },
             stability,

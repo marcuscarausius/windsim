@@ -11,7 +11,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "bench:cpu": "node bench/runTs.mjs bench/profileSailboatCpu.ts",
-    "bench:export-bem": "node bench/runTs.mjs bench/exportBemCases.ts"
+    "bench:wasm": "node bench/runTs.mjs bench/profileSailboatWasm.ts",
+    "bench:export-bem": "node bench/runTs.mjs bench/exportBemCases.ts",
+    "build:wasm": "powershell -ExecutionPolicy Bypass -File scripts/build-wasm.ps1"
   },
   "devDependencies": {
     "@webgpu/types": "^0.1.50",

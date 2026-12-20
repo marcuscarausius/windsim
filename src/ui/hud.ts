@@ -4,7 +4,7 @@ import { MassItem, MassProperties } from '../physics/mass';
 import { StabilitySummary } from '../physics/stability';
 import { HullVizMode, RenderOptions } from '../render/webgpuRenderer';
 
-export type SolverMode = 'gpu' | 'cpu';
+export type SolverMode = 'gpu' | 'wasm' | 'cpu';
 export type SimDriveMode = 'sail' | 'thrust' | 'tow';
 
 export interface DriveControlsState {
@@ -85,6 +85,7 @@ export interface TelemetrySnapshot {
   fps: number;
   computeMs: number;
   solverMode: SolverMode;
+  solverLabel?: string;
   triCount: number;
 }
 
@@ -105,6 +106,7 @@ export class HudController {
   private parityEl!: HTMLElement;
   private pauseBtn!: HTMLButtonElement;
   private gpuBtn!: HTMLButtonElement;
+  private wasmBtn!: HTMLButtonElement;
   private cpuBtn!: HTMLButtonElement;
   private addDeckBtn!: HTMLButtonElement;
 
@@ -503,36 +505,46 @@ export class HudController {
     left.appendChild(driveSec);
     this.syncModeUI();
 
-    // Solver & 3-Engine Parity Check
+    // Solver & 5-Engine Parity Check
     const solverSec = document.createElement('div');
     solverSec.className = 'section';
-    solverSec.innerHTML = `<div class="section-title">GPU / CPU Compute Solvers</div>`;
+    solverSec.innerHTML = `<div class="section-title">Compute Backend (GPU / C++ WASM / CPU)</div>`;
     const solverRow = document.createElement('div');
     solverRow.className = 'btn-row';
     this.gpuBtn = document.createElement('button');
-    this.gpuBtn.textContent = 'GPU Compute (WGSL)';
+    this.gpuBtn.textContent = 'GPU (WGSL)';
     this.gpuBtn.className = 'active';
+    this.wasmBtn = document.createElement('button');
+    this.wasmBtn.textContent = 'C++ WASM';
+    this.wasmBtn.disabled = true;
     this.cpuBtn = document.createElement('button');
-    this.cpuBtn.textContent = 'CPU Reference';
+    this.cpuBtn.textContent = 'CPU Ref';
+    const activateSolverBtn = (mode: SolverMode) => {
+      this.gpuBtn.classList.toggle('active', mode === 'gpu');
+      this.wasmBtn.classList.toggle('active', mode === 'wasm');
+      this.cpuBtn.classList.toggle('active', mode === 'cpu');
+    };
     this.gpuBtn.addEventListener('click', () => {
-      this.gpuBtn.classList.add('active');
-      this.cpuBtn.classList.remove('active');
+      activateSolverBtn('gpu');
       this.cb.onSolverModeChange('gpu');
     });
+    this.wasmBtn.addEventListener('click', () => {
+      activateSolverBtn('wasm');
+      this.cb.onSolverModeChange('wasm');
+    });
     this.cpuBtn.addEventListener('click', () => {
-      this.cpuBtn.classList.add('active');
-      this.gpuBtn.classList.remove('active');
+      activateSolverBtn('cpu');
       this.cb.onSolverModeChange('cpu');
     });
-    solverRow.append(this.gpuBtn, this.cpuBtn);
+    solverRow.append(this.gpuBtn, this.wasmBtn, this.cpuBtn);
 
     const parityBtn = document.createElement('button');
-    parityBtn.textContent = 'Run 4-Solver CPU vs GPU Parity';
+    parityBtn.textContent = 'Run 5-Solver Parity (CPU · WASM · GPU)';
     this.parityEl = document.createElement('div');
     this.parityEl.className = 'parity-box';
-    this.parityEl.textContent = 'Verifies Hydro + 3D BEM + 3D UVLM + XPBD Cloth.';
+    this.parityEl.textContent = 'Verifies Hydro + Wake + BEM + UVLM + Cloth.';
     parityBtn.addEventListener('click', async () => {
-      this.parityEl.textContent = 'Running 4-solver parity check...';
+      this.parityEl.textContent = 'Running 5-solver parity check...';
       this.parityEl.textContent = await this.cb.onRunParityCheck();
     });
     solverSec.append(solverRow, parityBtn, this.parityEl);
@@ -977,7 +989,7 @@ export class HudController {
         <div class="stat-val ${gmClass}">${Math.abs(t.heelDeg).toFixed(1)}°${heelSide} · ${Math.abs(t.trimDeg).toFixed(1)}°${trimDir} · ${t.gmMeters.toFixed(2)}m</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">${t.solverMode.toUpperCase()} (${t.clothVerts}c+${t.sailPanels}s+${t.activePanels}h) / FPS</div>
+        <div class="stat-label">${t.solverLabel ?? t.solverMode.toUpperCase()} (${t.clothVerts}c+${t.sailPanels}s+${t.activePanels}h) / FPS</div>
         <div class="stat-val">${t.computeMs.toFixed(1)} ms · ${Math.round(t.fps)}</div>
       </div>
     `;
@@ -1057,5 +1069,15 @@ export class HudController {
     ctx.lineTo(hx, h - padB);
     ctx.stroke();
     ctx.setLineDash([]);
+  }
+
+  public setWasmStatus(available: boolean, label = 'C++ WASM', active = false): void {
+    this.wasmBtn.disabled = !available;
+    this.wasmBtn.textContent = label;
+    if (active && available) {
+      this.wasmBtn.classList.add('active');
+      this.gpuBtn.classList.remove('active');
+      this.cpuBtn.classList.remove('active');
+    }
   }
 }

@@ -1,6 +1,6 @@
 # WindSim Sailboat Simulation — Numerical Design, Algorithms & Verification Reference
 
-This document is the deep mathematical, algorithmic, and verification companion to [ARCHITECTURE.md](./ARCHITECTURE.md) for WindSim's GPU-accelerated sailing simulation (`index.html`, `src/physics/`, `src/geometry/`, `tests/`). It explains **which** numerical methods govern each of the 5 coupled physics passes, **how** they are discretized across the paired TypeScript CPU reference solvers and WebGPU (`WGSL`) compute shaders, **why** specific stabilization guards exist, and **how** the codebase validates physical fidelity and CPU–GPU parity.
+This document is the deep mathematical, algorithmic, and verification companion to [ARCHITECTURE.md](./ARCHITECTURE.md) for WindSim's sailing simulation (`index.html`, `designer.html`, `src/physics/`, `native/`, `src/geometry/`, `tests/`). It explains **which** numerical methods govern each of the 5 coupled physics passes, **how** they are discretized across the TypeScript CPU reference solvers, the portable C++17 + Google Highway WASM SIMD128 engine ([NATIVE_PHYSICS_PLAN.md](./NATIVE_PHYSICS_PLAN.md)), and the WebGPU (`WGSL`) compute shaders, **why** specific stabilization guards exist, and **how** the codebase validates physical fidelity and CPU–WASM–GPU parity.
 
 > For a systematic audit of the assumptions baked into these algorithms—and how hard each is to remove for a freeform "KSP-style" ship designer—see [SAILBOAT_ASSUMPTIONS.md](./SAILBOAT_ASSUMPTIONS.md).
 
@@ -303,9 +303,9 @@ All WebGPU shaders strictly obey default `maxStorageBuffersPerShaderStage = 8`, 
 
 ---
 
-## 9. Verification, Analytical Validation & CPU–GPU Parity Strategy
+## 9. Verification, Analytical Validation & CPU–WASM–GPU Parity Strategy
 
-WindSim validates numerical correctness across **four complementary tiers** (30 automated sailing Vitest unit tests + 8 Shipyard designer tests + live WebGPU 4-solver parity diagnostics):
+WindSim validates numerical correctness across **four complementary tiers** (30 automated sailing Vitest unit tests + 14 Shipyard designer tests + 7 automated C++/WASM ST & 4T MT parity tests + live in-app 5-solver `CPU · WASM · GPU` parity diagnostics):
 
 ### Tier 1 — Exact Analytical Solutions & Mathematical Conservation Laws
 - **3D Math & Mass (`tests/math.test.ts` [2], `tests/mass.test.ts` [3]):** ZYX Euler quaternion round-trip and starboard-heel sign; $3\times 3$ matrix inversion; exact cuboid inertia and parallel-axis theorem; stationary world hull origin across dynamic cargo mass shifts.
@@ -324,14 +324,15 @@ WindSim validates numerical correctness across **four complementary tiers** (30 
 - **Gale Knockdown & Overlapping-Sail Regularization (`tests/aeroVlm.test.ts` [2]):** Sloop initialized at $75^\circ$ knockdown in a 35 kn gale + swell stays strictly finite and velocity-bounded across 60 coupled steps; length-independent Vatistas ($n = 2$, $r_{\text{phys}} = 0.14\text{ m}$) inter-sail core retains $> 99.5\%$ exact Biot–Savart velocity at a tight `0.6 m` slot even on an `80 m` steady wake leg while bounding filament crossings (`< 45%` peak at `3 cm`), and two cambered sails stacked `1 cm` apart solve with bounded circulation and zero $\pm\Gamma$ checkerboard sign flips.
 - **Coupled Full-Ship Sailing & Sheet Dynamics (`tests/sailClothFsi.test.ts` [3]):** Sloop CST mean warp strain `< 4%` in 24 kn beam wind with taut sheet tension; 36 m Frigate driven cleanly between `10.0–15.5 kn` (`< 40°` heel) in 35 kn beam wind under full coupled Cloth + UVLM + Kelvin Wake + ITTC-57 (calibrated against the old linear-damping bug: Frigate straight-ahead viscous drag verified in `6–16 kN`); Cutter brisk taut boom swing (`> 40°`, `> 95%` sheet length) on ease-out, `< 1°` overshoot on rapid haul-in, and strictly monotonic jib sheet easing.
 
-### Tier 4 — Live In-App 4-Solver CPU-vs-GPU Parity Verification
-Because headless Node/Vitest has no WebGPU device, GPU shader fidelity is validated live in-browser via `onRunParityCheck()` in [src/main.ts](src/main.ts) (lines 326–412), which captures an exact frozen snapshot of `(mesh, state, massProps, sea, wind, trim)` and compares CPU reference vs. GPU compute side-by-side:
+### Tier 4 — Automated WASM ST/MT & Live In-App 5-Solver Parity Verification
+Automated Node/Vitest parity tests in [tests/wasmPhysics.test.ts](tests/wasmPhysics.test.ts) validate all 5 C++17 + Highway WASM SIMD128 solvers (both 1T ST and 4T Pthreads MT) directly against the TypeScript CPU reference on every `npm test` run. Because headless Node/Vitest has no WebGPU device, WGSL shader fidelity alongside WASM is additionally validated live in-browser via the 5-solver parity harness in [src/main.ts](src/main.ts) and [src/designer/designerMain.ts](src/designer/designerMain.ts), which captures an exact frozen snapshot of `(mesh, state, massProps, sea, wind, trim)` and compares CPU reference, WASM (`4T`/`1T`), and GPU compute side-by-side:
 
-| Solver | Parity Metric | Typical Observed Error | Physical / Numerical Source of Residual Discrepancy |
+| Solver | Parity Metric | Typical Observed Error (WASM / GPU vs. CPU) | Physical / Numerical Source of Residual Discrepancy |
 | :--- | :--- | :---: | :--- |
-| **Hydrostatics** | Relative 3D force vector diff | `~3×10⁻⁶%` | Pure `float32` vs `float64` accumulation rounding |
-| **3D Hull BEM** | Relative 3D force vector diff | `~0.1–0.2%` | GPU packs 3+5 smooth neighbors vs CPU 3+9; GPU BiCGSTAB `tolSq = 1e-7` vs CPU `1e-10` |
-| **3D Sail UVLM** | Relative force / torque diff | `~0.003–0.008%` | `float32` Biot–Savart & BiCGSTAB convergence floor |
-| **XPBD Cloth (10 substeps)** | Relative vertex position L2 diff | `~0.015–0.08%` | 10-substep `float32` nonlinear constraint projection drift |
+| **Hydrostatics** | Relative 3D force vector diff | `~10⁻⁸%` (WASM) / `~3×10⁻⁶%` (GPU) | `float32`/`float64` accumulation rounding |
+| **2D Kelvin Wake** | Relative surface elevation diff | `~2×10⁻⁵%` (WASM) / `< 10⁻³%` (GPU) | `float32` 2D FFT & scatter rounding |
+| **3D Hull BEM** | Relative 3D force vector diff | `~0.02%` (WASM) / `~0.1–0.2%` (GPU) | GPU packs 3+5 smooth neighbors vs CPU/WASM 3+9; GPU BiCGSTAB `tolSq = 1e-7` vs CPU/WASM `relTol = 1e-5` |
+| **3D Sail UVLM** | Relative force / torque diff | `~0.0001%` (WASM) / `~0.003–0.008%` (GPU) | `float32` Biot–Savart & BiCGSTAB convergence floor |
+| **XPBD Cloth (10 substeps)** | Relative vertex position L2 diff | `~0.00005%` (WASM) / `~0.015–0.08%` (GPU) | 10-substep `float32` nonlinear constraint projection drift |
 
-> **Current Verification Gaps:** (1) Automated Vitest suites test only CPU reference solvers (`*Cpu.ts`), relying on manual browser parity runs to validate WGSL changes; (2) the live 4-solver parity harness disables Kelvin wake feedback (`wakeEnabled: false`) and does not yet include a 5th automated Kelvin Wake CPU-vs-GPU parity check; (3) no automated tests yet cover asymmetric vessels (e.g. Pacific proas) or non-vertical hydrofoils (multihulls and all 8 sail archetypes are now covered in `tests/designer.test.ts`).
+> **Current Verification Gaps:** (1) Automated Vitest suites validate both CPU reference (`*Cpu.ts`) and C++/Highway WASM ST/MT (`tests/wasmPhysics.test.ts`), while WGSL compute shaders still rely on live browser 5-solver parity runs; (2) no automated tests yet cover asymmetric vessels (e.g. Pacific proas) or non-vertical hydrofoils (multihulls and all 8 sail archetypes are covered in `tests/designer.test.ts`).

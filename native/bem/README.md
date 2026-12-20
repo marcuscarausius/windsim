@@ -1,6 +1,8 @@
 # Native C++ 3D Hull BEM Prototypes & Benchmarks
 
-This directory houses the native C++ SIMD prototypes for WindSim's 3D Morino Source–Doublet Panel Method (BEM), validating single-core and multi-core CPU performance against the TypeScript reference solver (`src/physics/panelHydroCpu.ts`).
+> **Note:** The full production 5-solver C++17 + Google Highway (`hwy`) library now lives in `native/core/`, `native/solvers/`, `native/bindings/wasm_api.cpp`, and `native/CMakeLists.txt` (built to dual ST + 4T Pthreads WASM SIMD128 via `npm run build:wasm` and benchmarked via `npm run bench:wasm`; see [NATIVE_PHYSICS_PLAN.md](../../NATIVE_PHYSICS_PLAN.md)).
+
+This directory houses the original standalone native C++ SIMD prototypes for WindSim's 3D Morino Source–Doublet Panel Method (BEM), validating single-core and multi-core CPU performance against the TypeScript reference solver (`src/physics/panelHydroCpu.ts`).
 
 ## 1. Export Exact Vessel BEM Datasets
 

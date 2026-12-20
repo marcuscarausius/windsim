@@ -335,6 +335,15 @@ export class KelvinWakeGPU {
     });
   }
 
+  public uploadBandsPacked(packed: Float32Array): void {
+    const count = Math.min(CELLS * 4, packed.length);
+    this.device.queue.writeBuffer(
+      this.etaBandsBuffer,
+      0,
+      packed.subarray(0, count) as Float32Array<ArrayBuffer>,
+    );
+  }
+
   /**
    * Upload CPU-computed etaBands + etaSurface into GPU etaBandsBuffer when running CPU solver mode,
    * so the live 3D ocean surface still visualizes the CPU Kelvin wake seamlessly.

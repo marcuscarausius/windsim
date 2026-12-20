@@ -257,6 +257,8 @@ export class DesignerUiController {
   private testFreeWakeEnabled = true;
   private testPanelBemEnabled = true;
   private testSolverMode: SolverMode = 'gpu';
+  private wasmAvailable = false;
+  private wasmLabel = 'C++ WASM';
   private testPaused = false;
 
   constructor(
@@ -322,6 +324,19 @@ export class DesignerUiController {
     this.syncDefaultAddSailTarget();
     this.emitSelection();
     this.render(undefined, true);
+  }
+
+  public setWasmStatus(available: boolean, label = 'C++ WASM', active = false): void {
+    this.wasmAvailable = available;
+    this.wasmLabel = label;
+    if (available && active) {
+      this.testSolverMode = 'wasm';
+    } else if (!available && this.testSolverMode === 'wasm') {
+      this.testSolverMode = 'gpu';
+    }
+    if (this.mode === 'test') {
+      this.render(this.lastTestMassItems);
+    }
   }
 
   public setMode(
@@ -563,7 +578,7 @@ export class DesignerUiController {
         <div class="stat-val ${gmClass}">${t.totalMassTonnes.toFixed(1)} t · ${t.gmMeters.toFixed(2)} m</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">Perf (${t.solverMode.toUpperCase()})</div>
+        <div class="stat-label">Perf (${t.solverLabel ?? t.solverMode.toUpperCase()})</div>
         <div class="stat-val">${t.fps.toFixed(0)} FPS · ${t.computeMs.toFixed(1)} ms</div>
       </div>
     `;
@@ -3011,30 +3026,44 @@ export class DesignerUiController {
     solvSec.innerHTML = `<div class="section-title">Compute Backend & Parity</div>`;
     const solvRow = document.createElement('div');
     solvRow.className = 'btn-row';
-    const gpuB = this.makeBtn('GPU Compute (WGSL)', () => {
+    const wasmB = this.makeBtn(this.wasmLabel, () => {
+      if (!this.wasmAvailable) return;
+      this.testSolverMode = 'wasm';
+      wasmB.classList.add('active');
+      gpuB.classList.remove('active');
+      cpuB.classList.remove('active');
+      this.cb.onSolverModeChanged('wasm');
+    });
+    wasmB.disabled = !this.wasmAvailable;
+    const gpuB = this.makeBtn('GPU (WGSL)', () => {
       this.testSolverMode = 'gpu';
       gpuB.classList.add('active');
+      wasmB.classList.remove('active');
       cpuB.classList.remove('active');
       this.cb.onSolverModeChanged('gpu');
     });
-    const cpuB = this.makeBtn('CPU Reference', () => {
+    const cpuB = this.makeBtn('CPU Ref', () => {
       this.testSolverMode = 'cpu';
       cpuB.classList.add('active');
+      wasmB.classList.remove('active');
       gpuB.classList.remove('active');
       this.cb.onSolverModeChanged('cpu');
     });
-    if (this.testSolverMode === 'gpu') gpuB.classList.add('active');
+    if (this.testSolverMode === 'wasm') wasmB.classList.add('active');
+    else if (this.testSolverMode === 'gpu') gpuB.classList.add('active');
     else cpuB.classList.add('active');
-    solvRow.append(gpuB, cpuB);
-    const parBtn = this.makeBtn('Run 4-Solver CPU vs GPU Parity', async () => {
+    solvRow.append(wasmB, gpuB, cpuB);
+    const parBtn = this.makeBtn('Run 5-Solver Parity (CPU · WASM · GPU)', async () => {
       if (this.testParityEl) {
-        this.testParityEl.textContent = 'Running 4-solver parity check...';
+        this.testParityEl.textContent = 'Running 5-solver parity check...';
         this.testParityEl.textContent = await this.cb.onRunParityCheck();
       }
     });
     this.testParityEl = document.createElement('div');
     this.testParityEl.className = 'parity-box';
-    this.testParityEl.textContent = 'Verifies custom vessel across Hydro + BEM + UVLM + Cloth.';
+    this.testParityEl.textContent = this.wasmAvailable
+      ? `Active: ${this.wasmLabel} (C++17 + Highway SIMD). Verifies Hydro + Wake + BEM + UVLM + Cloth.`
+      : 'Verifies custom vessel across Hydro + Wake + BEM + UVLM + Cloth.';
     solvSec.append(solvRow, parBtn, this.testParityEl);
     right.appendChild(solvSec);
 

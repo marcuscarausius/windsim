@@ -4,14 +4,15 @@ This document is the architectural, data-model, and extension reference for **Wi
 
 > **Companion Sailboat Docs:**
 > - **[ARCHITECTURE.md](./ARCHITECTURE.md)** — Core sailboat simulation architecture, coordinate conventions, shared WebGPU renderer, and test/parity baselines (`index.html`, `src/geometry/`, `src/physics/`, `src/render/`).
-> - **[SAILBOAT_NUMERICS.md](./SAILBOAT_NUMERICS.md)** — Mathematical formulations and discretizations of the 5 coupled WebGPU/CPU physics solvers.
+> - **[NATIVE_PHYSICS_PLAN.md](./NATIVE_PHYSICS_PLAN.md)** — Portable C++17 + Google Highway (`hwy`) WASM SIMD128 engine architecture (default Sea Trials backend in Shipyard), ST/4T Pthreads benchmarks, and server-authoritative roadmap.
+> - **[SAILBOAT_NUMERICS.md](./SAILBOAT_NUMERICS.md)** — Mathematical formulations and discretizations of the 5 coupled C++/WASM, WebGPU, and CPU physics solvers.
 > - **[SAILBOAT_ASSUMPTIONS.md](./SAILBOAT_ASSUMPTIONS.md)** — Audit of baked-in assumptions (`A1`–`A22`), tracking which `[DSE]` limitations have been lifted by Shipyard and which remain for future milestones.
 
 ---
 
 ## 1. Design Goals & Two-Mode UX Flow
 
-WindSim Shipyard separates **vessel authoring** from **live physics sea trials** while reusing the exact same 5-solver WebGPU/CPU simulation engine (`Hydrostatics`, `KelvinWake`, `PanelHydro BEM`, `AeroVlm UVLM`, `SailCloth XPBD`) without modifying any core WGSL compute shaders.
+WindSim Shipyard separates **vessel authoring** from **live physics sea trials** while running the exact same 5-solver simulation engine (`Hydrostatics`, `KelvinWake`, `PanelHydro BEM`, `AeroVlm UVLM`, `SailCloth XPBD`) — defaulting in Sea Trials to the **C++17 + Google Highway WebAssembly SIMD128 backend** (`WASM 4T` Pthreads over `SharedArrayBuffer` with automatic `WASM 1T` fallback and zero GPU compute dispatches) while keeping `GPU (WGSL)` and `CPU Ref` switchable on demand with live 5-solver parity checks.
 
 ```mermaid
 flowchart LR
@@ -27,7 +28,7 @@ flowchart LR
         T4 -.-> Inspect
         T5 -.-> Inspect
     end
-    Design -->|"Launch Sea Trials ▶"| Test["Sea Trials Mode\n(Live 5-Solver WebGPU/CPU Physics\n+ Unified Sail Boxes & 4-Notch Reefing/Dousing HUD)"]
+    Design -->|"Launch Sea Trials ▶"| Test["Sea Trials Mode\n(Live 5-Solver WASM 4T / WebGPU / CPU Physics\n+ Unified Sail Boxes & 4-Notch Reefing/Dousing HUD)"]
     Test -->|"◀ Return to Designer"| Design
 ```
 
@@ -37,7 +38,7 @@ flowchart LR
    - `'hull'`: rebuilds watertight hull + appendages → re-uploads to `hydroGPU` & `wakeGPU` → rebuilds rig/sails & mass → recomputes calm-water stability & waterline metrics → rebinds `renderer.setVesselMeshes(...)`.
    - `'rig'`: rebuilds masts/sails/spars & rig mass → updates `renderer.updateRigAndSailMeshes(...)` → recomputes stability & waterline metrics.
    - `'mass'`: recomputes `MassProperties`, `StabilitySummary`, and equilibrium sinkage `z` → dispatches `hydroGPU.dispatchMetricsOnly(...)`.
-3. **Zero-Churn GPU Lifecycle Across Design ↔ Test:** All 5 GPU solver objects (`KelvinWakeGPU`, `HydrostaticsGPU`, `PanelHydroGPU`, `AeroVlmGPU`, `SailClothGPU`) are instantiated once in `bootstrapDesigner()` and reused cleanly across mode switches (`uploadMesh`, `setConfig`, `uploadMeshTopology`, `reset()`), gated by `frameInFlight` so `mapAsync` readbacks can never race or abort.
+3. **Zero-Churn Solver Lifecycle Across Design ↔ Test:** Both the `WasmVesselEngine` (`WASM 4T` / `WASM 1T` C++ Highway SIMD128) and the 5 WebGPU solver objects (`KelvinWakeGPU`, `HydrostaticsGPU`, `PanelHydroGPU`, `AeroVlmGPU`, `SailClothGPU`) are instantiated once in `bootstrapDesigner()` and reused cleanly across mode switches (`reset()` followed by `uploadHullMesh` / `uploadSailMesh` / `uploadMesh`, `setConfig`, `uploadMeshTopology`), gated by `frameInFlight` so `mapAsync` readbacks can never race or abort. In `WASM` mode, Sea Trials executes zero GPU compute dispatches and uploads thin output buffers (`triMetrics`, `wakeBands`, `triCp`, `panelCp`, cloth positions/normals) directly to the WebGPU renderer.
 
 ---
 
@@ -52,12 +53,14 @@ flowchart LR
 | [src/designer/starterTemplates.ts](src/designer/starterTemplates.ts) | 8 ready-to-sail or blank starter blueprints showcasing all hull families, multihull layouts, sail archetypes, composable staysail schooner rigs (`Cherubini 48 Staysail Schooner`), and multi-channel trim groups. |
 | [src/designer/payloadGeometry.ts](src/designer/payloadGeometry.ts) | Procedural 3D naval cannon (tapered iron barrel, brass muzzle ring, trunnions, stepped oak carriage & truck wheels) and strapped cargo crate mesh generator (`buildPayloadVisualMesh`), cannon placement resolver (`resolveCannonPlacements`), and X-ray cargo hold / deck hatch beacon overlay builder (`buildPayloadIndicatorLines`). |
 | [src/designer/designerUi.ts](src/designer/designerUi.ts) | Dual-mode UI controller: top mode bar (vessel name, `Launch Sea Trials ▶` / `◀ Return to Designer`, cross-page links), Design Mode 5-tab workbench (`Hull & Keel`, `Masts & Stays`, `Sails`, `Running Rigging` with drag-and-drop ordering, `Cargo & Guns`) & Naval Architecture Inspector, and Sea Trials Mode Left (`SAILBOAT CONTROLS` — helm + unified per-sail boxes with discrete 4-notch `Full`/`1st Reef`/`2nd Reef`/`Doused` reefing) & Right (telemetry, $GZ(\phi)$, environment, visualization, solvers, parity & ballast) panels. |
-| [src/designer/designerMain.ts](src/designer/designerMain.ts) | Application entry point, Design Mode studio overlay & X-ray payload indicator loop, coalesced rebuild loop, `enterTestMode()` / `enterDesignMode()` transitions, douse/hoist UVLM reset & bare-spar tracking, and 5-solver Sea Trials physics + 4-solver parity runner. |
+| [src/designer/designerMain.ts](src/designer/designerMain.ts) | Application entry point, Design Mode studio overlay & X-ray payload indicator loop, coalesced rebuild loop, `enterTestMode()` / `enterDesignMode()` transitions, douse/hoist UVLM reset & bare-spar tracking, default `WASM 4T`/`1T` Sea Trials physics loop (with `GPU (WGSL)` & `CPU Ref` modes), and live 5-solver `CPU · WASM · GPU` parity runner. |
+| [src/physics/wasmPhysics.ts](src/physics/wasmPhysics.ts) | TypeScript wrapper around `public/wasm/windsim_physics_{st,mt}.{mjs,wasm}` (`WasmPhysicsRuntime`, `WasmVesselEngine`), COOP/COEP `public/coi-serviceworker.js` static-host bootstrap, persistent linear-memory ABI, and non-shared WebGPU upload scratch arrays. |
 | [src/designer/designer.css](src/designer/designer.css) | Dedicated top-band layout (`padding-top: 62px` so the mode bar never overlaps side panels), 5-tab workbench navigation, item cards, drag-and-drop channel cards, budget bars, trim-group boxes, and 4-notch `.reef-notches` controls. |
 | [tests/designer.test.ts](tests/designer.test.ts) | 14 Vitest integration tests covering watertightness/stability across all templates & hull matrices, twin catamaran rudder BEM yaw torque, coupled UVLM + XPBD Cloth FSI for all 8 sail types, independent multi-group bracing, GPU budget allocation & honest rig-mass stability scaling, `0°` tack continuity across both tacks, slanted-luff leech isometry / designed upper twist / boom vang / fairlead car physics, Cherubini 48 Staysail Schooner composable rigs (`boomed_staysail`, `topmast_staysail`, sparless `fisherman_staysail`), individual per-sail 4-notch reefing (`Full`, `First Reef`, `Second Reef`, `Doused`) with clean cloth/panel/cable removal, exact constant-length spars across reefing & dousing for all sparred sail types, stay-targeted sail creation & fore-and-aft configuration parity, drag-and-drop control channel reordering, and 3D naval cannon / cargo indicator geometry. |
+| [tests/wasmPhysics.test.ts](tests/wasmPhysics.test.ts) | 7 Vitest WASM ST/MT parity tests covering all 5 C++ Highway solvers against CPU reference on presets and Shipyard vessels (1,691-panel Ocean Catamaran BEM, Cherubini 48 UVLM, `SailClothHwy::reset()` regression, 25-frame coupled Sea Trials trajectory, and 1T-vs-4T determinism). |
 
 ### Shared Core Generalizations Added for Shipyard
-All core WGSL shaders (`hydrostatics.wgsl`, `kelvinWake.wgsl`, `panelHydro.wgsl`, `aeroVlm.wgsl`, `sailCloth.wgsl`) remain **unchanged**. Targeted `[DSE]` generalizations were added cleanly to shared geometry/CPU topology helpers (100% backward-compatible with `index.html` and all 34 original tests):
+All core WGSL shaders (`hydrostatics.wgsl`, `kelvinWake.wgsl`, `panelHydro.wgsl`, `aeroVlm.wgsl`, `sailCloth.wgsl`) remain **unchanged** (`hydrostaticsGpu.ts` and `kelvinWakeGpu.ts` gained thin `uploadCpuTriMetrics()` / `uploadBandsPacked()` helpers so WASM mode feeds the WebGPU renderer directly without compute passes). Targeted `[DSE]` generalizations were added cleanly to shared geometry/CPU topology helpers (100% backward-compatible with `index.html` and all original tests):
 - **[src/geometry/mesh.ts](src/geometry/mesh.ts):** Optional `hingeY?: number` on `RudderArticulation` and `applyRuddersDeflection()` for multi-rudder articulation (`A3`).
 - **[src/geometry/hullPresets.ts](src/geometry/hullPresets.ts):** Exported `loftClosedRings()` so custom hull families reuse exact port–starboard mirrored quad triangulation diagonals.
 - **[src/geometry/sailplan.ts](src/geometry/sailplan.ts):** Extended `SailKind` to 8 types, added optional `SailAttachmentSpec` (`pinnedEdges`, `pinnedCorners`, `sparTracks`, `lraMode`, `loadRouteMode`, `riggedCorners`, `reversibleEdges`, `bellyMode`, `stretchCompliance`, `headboardEdge`, `clewVFrac`), added `standingStays` to `VesselSailPlan`/`BuiltSailMesh`, added `vangFrac` / `jibCarFrac`, per-group `groupAnglesDeg` / `groupReefFrac` / `groupVangFrac` / `groupJibCarFrac`, and per-sail `sailReefFrac` + discrete 4-notch reefing/dousing helpers (`SAIL_REEF_NOTCHES`, `SAIL_REEF_DOUSED_THRESHOLD`, `getRawSailReefFrac`, `isSailDoused`, `snapReefToNotch`) to `SailTrimState` (`A12`, `A18`), exported `rotAroundAxisZ()`, `rotAroundAxis3D()`, `luffRotAngleForAzimuth()`, `computeBoomVangCable()`, and `appendTaperedSpar()` (`A13`), wired designed upper twist (`twistRad`) into `evalDesignedCamberedPoint()`, added bilateral tip-board stiffening (`headboardEdge = 'head' | 'foot' | 'both'`) plus full-span bent-leech high-clew vertex routing (`vClew`), and cleanly skipped doused sails (`vertCount = 0`) while keeping 1-to-1 `sailRanges` alignment.
@@ -156,7 +159,7 @@ To ensure player-built vessels never silently truncate GPU buffers in the untouc
 | Resource | Hard GPU Solver Ceiling | Shipyard Allocator Target | Where Enforced |
 | :--- | :---: | :---: | :--- |
 | Hull total tris | `4,096` (`PanelHydroGPU.maxMeshTris`) | `900–2,100` (adaptive `stations`/`profileSteps` by layout) | `hullBuilder.ts` |
-| Submerged BEM panels | `1,600` (`PanelHydroGPU.MAX_PANELS`) | `< 1,450` | `hullBuilder.ts` |
+| Submerged BEM panels | `1,600` (`PanelHydroGPU.MAX_PANELS`; dynamic/uncapped in `WASM`) | `< 1,450` | `hullBuilder.ts` |
 | Coarse UVLM sail panels | `256` (`AeroVlmGPU.MAX_PANELS`) | `<= 240` | `allocateSailGridBudget()` |
 | Fine XPBD cloth verts (`2:1`) | `1,280` (`SailClothGPU.MAX_VERTS`) | `<= 1,220` | `allocateSailGridBudget()` |
 | Free-wake rings (`5 × TE`) | `384` (`MAX_WAKE_RINGS`) | `<= 360` (`<= 72` TE panels) | `allocateSailGridBudget()` |
@@ -178,8 +181,16 @@ Eight starter templates live in [src/designer/starterTemplates.ts](src/designer/
 7. **`biplane_catamaran`** — Twin-Mast Ocean Catamaran (twin parabolic demihulls, crossbeams, twin daggerboards, twin synchronized rudders, off-center port/stbd biplane masts & independent sheet channels).
 8. **`blank_hull`** — Clean customizable bare hull (default startup state on `designer.html`).
 
-### Verified Live WebGPU Parity Baselines (0 Console/WGSL Errors)
-- **Twin-Mast Brig (`53–56 FPS`):**
+### Verified Live `WASM 4T` & WebGPU Parity Baselines (0 Console/WGSL/WASM Errors)
+- **Twin-Mast Ocean Catamaran (`WASM 4T` default Sea Trials — `60 FPS`, `11.2–12.1 ms/tick`, 5-Solver Parity vs. CPU Ref):**
+  - **Hydrostatics** (`1,691` active BEM panels / full multihull): Force diff **`9.2e-9%`**
+  - **Kelvin Wake** (`128×128` 2D FFT): Surface diff **`1.8e-5%`**
+  - **3D Hull BEM** (`1,691` panels, no 1,600-panel cap in WASM): Force diff **`0.020%`**
+  - **3D Sail UVLM** (`56` panels): Force diff **`0.00013%`**
+  - **XPBD Cloth FSI** (`270` verts, 10 substeps): Pos diff **`0.00005%`**
+- **Cherubini 48 Staysail Schooner (`WASM 4T` default Sea Trials — `60 FPS`, `8.4–11.7 ms/tick`):**
+  - Live billowing 4-sail composable rig (`Sheet T: 2.7–22.8 kN`), responsive rudder steering, and verified `1st Reef` transition with zero console/WASM errors.
+- **Twin-Mast Brig (`GPU WGSL` — `53–56 FPS`):**
   - **Hydrostatics** (`1,480` tris): CPU `2.6 ms` · GPU `1.8 ms` | Force diff **`5.9e-6%`**
   - **3D Hull BEM** (`957` active panels): CPU `209 ms` · GPU `27.1 ms` | Force diff **`3.9e-1%`**
   - **3D Sail UVLM** (`160` panels): CPU `41.1 ms` · GPU `4.9 ms` | Force diff **`2.4e-3%`**

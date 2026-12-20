@@ -17,6 +17,7 @@ Thumbs.db
 .idea/
 
 # Native C++ / WASM build & benchmark artifacts
+native/build/
 native/**/build/
 native/**/data/
 third_party/
