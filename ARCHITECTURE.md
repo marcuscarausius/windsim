@@ -6,6 +6,7 @@ This document is the technical blueprint for **WindSim** (`c:\Users\mjmrp\windsi
 > - **[SHIP_DESIGNER.md](./SHIP_DESIGNER.md)** — Architecture, `VesselBlueprint` JSON schema, parametric hull/multihull builders, 8-sail-type rig compiler, multi-channel trim groups, adaptive GPU budget allocator, and Design ↔ Sea Trials UX (`designer.html`, `src/designer/`).
 > - **[SAILBOAT_NUMERICS.md](./SAILBOAT_NUMERICS.md)** — Detailed mathematical & algorithmic design of all 5 coupled naval/aeroelastic solvers, TS/WGSL implementation mapping, and verification/validation methodology.
 > - **[SAILBOAT_ASSUMPTIONS.md](./SAILBOAT_ASSUMPTIONS.md)** — Exhaustive audit of baked-in geometric, physical, control, and GPU assumptions, classified by root cause, implementation status, and engineering difficulty to generalize for a KSP-style ship designer.
+> - **[NATIVE_PHYSICS_PLAN.md](./NATIVE_PHYSICS_PLAN.md)** — Roadmap & empirical benchmarks for porting WindSim's sailboat physics to a single C++17 + Google Highway (`hwy`) SIMD core targeting both multi-threaded WASM clients and cheat-proof authoritative multiplayer servers.
 > - **[WEATHER_NWP.md](./WEATHER_NWP.md)** — Numerical methods and architecture reference for the Global NWP Weather Simulation (`weather.html`, `src/weather/`).
 
 ---
