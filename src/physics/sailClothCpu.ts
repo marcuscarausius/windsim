@@ -330,7 +330,7 @@ export function computeClothNormalsFromNeighbors(
     addQuad(iL, iD);
     addQuad(iD, iR);
 
-    const len = Math.hypot(nx, ny, nz);
+    const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
     if (len > 1e-8) {
       outNormals[i * 3 + 0] = nx / len;
       outNormals[i * 3 + 1] = ny / len;
@@ -488,7 +488,7 @@ export class SailClothCPU {
         let axInert = -(oy * wrz - oz * wry);
         let ayInert = -(oz * wrx - ox * wrz);
         let azInert = -(ox * wry - oy * wrx);
-        const aInertMag = Math.hypot(axInert, ayInert, azInert);
+        const aInertMag = Math.sqrt(axInert * axInert + ayInert * ayInert + azInert * azInert);
         if (aInertMag > 18.0) {
           const s = 18.0 / aInertMag;
           axInert *= s; ayInert *= s; azInert *= s;
@@ -516,7 +516,7 @@ export class SailClothCPU {
         let nvx = vnNew * nx + vtxNew;
         let nvy = vnNew * ny + vtyNew;
         let nvz = vnNew * nz + vtzNew;
-        const nSpd = Math.hypot(nvx, nvy, nvz);
+        const nSpd = Math.sqrt(nvx * nvx + nvy * nvy + nvz * nvz);
         if (nSpd > 32.0) {
           const s = 32.0 / nSpd;
           nvx *= s; nvy *= s; nvz *= s;
@@ -552,7 +552,7 @@ export class SailClothCPU {
           let f1x = a1 * d1x + a2 * d2x;
           let f1y = a1 * d1y + a2 * d2y;
           let f1z = a1 * d1z + a2 * d2z;
-          let l1 = Math.hypot(f1x, f1y, f1z);
+          let l1 = Math.sqrt(f1x * f1x + f1y * f1y + f1z * f1z);
           if (l1 > 1.0) {
             const alphaTilde = tri.stretchCompliance * invAreaDt2;
             const denom = w0 * a0 * a0 + w1 * a1 * a1 + w2 * a2 * a2 + alphaTilde;
@@ -571,7 +571,7 @@ export class SailClothCPU {
           let f2x = b1 * d1x + b2 * d2x;
           let f2y = b1 * d1y + b2 * d2y;
           let f2z = b1 * d1z + b2 * d2z;
-          let l2 = Math.hypot(f2x, f2y, f2z);
+          let l2 = Math.sqrt(f2x * f2x + f2y * f2y + f2z * f2z);
           if (l2 > 1.0) {
             const alphaTilde = tri.stretchCompliance * invAreaDt2;
             const denom = w0 * b0 * b0 + w1 * b1 * b1 + w2 * b2 * b2 + alphaTilde;
@@ -589,8 +589,8 @@ export class SailClothCPU {
           d2x = x2x - x0x; d2y = x2y - x0y; d2z = x2z - x0z;
           f1x = a1 * d1x + a2 * d2x; f1y = a1 * d1y + a2 * d2y; f1z = a1 * d1z + a2 * d2z;
           f2x = b1 * d1x + b2 * d2x; f2y = b1 * d1y + b2 * d2y; f2z = b1 * d1z + b2 * d2z;
-          l1 = Math.hypot(f1x, f1y, f1z);
-          l2 = Math.hypot(f2x, f2y, f2z);
+          l1 = Math.sqrt(f1x * f1x + f1y * f1y + f1z * f1z);
+          l2 = Math.sqrt(f2x * f2x + f2y * f2y + f2z * f2z);
           if (l1 > 0.65 && l2 > 0.65) {
             const cs = f1x * f2x + f1y * f2y + f1z * f2z;
             const g0x = a0 * f2x + b0 * f1x, g0y = a0 * f2y + b0 * f1y, g0z = a0 * f2z + b0 * f1z;
@@ -629,7 +629,7 @@ export class SailClothCPU {
           const dx = pos[o1] - pos[o0];
           const dy = pos[o1 + 1] - pos[o0 + 1];
           const dz = pos[o1 + 2] - pos[o0 + 2];
-          const len = Math.hypot(dx, dy, dz);
+          const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
           if (len < 1e-6) continue;
           const cVal = len - dc.restLen;
           if (dc.unilateral > 0.5 && cVal <= 0) continue;
@@ -665,7 +665,7 @@ export class SailClothCPU {
           dpz = tz - pos[oV + 2];
         } else {
           const dx = pos[oV] - tx, dy = pos[oV + 1] - ty, dz = pos[oV + 2] - tz;
-          const dist = Math.hypot(dx, dy, dz);
+          const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
           if (dist > tr.looseMaxSag) {
             const k = tr.looseMaxSag / dist - 1.0;
             dpx = dx * k;
@@ -700,7 +700,7 @@ export class SailClothCPU {
           const dx = pos[o] - cable.anchor.x;
           const dy = pos[o + 1] - cable.anchor.y;
           const dz = pos[o + 2] - cable.anchor.z;
-          const len = Math.hypot(dx, dy, dz);
+          const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
           if (len < 1e-6) continue;
           const startL = cIdx < this.startCableLens.length ? this.startCableLens[cIdx] : cable.restLen;
           const curRestLen =
@@ -789,13 +789,12 @@ export class SailClothCPU {
         outVel[o] = vel[o];
         outVel[o + 1] = vel[o + 1];
         outVel[o + 2] = vel[o + 2];
-        const spd = Math.hypot(vel[o], vel[o + 1], vel[o + 2]);
+        const spd = Math.sqrt(vel[o] * vel[o] + vel[o + 1] * vel[o + 1] + vel[o + 2] * vel[o + 2]);
         if (spd > maxSpd) maxSpd = spd;
-        dispAcc += Math.hypot(
-          pos[o] - this.initPositions[o],
-          pos[o + 1] - this.initPositions[o + 1],
-          pos[o + 2] - this.initPositions[o + 2],
-        );
+        const dpx = pos[o] - this.initPositions[o];
+        const dpy = pos[o + 1] - this.initPositions[o + 1];
+        const dpz = pos[o + 2] - this.initPositions[o + 2];
+        dispAcc += Math.sqrt(dpx * dpx + dpy * dpy + dpz * dpz);
       }
     }
 

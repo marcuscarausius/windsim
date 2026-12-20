@@ -13,7 +13,7 @@ import {
   vec3,
 } from '../math/vec3';
 import { MassProperties } from './mass';
-import { solveBiCGSTAB } from './panelHydroCpu';
+import { BiCGSTABScratch, createBiCGSTABScratch, solveBiCGSTAB } from './panelHydroCpu';
 import { RigidBodyState, getHullOriginWorld } from './rigidBody';
 
 export const AIR_DENSITY = 1.225; // kg/m^3 at 15 deg C, sea level
@@ -383,8 +383,8 @@ export function biotSavartSegment(
   const l0Sq = r0x * r0x + r0y * r0y + r0z * r0z;
   if (l0Sq < 1e-10) return vec3(0, 0, 0);
 
-  const l1 = Math.hypot(r1x, r1y, r1z);
-  const l2 = Math.hypot(r2x, r2y, r2z);
+  const l1 = Math.sqrt(r1x * r1x + r1y * r1y + r1z * r1z);
+  const l2 = Math.sqrt(r2x * r2x + r2y * r2y + r2z * r2z);
   if (l1 < 1e-7 || l2 < 1e-7) return vec3(0, 0, 0);
 
   // c = r1 x r2 (|c| = l0 * d_perp)
@@ -498,11 +498,11 @@ export function buildVlmPanelGeometries(
     const vRelZ = tw.z - vBody.z;
     // Couple instantaneous cloth velocity smoothly into VLM RHS while preventing 1-frame explicit-lag
     // over-driving (high-frequency unsteady normal damping is handled implicitly inside XPBD substeps!).
-    const vRelMag = Math.hypot(vRelX, vRelY, vRelZ);
+    const vRelMag = Math.sqrt(vRelX * vRelX + vRelY * vRelY + vRelZ * vRelZ);
     let cvx = clothVelWorld.x * 0.25;
     let cvy = clothVelWorld.y * 0.25;
     let cvz = clothVelWorld.z * 0.25;
-    const cvMag = Math.hypot(cvx, cvy, cvz);
+    const cvMag = Math.sqrt(cvx * cvx + cvy * cvy + cvz * cvz);
     const cvCap = Math.max(0.5, vRelMag * 0.30);
     if (cvMag > cvCap && cvMag > 1e-6) {
       const s = cvCap / cvMag;
@@ -648,14 +648,110 @@ export function buildVlmPanelGeometries(
 /**
  * CPU reference Two-Way Coupled 3D Unsteady Vortex-Ring Lattice (UVLM) + Free Vortex Wake
  * + Post-Stall/Downwind Bluff-Body Separation + Multi-Mast Wind Shadow + Rig Windage solver.
+ * Uses persistent SoA ring/wake arrays and zero-allocation Biot-Savart accumulation for
+ * exact CPU-vs-GPU parity without per-segment heap allocations.
  */
 export class AeroVlmCPU {
   private prevGamma = new Float32Array(0);
   public readonly freeWake = new SailFreeWakeManager();
 
+  // Persistent scratch arrays (zero per-tick matrix/vector/ring heap allocations)
+  private capN = 0;
+  private matA = new Float32Array(0);
+  private rhs = new Float32Array(0);
+  private shadowFactor = new Float32Array(0);
+  private bicgScratch: BiCGSTABScratch = createBiCGSTABScratch(1);
+
+  private r0x = new Float64Array(0); private r0y = new Float64Array(0); private r0z = new Float64Array(0);
+  private r1x = new Float64Array(0); private r1y = new Float64Array(0); private r1z = new Float64Array(0);
+  private r2x = new Float64Array(0); private r2y = new Float64Array(0); private r2z = new Float64Array(0);
+  private r3x = new Float64Array(0); private r3y = new Float64Array(0); private r3z = new Float64Array(0);
+  private sIdx = new Int32Array(0);
+
+  private w0x = new Float64Array(MAX_WAKE_RINGS); private w0y = new Float64Array(MAX_WAKE_RINGS); private w0z = new Float64Array(MAX_WAKE_RINGS);
+  private w1x = new Float64Array(MAX_WAKE_RINGS); private w1y = new Float64Array(MAX_WAKE_RINGS); private w1z = new Float64Array(MAX_WAKE_RINGS);
+  private w2x = new Float64Array(MAX_WAKE_RINGS); private w2y = new Float64Array(MAX_WAKE_RINGS); private w2z = new Float64Array(MAX_WAKE_RINGS);
+  private w3x = new Float64Array(MAX_WAKE_RINGS); private w3y = new Float64Array(MAX_WAKE_RINGS); private w3z = new Float64Array(MAX_WAKE_RINGS);
+  private wGam = new Float64Array(MAX_WAKE_RINGS);
+  private wCoreCoeff = new Float64Array(MAX_WAKE_RINGS);
+
+  private accX = 0;
+  private accY = 0;
+  private accZ = 0;
+
   public reset(): void {
     this.prevGamma.fill(0);
     this.freeWake.reset();
+  }
+
+  private ensureCapacity(N: number): void {
+    if (N <= this.capN) return;
+    this.capN = Math.max(N, 64);
+    const cap = this.capN;
+    this.matA = new Float32Array(cap * cap);
+    this.rhs = new Float32Array(cap);
+    this.shadowFactor = new Float32Array(cap);
+    this.bicgScratch = createBiCGSTABScratch(cap);
+
+    this.r0x = new Float64Array(cap); this.r0y = new Float64Array(cap); this.r0z = new Float64Array(cap);
+    this.r1x = new Float64Array(cap); this.r1y = new Float64Array(cap); this.r1z = new Float64Array(cap);
+    this.r2x = new Float64Array(cap); this.r2y = new Float64Array(cap); this.r2z = new Float64Array(cap);
+    this.r3x = new Float64Array(cap); this.r3y = new Float64Array(cap); this.r3z = new Float64Array(cap);
+    this.sIdx = new Int32Array(cap);
+  }
+
+  private addBiotSavartSeg(
+    ox: number, oy: number, oz: number,
+    p1x: number, p1y: number, p1z: number,
+    p2x: number, p2y: number, p2z: number,
+    coreCoeff: number,
+    rc4: number,
+    gain: number,
+  ): void {
+    const r0x = p2x - p1x, r0y = p2y - p1y, r0z = p2z - p1z;
+    const l0Sq = r0x * r0x + r0y * r0y + r0z * r0z;
+    if (l0Sq < 1e-10) return;
+
+    const r1x = ox - p1x, r1y = oy - p1y, r1z = oz - p1z;
+    const r2x = ox - p2x, r2y = oy - p2y, r2z = oz - p2z;
+    const l1 = Math.sqrt(r1x * r1x + r1y * r1y + r1z * r1z);
+    const l2 = Math.sqrt(r2x * r2x + r2y * r2y + r2z * r2z);
+    if (l1 < 1e-7 || l2 < 1e-7) return;
+
+    const cx = r1y * r2z - r1z * r2y;
+    const cy = r1z * r2x - r1x * r2z;
+    const cz = r1x * r2y - r1y * r2x;
+    const cSq = cx * cx + cy * cy + cz * cz;
+
+    const coreSq = coreCoeff * l0Sq + 1e-5;
+    let denom = cSq + coreSq;
+    if (rc4 > 0.0) {
+      const dSq = cSq / l0Sq;
+      denom = Math.sqrt(dSq * dSq + rc4) * l0Sq + coreSq;
+    }
+    const dotTerm =
+      (r0x * r1x + r0y * r1y + r0z * r1z) / l1 -
+      (r0x * r2x + r0y * r2y + r0z * r2z) / l2;
+    const scale = (gain * INV_4PI * dotTerm) / denom;
+    this.accX += cx * scale;
+    this.accY += cy * scale;
+    this.accZ += cz * scale;
+  }
+
+  private addBiotSavartRing(
+    ox: number, oy: number, oz: number,
+    x0: number, y0: number, z0: number,
+    x1: number, y1: number, z1: number,
+    x2: number, y2: number, z2: number,
+    x3: number, y3: number, z3: number,
+    coreCoeff: number,
+    rc4: number,
+    gain: number,
+  ): void {
+    this.addBiotSavartSeg(ox, oy, oz, x0, y0, z0, x1, y1, z1, coreCoeff, rc4, gain);
+    this.addBiotSavartSeg(ox, oy, oz, x1, y1, z1, x2, y2, z2, coreCoeff, rc4, gain);
+    this.addBiotSavartSeg(ox, oy, oz, x2, y2, z2, x3, y3, z3, coreCoeff, rc4, gain);
+    this.addBiotSavartSeg(ox, oy, oz, x3, y3, z3, x0, y0, z0, coreCoeff, rc4, gain);
   }
 
   public solve(
@@ -674,7 +770,7 @@ export class AeroVlmCPU {
     const portWorld = quatRotateVec3(state.quat, vec3(0, 1, 0));
     const tw10 = evalTrueWindWorld(10.0, wind);
     const aw10 = v3Sub(tw10, state.velCG);
-    const awSpeed10 = Math.hypot(aw10.x, aw10.y, aw10.z);
+    const awSpeed10 = Math.sqrt(aw10.x * aw10.x + aw10.y * aw10.y + aw10.z * aw10.z);
 
     // Apparent wind angle FROM which wind hits the boat: -aw10 projected on (fwdWorld, portWorld)
     const awFromFwd = -v3Dot(aw10, fwdWorld);
@@ -702,6 +798,7 @@ export class AeroVlmCPU {
       this.prevGamma = new Float32Array(N);
       this.freeWake.reset();
     }
+    this.ensureCapacity(N);
 
     const wakeDir = v3Normalize(vec3(aw10.x, aw10.y, 0));
     const wakeLen = config.wakeLength;
@@ -735,63 +832,106 @@ export class AeroVlmCPU {
       wakeRibbons = fw.ribbons;
     }
 
-    const mirror = (v: Vec3): Vec3 => vec3(v.x, v.y, -v.z);
+    // Pack panel rings & wake rings into flat SoA arrays for zero-allocation Biot-Savart loops
+    const r0x = this.r0x, r0y = this.r0y, r0z = this.r0z;
+    const r1x = this.r1x, r1y = this.r1y, r1z = this.r1z;
+    const r2x = this.r2x, r2y = this.r2y, r2z = this.r2z;
+    const r3x = this.r3x, r3y = this.r3y, r3z = this.r3z;
+    const sIdx = this.sIdx;
+    for (let j = 0; j < N; j++) {
+      const g = geoms[j];
+      r0x[j] = g.r0.x; r0y[j] = g.r0.y; r0z[j] = g.r0.z;
+      r1x[j] = g.r1.x; r1y[j] = g.r1.y; r1z[j] = g.r1.z;
+      r2x[j] = g.r2.x; r2y[j] = g.r2.y; r2z[j] = g.r2.z;
+      r3x[j] = g.r3.x; r3y[j] = g.r3.y; r3z[j] = g.r3.z;
+      sIdx[j] = g.sailIndex;
+    }
 
-    // Helper: induced velocity from all shed free-wake rings at observation point obs
-    const evalWakeInduced = (obs: Vec3, maxMag: number): Vec3 => {
-      if (wakeRings.length === 0) return vec3(0, 0, 0);
-      let wx = 0, wy = 0, wz = 0;
-      for (let w = 0; w < wakeRings.length; w++) {
-        const wr = wakeRings[w];
-        const vr = biotSavartRing(obs, wr.r0, wr.r1, wr.r2, wr.r3, wr.core);
-        wx += wr.gamma * vr.x;
-        wy += wr.gamma * vr.y;
-        wz += wr.gamma * vr.z;
-        if (config.freeSurfaceMirror) {
-          const vm = biotSavartRing(
-            obs,
-            mirror(wr.r3),
-            mirror(wr.r2),
-            mirror(wr.r1),
-            mirror(wr.r0),
-            wr.core,
+    const Nw = Math.min(wakeRings.length, MAX_WAKE_RINGS);
+    const w0x = this.w0x, w0y = this.w0y, w0z = this.w0z;
+    const w1x = this.w1x, w1y = this.w1y, w1z = this.w1z;
+    const w2x = this.w2x, w2y = this.w2y, w2z = this.w2z;
+    const w3x = this.w3x, w3y = this.w3y, w3z = this.w3z;
+    const wGam = this.wGam;
+    const wCoreCoeff = this.wCoreCoeff;
+    const BASE_CORE_COEFF = 0.04 * 0.04;
+    for (let w = 0; w < Nw; w++) {
+      const wr = wakeRings[w];
+      w0x[w] = wr.r0.x; w0y[w] = wr.r0.y; w0z[w] = wr.r0.z;
+      w1x[w] = wr.r1.x; w1y[w] = wr.r1.y; w1z[w] = wr.r1.z;
+      w2x[w] = wr.r2.x; w2y[w] = wr.r2.y; w2z[w] = wr.r2.z;
+      w3x[w] = wr.r3.x; w3y[w] = wr.r3.y; w3z[w] = wr.r3.z;
+      wGam[w] = wr.gamma;
+      wCoreCoeff[w] = BASE_CORE_COEFF + wr.core * wr.core;
+    }
+
+    const useMirror = config.freeSurfaceMirror;
+    const evalWakeIntoAcc = (ox: number, oy: number, oz: number, maxMag: number): void => {
+      this.accX = 0; this.accY = 0; this.accZ = 0;
+      if (Nw === 0) return;
+      for (let w = 0; w < Nw; w++) {
+        const g = wGam[w];
+        const cc = wCoreCoeff[w];
+        this.addBiotSavartRing(
+          ox, oy, oz,
+          w0x[w], w0y[w], w0z[w],
+          w1x[w], w1y[w], w1z[w],
+          w2x[w], w2y[w], w2z[w],
+          w3x[w], w3y[w], w3z[w],
+          cc, 0.0, g,
+        );
+        if (useMirror) {
+          this.addBiotSavartRing(
+            ox, oy, oz,
+            w3x[w], w3y[w], -w3z[w],
+            w2x[w], w2y[w], -w2z[w],
+            w1x[w], w1y[w], -w1z[w],
+            w0x[w], w0y[w], -w0z[w],
+            cc, 0.0, g,
           );
-          wx += wr.gamma * vm.x;
-          wy += wr.gamma * vm.y;
-          wz += wr.gamma * vm.z;
         }
       }
-      const mag = Math.hypot(wx, wy, wz);
+      const mag = Math.sqrt(this.accX * this.accX + this.accY * this.accY + this.accZ * this.accZ);
       if (mag > maxMag && mag > 1e-6) {
-        const s = maxMag / mag;
-        wx *= s; wy *= s; wz *= s;
+        const sc = maxMag / mag;
+        this.accX *= sc; this.accY *= sc; this.accZ *= sc;
       }
-      return vec3(wx, wy, wz);
     };
 
     // 3. Multi-mast / multi-sail downwind bluff wind-shadow velocity factor
-    const shadowFactor = new Float32Array(N);
-    shadowFactor.fill(1.0);
+    const shadowFactor = this.shadowFactor;
+    shadowFactor.fill(1.0, 0, N);
     if (config.enableWindShadow && N > 1) {
       for (let i = 0; i < N; i++) {
         const gi = geoms[i];
-        const vLen = v3Len(gi.vAppColloc);
+        const vLen = Math.sqrt(
+          gi.vAppColloc.x * gi.vAppColloc.x +
+          gi.vAppColloc.y * gi.vAppColloc.y +
+          gi.vAppColloc.z * gi.vAppColloc.z,
+        );
         if (vLen < 0.1) continue;
-        const wDir = v3Scale(gi.vAppColloc, 1 / vLen);
+        const wx = gi.vAppColloc.x / vLen;
+        const wy = gi.vAppColloc.y / vLen;
+        const wz = gi.vAppColloc.z / vLen;
         let deficit = 0;
 
         for (let j = 0; j < N; j++) {
           const gj = geoms[j];
           if (gj.sailIndex === gi.sailIndex) continue;
-          const d = v3Sub(gi.colloc, gj.colloc);
-          const distDown = v3Dot(d, wDir);
+          const dx = gi.colloc.x - gj.colloc.x;
+          const dy = gi.colloc.y - gj.colloc.y;
+          const dz = gi.colloc.z - gj.colloc.z;
+          const distDown = dx * wx + dy * wy + dz * wz;
           if (distDown <= 0.4 || distDown > 38.0) continue;
-          const perp = v3Sub(d, v3Scale(wDir, distDown));
-          const perpDistSq = v3Dot(perp, perp);
+          const px = dx - wx * distDown;
+          const py = dy - wy * distDown;
+          const pz = dz - wz * distDown;
+          const perpDistSq = px * px + py * py + pz * pz;
           const radius = Math.sqrt(gj.area) * 1.15 + 0.14 * distDown;
-          if (perpDistSq < radius * radius) {
-            const alignment = Math.abs(v3Dot(gj.normal, wDir));
-            const spread = 1 - perpDistSq / (radius * radius);
+          const r2 = radius * radius;
+          if (perpDistSq < r2) {
+            const alignment = Math.abs(gj.normal.x * wx + gj.normal.y * wy + gj.normal.z * wz);
+            const spread = 1 - perpDistSq / r2;
             const decay = 1 / (1 + 0.08 * distDown);
             deficit += 0.22 * alignment * spread * decay;
           }
@@ -802,44 +942,59 @@ export class AeroVlmCPU {
 
     // 4. Assemble N x N VLM aerodynamic influence matrix A[i, j] = v_ring_j(colloc_i) . n_i
     //    and RHS b_i = -dot(vApp_eff + vWake, n_i)
-    const A = new Float32Array(N * N);
-    const rhs = new Float32Array(N);
+    const A = this.matA;
+    const rhs = this.rhs;
+    const rc2Inter = INTER_SAIL_VATISTAS_CORE_M * INTER_SAIL_VATISTAS_CORE_M;
+    const RC4_INTER = rc2Inter * rc2Inter;
 
     for (let i = 0; i < N; i++) {
       const gi = geoms[i];
-      if (config.freeSurfaceMirror) {
+      if (useMirror) {
         const airFrac = Math.max(0, Math.min(1, (gi.colloc.z - 0.05) / 0.35));
         shadowFactor[i] *= airFrac;
       }
       const row = i * N;
-      const effVApp = v3Scale(gi.vAppColloc, shadowFactor[i]);
-      const vWakeC = evalWakeInduced(gi.colloc, v3Len(effVApp) * 0.75);
-      rhs[i] = -v3Dot(v3Add(effVApp, vWakeC), gi.normal);
+      const sf = shadowFactor[i];
+      const evx = gi.vAppColloc.x * sf;
+      const evy = gi.vAppColloc.y * sf;
+      const evz = gi.vAppColloc.z * sf;
+      const evLen = Math.sqrt(evx * evx + evy * evy + evz * evz);
+      const ox = gi.colloc.x, oy = gi.colloc.y, oz = gi.colloc.z;
+      const nix = gi.normal.x, niy = gi.normal.y, niz = gi.normal.z;
 
+      evalWakeIntoAcc(ox, oy, oz, evLen * 0.75);
+      rhs[i] = -((evx + this.accX) * nix + (evy + this.accY) * niy + (evz + this.accZ) * niz);
+
+      const si = gi.sailIndex;
       for (let j = 0; j < N; j++) {
-        const gj = geoms[j];
-        const sameSail = gj.sailIndex === gi.sailIndex;
-        const physCore = sameSail ? 0.0 : INTER_SAIL_VATISTAS_CORE_M;
-        let vInd = biotSavartRing(gi.colloc, gj.r0, gj.r1, gj.r2, gj.r3, 0.0, physCore);
-        if (config.freeSurfaceMirror) {
-          const vMir = biotSavartRing(
-            gi.colloc,
-            mirror(gj.r3),
-            mirror(gj.r2),
-            mirror(gj.r1),
-            mirror(gj.r0),
+        const rc4 = sIdx[j] === si ? 0.0 : RC4_INTER;
+        this.accX = 0; this.accY = 0; this.accZ = 0;
+        this.addBiotSavartRing(
+          ox, oy, oz,
+          r0x[j], r0y[j], r0z[j],
+          r1x[j], r1y[j], r1z[j],
+          r2x[j], r2y[j], r2z[j],
+          r3x[j], r3y[j], r3z[j],
+          BASE_CORE_COEFF, rc4, 1.0,
+        );
+        if (useMirror) {
+          this.addBiotSavartRing(
+            ox, oy, oz,
+            r3x[j], r3y[j], -r3z[j],
+            r2x[j], r2y[j], -r2z[j],
+            r1x[j], r1y[j], -r1z[j],
+            r0x[j], r0y[j], -r0z[j],
+            BASE_CORE_COEFF, 0.0, 1.0,
           );
-          vInd = v3Add(vInd, vMir);
         }
-        let aij = v3Dot(vInd, gi.normal);
+        let aij = this.accX * nix + this.accY * niy + this.accZ * niz;
         if (i === j) {
-          // Strictly short-range (< 12 cm) diagonal Tikhonov shift when another sail overlaps this panel:
-          // regularizes the singular antisymmetric (+/- gamma) mode without distorting the symmetric mode!
           let maxProx = 0;
           for (let k = 0; k < N; k++) {
             const gk = geoms[k];
-            if (gk.sailIndex === gi.sailIndex) continue;
-            const dColloc = v3Len(v3Sub(gi.colloc, gk.colloc));
+            if (gk.sailIndex === si) continue;
+            const dcx = ox - gk.colloc.x, dcy = oy - gk.colloc.y, dcz = oz - gk.colloc.z;
+            const dColloc = Math.sqrt(dcx * dcx + dcy * dcy + dcz * dcz);
             if (dColloc < COINCIDENT_PANEL_DIST_M) {
               const p = 1 - dColloc / COINCIDENT_PANEL_DIST_M;
               if (p > maxProx) maxProx = p;
@@ -855,7 +1010,7 @@ export class AeroVlmCPU {
 
     // 5. Solve A * gamma = rhs via Preconditioned BiCGSTAB
     const gammas = new Float32Array(this.prevGamma);
-    solveBiCGSTAB(A, rhs, gammas, N, config.solverIterations, 1e-5);
+    solveBiCGSTAB(A, rhs, gammas, N, config.solverIterations, 1e-5, this.bicgScratch);
     let gammaOk = true;
     for (let i = 0; i < N; i++) {
       if (!Number.isFinite(gammas[i]) || Math.abs(gammas[i]) > 1e5) {
@@ -878,104 +1033,115 @@ export class AeroVlmCPU {
     let sailTx = 0, sailTy = 0, sailTz = 0;
     let attAreaSum = 0;
     let totalAreaSum = 0;
+    const cgx = state.posCG.x, cgy = state.posCG.y, cgz = state.posCG.z;
 
     for (let i = 0; i < N; i++) {
       const gi = geoms[i];
       const sf = shadowFactor[i];
-      const vApp = v3Scale(gi.vAppBound, sf);
-      const vAppMag = v3Len(vApp);
+      const vAx = gi.vAppBound.x * sf;
+      const vAy = gi.vAppBound.y * sf;
+      const vAz = gi.vAppBound.z * sf;
+      const vAppMag = Math.sqrt(vAx * vAx + vAy * vAy + vAz * vAz);
 
       const gammaUp = gi.upstreamPanel >= 0 ? gammas[gi.upstreamPanel] : 0;
       const maxDGamma = 6.0 * vAppMag * Math.sqrt(Math.max(1e-4, gi.area));
       const dGamma = Math.max(-maxDGamma, Math.min(maxDGamma, gammas[i] - gammaUp));
 
-      let vIndX = 0, vIndY = 0, vIndZ = 0;
+      const bx = gi.boundMid.x, by = gi.boundMid.y, bz = gi.boundMid.z;
+      const si = gi.sailIndex;
+
+      this.accX = 0; this.accY = 0; this.accZ = 0;
       for (let j = 0; j < N; j++) {
-        const gj = geoms[j];
         const gJ = gammas[j];
         if (Math.abs(gJ) < 1e-9) continue;
         if (j === i) {
-          const s0 = biotSavartSegment(gi.boundMid, gj.r0, gj.r1);
-          const s1 = biotSavartSegment(gi.boundMid, gj.r1, gj.r2);
-          const s2 = biotSavartSegment(gi.boundMid, gj.r2, gj.r3);
-          vIndX += gJ * (s0.x + s1.x + s2.x);
-          vIndY += gJ * (s0.y + s1.y + s2.y);
-          vIndZ += gJ * (s0.z + s1.z + s2.z);
+          this.addBiotSavartSeg(bx, by, bz, r0x[j], r0y[j], r0z[j], r1x[j], r1y[j], r1z[j], BASE_CORE_COEFF, 0.0, gJ);
+          this.addBiotSavartSeg(bx, by, bz, r1x[j], r1y[j], r1z[j], r2x[j], r2y[j], r2z[j], BASE_CORE_COEFF, 0.0, gJ);
+          this.addBiotSavartSeg(bx, by, bz, r2x[j], r2y[j], r2z[j], r3x[j], r3y[j], r3z[j], BASE_CORE_COEFF, 0.0, gJ);
         } else {
-          const physCore = gj.sailIndex === gi.sailIndex ? 0.0 : INTER_SAIL_VATISTAS_CORE_M;
-          const vr = biotSavartRing(gi.boundMid, gj.r0, gj.r1, gj.r2, gj.r3, 0.0, physCore);
-          vIndX += gJ * vr.x;
-          vIndY += gJ * vr.y;
-          vIndZ += gJ * vr.z;
-        }
-        if (config.freeSurfaceMirror) {
-          const vm = biotSavartRing(
-            gi.boundMid,
-            mirror(gj.r3),
-            mirror(gj.r2),
-            mirror(gj.r1),
-            mirror(gj.r0),
+          const rc4 = sIdx[j] === si ? 0.0 : RC4_INTER;
+          this.addBiotSavartRing(
+            bx, by, bz,
+            r0x[j], r0y[j], r0z[j],
+            r1x[j], r1y[j], r1z[j],
+            r2x[j], r2y[j], r2z[j],
+            r3x[j], r3y[j], r3z[j],
+            BASE_CORE_COEFF, rc4, gJ,
           );
-          vIndX += gJ * vm.x;
-          vIndY += gJ * vm.y;
-          vIndZ += gJ * vm.z;
+        }
+        if (useMirror) {
+          this.addBiotSavartRing(
+            bx, by, bz,
+            r3x[j], r3y[j], -r3z[j],
+            r2x[j], r2y[j], -r2z[j],
+            r1x[j], r1y[j], -r1z[j],
+            r0x[j], r0y[j], -r0z[j],
+            BASE_CORE_COEFF, 0.0, gJ,
+          );
         }
       }
+
+      let vIndX = this.accX;
+      let vIndY = this.accY;
+      let vIndZ = this.accZ;
 
       // Include induced velocity from convecting UVLM free wake rings!
-      const vWakeB = evalWakeInduced(gi.boundMid, vAppMag * 0.75);
-      vIndX += vWakeB.x;
-      vIndY += vWakeB.y;
-      vIndZ += vWakeB.z;
+      evalWakeIntoAcc(bx, by, bz, vAppMag * 0.75);
+      vIndX += this.accX;
+      vIndY += this.accY;
+      vIndZ += this.accZ;
 
-      const vIndMag = Math.hypot(vIndX, vIndY, vIndZ);
+      const vIndMag = Math.sqrt(vIndX * vIndX + vIndY * vIndY + vIndZ * vIndZ);
       const maxInd = vAppMag * 0.9;
       if (vIndMag > maxInd && vIndMag > 1e-6) {
-        const s = maxInd / vIndMag;
-        vIndX *= s; vIndY *= s; vIndZ *= s;
+        const sc = maxInd / vIndMag;
+        vIndX *= sc; vIndY *= sc; vIndZ *= sc;
       }
 
-      const vLoc = vec3(vApp.x + vIndX, vApp.y + vIndY, vApp.z + vIndZ);
-      const fKj = v3Scale(v3Cross(vLoc, gi.boundVec), AIR_DENSITY * dGamma);
+      const vlx = vAx + vIndX, vly = vAy + vIndY, vlz = vAz + vIndZ;
+      const kjGain = AIR_DENSITY * dGamma;
+      const fKjx = (vly * gi.boundVec.z - vlz * gi.boundVec.y) * kjGain;
+      const fKjy = (vlz * gi.boundVec.x - vlx * gi.boundVec.z) * kjGain;
+      const fKjz = (vlx * gi.boundVec.y - vly * gi.boundVec.x) * kjGain;
+
+      const nix = gi.normal.x, niy = gi.normal.y, niz = gi.normal.z;
+      const vnApp = vAx * nix + vAy * niy + vAz * niz;
 
       let fAtt = 1.0;
-      let fSep = vec3(0, 0, 0);
+      let fSepX = 0, fSepY = 0, fSepZ = 0;
       if (config.enableStallSeparation && vAppMag > 0.05) {
-        const vn = v3Dot(vApp, gi.normal);
-        const vc = v3Dot(vApp, gi.chordDir);
-        const sinAbs = Math.abs(vn) / vAppMag;
-        const cosA = vc / vAppMag;
-        fAtt = computeAttachedFraction(sinAbs, cosA);
-
-        const cd90 = 1.38;
-        const sepMag = 0.5 * AIR_DENSITY * cd90 * vAppMag * vn * gi.area;
-        fSep = v3Scale(gi.normal, sepMag);
+        const vc = vAx * gi.chordDir.x + vAy * gi.chordDir.y + vAz * gi.chordDir.z;
+        fAtt = computeAttachedFraction(Math.abs(vnApp) / vAppMag, vc / vAppMag);
+        const sepMag = 0.5 * AIR_DENSITY * 1.38 * vAppMag * vnApp * gi.area;
+        fSepX = nix * sepMag;
+        fSepY = niy * sepMag;
+        fSepZ = niz * sepMag;
       }
 
-      const vnApp = v3Dot(vApp, gi.normal);
-      const vtApp = v3Sub(vApp, v3Scale(gi.normal, vnApp));
-      const vtMag = v3Len(vtApp);
-      const fFric = v3Scale(vtApp, 0.5 * AIR_DENSITY * 0.014 * vtMag * gi.area);
+      const vtx = vAx - nix * vnApp;
+      const vty = vAy - niy * vnApp;
+      const vtz = vAz - niz * vnApp;
+      const vtMag = Math.sqrt(vtx * vtx + vty * vty + vtz * vtz);
+      const fricGain = 0.5 * AIR_DENSITY * 0.014 * vtMag * gi.area;
 
-      const fPanel = vec3(
-        fAtt * fKj.x + (1 - fAtt) * fSep.x + fFric.x,
-        fAtt * fKj.y + (1 - fAtt) * fSep.y + fFric.y,
-        fAtt * fKj.z + (1 - fAtt) * fSep.z + fFric.z,
-      );
+      const fpx = fAtt * fKjx + (1 - fAtt) * fSepX + vtx * fricGain;
+      const fpy = fAtt * fKjy + (1 - fAtt) * fSepY + vty * fricGain;
+      const fpz = fAtt * fKjz + (1 - fAtt) * fSepZ + vtz * fricGain;
 
-      panelCp[i] = qRef > 1e-4 ? Math.max(-3.0, Math.min(3.0, v3Dot(fPanel, gi.normal) / (qRef * gi.area))) : 0;
-      panelForces[i * 4 + 0] = fPanel.x;
-      panelForces[i * 4 + 1] = fPanel.y;
-      panelForces[i * 4 + 2] = fPanel.z;
+      const fDotN = fpx * nix + fpy * niy + fpz * niz;
+      panelCp[i] = qRef > 1e-4 ? Math.max(-3.0, Math.min(3.0, fDotN / (qRef * gi.area))) : 0;
+      panelForces[i * 4 + 0] = fpx;
+      panelForces[i * 4 + 1] = fpy;
+      panelForces[i * 4 + 2] = fpz;
       panelForces[i * 4 + 3] = vAppMag;
 
-      const rArm = v3Sub(gi.boundMid, state.posCG);
-      sailFx += fPanel.x;
-      sailFy += fPanel.y;
-      sailFz += fPanel.z;
-      sailTx += rArm.y * fPanel.z - rArm.z * fPanel.y;
-      sailTy += rArm.z * fPanel.x - rArm.x * fPanel.z;
-      sailTz += rArm.x * fPanel.y - rArm.y * fPanel.x;
+      const rArmX = bx - cgx, rArmY = by - cgy, rArmZ = bz - cgz;
+      sailFx += fpx;
+      sailFy += fpy;
+      sailFz += fpz;
+      sailTx += rArmY * fpz - rArmZ * fpy;
+      sailTy += rArmZ * fpx - rArmX * fpz;
+      sailTz += rArmX * fpy - rArmY * fpx;
 
       attAreaSum += fAtt * gi.area;
       totalAreaSum += gi.area;

@@ -1,7 +1,6 @@
 import { HullMesh } from '../geometry/mesh';
 import { fft2d } from '../math/fft2d';
-import { quatRotateVec3 } from '../math/quat';
-import { Vec3, v3Add, v3Cross, v3Len, v3Sub, vec3 } from '../math/vec3';
+import { Vec3, vec3 } from '../math/vec3';
 import { MassProperties } from './mass';
 import { GRAVITY, RigidBodyState, SEAWATER_DENSITY, getHullOriginWorld } from './rigidBody';
 import { SeaStateConfig, evalWaterHeight, evalWaterVelocity } from './waterSurface';
@@ -110,11 +109,32 @@ export class KelvinWakeCPU {
   private tmpC0: Float32Array;
   private tmpC1: Float32Array;
 
+  // Precomputed spectral constants (k, omega, att0..2, conjugate index) & dt-cached dispersion tables
+  private kArr: Float32Array;
+  private omegaArr: Float32Array;
+  private kOverWArr: Float32Array;
+  private gOverWArr: Float32Array;
+  private att0Arr: Float32Array;
+  private att1Arr: Float32Array;
+  private att2Arr: Float32Array;
+  private negIdxArr: Int32Array;
+  private cachedDt = -1;
+  private cosWdt: Float32Array;
+  private sinWdt: Float32Array;
+  private dampArr: Float32Array;
+  private sEtaArr: Float32Array;
+  private sPhiArr: Float32Array;
+
+  // Reusable per-vertex transform cache for scatterHullSources / gatherWakeForces
+  private wVerts = new Float64Array(0);
+  private wEta = new Float64Array(0);
+
   constructor(config: KelvinWakeConfig) {
     this.config = config;
     this.N = config.gridSize;
     this.dx = config.domainSize / this.N;
-    const cells = this.N * this.N;
+    const N = this.N;
+    const cells = N * N;
 
     this.etaHat = new Float32Array(cells * 2);
     this.phiHat = new Float32Array(cells * 2);
@@ -123,6 +143,55 @@ export class KelvinWakeCPU {
     this.etaBands = [new Float32Array(cells), new Float32Array(cells), new Float32Array(cells)];
     this.tmpC0 = new Float32Array(cells * 2);
     this.tmpC1 = new Float32Array(cells * 2);
+
+    this.kArr = new Float32Array(cells);
+    this.omegaArr = new Float32Array(cells);
+    this.kOverWArr = new Float32Array(cells);
+    this.gOverWArr = new Float32Array(cells);
+    this.att0Arr = new Float32Array(cells);
+    this.att1Arr = new Float32Array(cells);
+    this.att2Arr = new Float32Array(cells);
+    this.negIdxArr = new Int32Array(cells);
+    this.cosWdt = new Float32Array(cells);
+    this.sinWdt = new Float32Array(cells);
+    this.dampArr = new Float32Array(cells);
+    this.sEtaArr = new Float32Array(cells);
+    this.sPhiArr = new Float32Array(cells);
+
+    const dk = (2 * Math.PI) / config.domainSize;
+    const kNyq = Math.PI / this.dx;
+    const kCut = kNyq * config.kCutoffFrac;
+    const [d0, d1, d2] = config.depthBands;
+    const halfN = N >> 1;
+
+    for (let kyIdx = 0; kyIdx < N; kyIdx++) {
+      const ky = (kyIdx <= halfN ? kyIdx : kyIdx - N) * dk;
+      const negKyIdx = (N - kyIdx) & (N - 1);
+      for (let kxIdx = 0; kxIdx < N; kxIdx++) {
+        const kx = (kxIdx <= halfN ? kxIdx : kxIdx - N) * dk;
+        const negKxIdx = (N - kxIdx) & (N - 1);
+        const idx = kyIdx * N + kxIdx;
+        this.negIdxArr[idx] = negKyIdx * N + negKxIdx;
+
+        const k = Math.sqrt(kx * kx + ky * ky);
+        const w = Math.sqrt(GRAVITY * k);
+        this.kArr[idx] = k;
+        this.omegaArr[idx] = w;
+        if (w > 1e-12) {
+          this.kOverWArr[idx] = k / w;
+          this.gOverWArr[idx] = GRAVITY / w;
+        }
+
+        let filter = 1.0;
+        if (k > kCut) {
+          const t = Math.min(1, (k - kCut) / Math.max(1e-5, kNyq - kCut));
+          filter = 0.5 * (1 + Math.cos(Math.PI * t));
+        }
+        this.att0Arr[idx] = Math.exp(-k * d0) * filter;
+        this.att1Arr[idx] = Math.exp(-k * d1) * filter;
+        this.att2Arr[idx] = Math.exp(-k * d2) * filter;
+      }
+    }
   }
 
   public reset(): void {
@@ -135,12 +204,47 @@ export class KelvinWakeCPU {
     }
   }
 
+  private transformVerticesOnce(
+    mesh: HullMesh,
+    state: RigidBodyState,
+    massProps: MassProperties,
+    sea: SeaStateConfig,
+    time: number,
+  ): void {
+    const hullOrigin = getHullOriginWorld(state, massProps);
+    const vertCount = mesh.positions.length / 3;
+    if (this.wVerts.length < vertCount * 3) {
+      this.wVerts = new Float64Array(vertCount * 3);
+      this.wEta = new Float64Array(vertCount);
+    }
+    const qx = state.quat.x, qy = state.quat.y, qz = state.quat.z, qw = state.quat.w;
+    const r00 = 1 - 2 * (qy * qy + qz * qz), r01 = 2 * (qx * qy - qz * qw), r02 = 2 * (qx * qz + qy * qw);
+    const r10 = 2 * (qx * qy + qz * qw), r11 = 1 - 2 * (qx * qx + qz * qz), r12 = 2 * (qy * qz - qx * qw);
+    const r20 = 2 * (qx * qz - qy * qw), r21 = 2 * (qy * qz + qx * qw), r22 = 1 - 2 * (qx * qx + qy * qy);
+    const ox = hullOrigin.x, oy = hullOrigin.y, oz = hullOrigin.z;
+    const pos = mesh.positions;
+    const wv = this.wVerts;
+    const we = this.wEta;
+    for (let i = 0; i < vertCount; i++) {
+      const o = i * 3;
+      const lx = pos[o], ly = pos[o + 1], lz = pos[o + 2];
+      const wx = ox + r00 * lx + r01 * ly + r02 * lz;
+      const wy = oy + r10 * lx + r11 * ly + r12 * lz;
+      const wz = oz + r20 * lx + r21 * ly + r22 * lz;
+      wv[o] = wx;
+      wv[o + 1] = wy;
+      wv[o + 2] = wz;
+      we[i] = evalWaterHeight(wx, wy, time, sea);
+    }
+  }
+
   /**
    * Bilinearly splat a scalar flux value into a toroidal N x N grid at world (wx, wy).
    * Divides by cell area dx^2 so grid stores vertical velocity flux (m/s).
    */
   private splatFlux(grid: Float32Array, wx: number, wy: number, fluxM3s: number): void {
     const N = this.N;
+    const mask = N - 1;
     const invDx = 1 / this.dx;
     const density = fluxM3s * invDx * invDx;
     let gx = (wx * invDx) % N;
@@ -148,17 +252,21 @@ export class KelvinWakeCPU {
     if (gx < 0) gx += N;
     if (gy < 0) gy += N;
 
-    const ix0 = Math.floor(gx) & (N - 1);
-    const iy0 = Math.floor(gy) & (N - 1);
-    const ix1 = (ix0 + 1) & (N - 1);
-    const iy1 = (iy0 + 1) & (N - 1);
-    const fx = gx - Math.floor(gx);
-    const fy = gy - Math.floor(gy);
+    const ix0 = gx | 0;
+    const iy0 = gy | 0;
+    const ix1 = (ix0 + 1) & mask;
+    const iy1 = (iy0 + 1) & mask;
+    const fx = gx - ix0;
+    const fy = gy - iy0;
+    const omx = 1 - fx;
+    const omy = 1 - fy;
 
-    grid[iy0 * N + ix0] += density * (1 - fx) * (1 - fy);
-    grid[iy0 * N + ix1] += density * fx * (1 - fy);
-    grid[iy1 * N + ix0] += density * (1 - fx) * fy;
-    grid[iy1 * N + ix1] += density * fx * fy;
+    const row0 = iy0 * N;
+    const row1 = iy1 * N;
+    grid[row0 + ix0] += density * omx * omy;
+    grid[row0 + ix1] += density * fx * omy;
+    grid[row1 + ix0] += density * omx * fy;
+    grid[row1 + ix1] += density * fx * fy;
   }
 
   /**
@@ -166,23 +274,26 @@ export class KelvinWakeCPU {
    */
   public sampleGrid(grid: Float32Array, wx: number, wy: number): number {
     const N = this.N;
+    const mask = N - 1;
     const invDx = 1 / this.dx;
     let gx = (wx * invDx) % N;
     let gy = (wy * invDx) % N;
     if (gx < 0) gx += N;
     if (gy < 0) gy += N;
 
-    const ix0 = Math.floor(gx) & (N - 1);
-    const iy0 = Math.floor(gy) & (N - 1);
-    const ix1 = (ix0 + 1) & (N - 1);
-    const iy1 = (iy0 + 1) & (N - 1);
-    const fx = gx - Math.floor(gx);
-    const fy = gy - Math.floor(gy);
+    const ix0 = gx | 0;
+    const iy0 = gy | 0;
+    const ix1 = (ix0 + 1) & mask;
+    const iy1 = (iy0 + 1) & mask;
+    const fx = gx - ix0;
+    const fy = gy - iy0;
 
-    const v00 = grid[iy0 * N + ix0];
-    const v10 = grid[iy0 * N + ix1];
-    const v01 = grid[iy1 * N + ix0];
-    const v11 = grid[iy1 * N + ix1];
+    const row0 = iy0 * N;
+    const row1 = iy1 * N;
+    const v00 = grid[row0 + ix0];
+    const v10 = grid[row0 + ix1];
+    const v01 = grid[row1 + ix0];
+    const v11 = grid[row1 + ix1];
     return (v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy;
   }
 
@@ -190,7 +301,21 @@ export class KelvinWakeCPU {
    * Sample depth-attenuated wake elevation eta_att(wx, wy, depth) matching the 3-band transpose.
    */
   public sampleWakeAtDepth(wx: number, wy: number, depth: number): number {
-    const [w0, w1, w2] = computeDepthWeights(depth, this.config.depthBands);
+    const [d0, d1, d2] = this.config.depthBands;
+    let w0 = 0, w1 = 0, w2 = 0;
+    if (depth <= d0) {
+      w0 = 1;
+    } else if (depth < d1) {
+      const t = (depth - d0) / Math.max(1e-5, d1 - d0);
+      w0 = 1 - t;
+      w1 = t;
+    } else if (depth < d2) {
+      const t = (depth - d1) / Math.max(1e-5, d2 - d1);
+      w1 = 1 - t;
+      w2 = t;
+    } else {
+      w2 = Math.exp(-(depth - d2) / Math.max(0.5, d2));
+    }
     let val = 0;
     if (w0 > 1e-6) val += w0 * this.sampleGrid(this.etaBands[0], wx, wy);
     if (w1 > 1e-6) val += w1 * this.sampleGrid(this.etaBands[1], wx, wy);
@@ -213,71 +338,87 @@ export class KelvinWakeCPU {
     this.sourceBands[1].fill(0);
     this.sourceBands[2].fill(0);
 
-    const hullOrigin = getHullOriginWorld(state, massProps);
-    const { positions, indices, triangleCount } = mesh;
-    const bands = this.config.depthBands;
+    this.transformVerticesOnce(mesh, state, massProps, sea, time);
+    const { indices, triangleCount } = mesh;
+    const [d0, d1, d2] = this.config.depthBands;
+    const wv = this.wVerts;
+    const we = this.wEta;
+    const sb0 = this.sourceBands[0];
+    const sb1 = this.sourceBands[1];
+    const sb2 = this.sourceBands[2];
+    const cgx = state.posCG.x, cgy = state.posCG.y, cgz = state.posCG.z;
+    const vcx = state.velCG.x, vcy = state.velCG.y, vcz = state.velCG.z;
+    const omx = state.omega.x, omy = state.omega.y, omz = state.omega.z;
 
     for (let t = 0; t < triangleCount; t++) {
       const i0 = indices[t * 3];
       const i1 = indices[t * 3 + 1];
       const i2 = indices[t * 3 + 2];
 
-      const w0 = v3Add(
-        hullOrigin,
-        quatRotateVec3(state.quat, vec3(positions[i0 * 3], positions[i0 * 3 + 1], positions[i0 * 3 + 2])),
-      );
-      const w1 = v3Add(
-        hullOrigin,
-        quatRotateVec3(state.quat, vec3(positions[i1 * 3], positions[i1 * 3 + 1], positions[i1 * 3 + 2])),
-      );
-      const w2 = v3Add(
-        hullOrigin,
-        quatRotateVec3(state.quat, vec3(positions[i2 * 3], positions[i2 * 3 + 1], positions[i2 * 3 + 2])),
-      );
+      const e0 = we[i0], e1 = we[i1], e2 = we[i2];
+      const o0 = i0 * 3, o1 = i1 * 3, o2 = i2 * 3;
+      const w0x = wv[o0], w0y = wv[o0 + 1], w0z = wv[o0 + 2];
+      const w1x = wv[o1], w1y = wv[o1 + 1], w1z = wv[o1 + 2];
+      const w2x = wv[o2], w2y = wv[o2 + 1], w2z = wv[o2 + 2];
 
-      const e0 = evalWaterHeight(w0.x, w0.y, time, sea);
-      const e1 = evalWaterHeight(w1.x, w1.y, time, sea);
-      const e2 = evalWaterHeight(w2.x, w2.y, time, sea);
-
-      const h0 = e0 - w0.z;
-      const h1 = e1 - w1.z;
-      const h2 = e2 - w2.z;
+      const h0 = e0 - w0z;
+      const h1 = e1 - w1z;
+      const h2 = e2 - w2z;
       if (h0 <= 0 && h1 <= 0 && h2 <= 0) continue;
 
-      // Exact submerged fraction & centroid (reuse clipped triangle logic concisely)
       const subFrac =
         h0 > 0 && h1 > 0 && h2 > 0
           ? 1.0
-          : Math.max(0, Math.min(1, (Math.max(0, h0) + Math.max(0, h1) + Math.max(0, h2)) /
-              (Math.abs(h0) + Math.abs(h1) + Math.abs(h2) + 1e-9)));
+          : Math.max(
+              0,
+              Math.min(
+                1,
+                (Math.max(0, h0) + Math.max(0, h1) + Math.max(0, h2)) /
+                  (Math.abs(h0) + Math.abs(h1) + Math.abs(h2) + 1e-9),
+              ),
+            );
 
-      const cross = v3Cross(v3Sub(w1, w0), v3Sub(w2, w0));
-      const area2 = v3Len(cross);
+      const abx = w1x - w0x, aby = w1y - w0y, abz = w1z - w0z;
+      const acx = w2x - w0x, acy = w2y - w0y, acz = w2z - w0z;
+      const crx = aby * acz - abz * acy;
+      const cry = abz * acx - abx * acz;
+      const crz = abx * acy - aby * acx;
+      const area2 = Math.sqrt(crx * crx + cry * cry + crz * crz);
       if (area2 < 1e-10) continue;
       const wetArea = 0.5 * area2 * subFrac;
-      const nx = cross.x / area2;
-      const ny = cross.y / area2;
-      const nz = cross.z / area2;
+      const invA2 = 1.0 / area2;
+      const nx = crx * invA2, ny = cry * invA2, nz = crz * invA2;
 
-      const cx = (w0.x + w1.x + w2.x) / 3;
-      const cy = (w0.y + w1.y + w2.y) / 3;
-      const cz = (w0.z + w1.z + w2.z) / 3;
-      const etaC = (e0 + e1 + e2) / 3;
-      const depth = Math.max(0, etaC - cz);
+      const cx = (w0x + w1x + w2x) / 3;
+      const cy = (w0y + w1y + w2y) / 3;
+      const cz = (w0z + w1z + w2z) / 3;
+      const depth = Math.max(0, (e0 + e1 + e2) / 3 - cz);
 
-      const r = v3Sub(vec3(cx, cy, cz), state.posCG);
+      const rx = cx - cgx, ry = cy - cgy, rz = cz - cgz;
       const vWater = evalWaterVelocity(cx, cy, time, sea);
-      const vx = state.velCG.x + (state.omega.y * r.z - state.omega.z * r.y) - vWater.x;
-      const vy = state.velCG.y + (state.omega.z * r.x - state.omega.x * r.z) - vWater.y;
-      const vz = state.velCG.z + (state.omega.x * r.y - state.omega.y * r.x) - vWater.z;
+      const vx = vcx + (omy * rz - omz * ry) - vWater.x;
+      const vy = vcy + (omz * rx - omx * rz) - vWater.y;
+      const vz = vcz + (omx * ry - omy * rx) - vWater.z;
 
-      const vn = vx * nx + vy * ny + vz * nz;
-      const flux = vn * wetArea;
-      const [bw0, bw1, bw2] = computeDepthWeights(depth, bands);
+      const flux = (vx * nx + vy * ny + vz * nz) * wetArea;
+      let bw0 = 0, bw1 = 0, bw2 = 0;
+      if (depth <= d0) {
+        bw0 = 1;
+      } else if (depth < d1) {
+        const f = (depth - d0) / Math.max(1e-5, d1 - d0);
+        bw0 = 1 - f;
+        bw1 = f;
+      } else if (depth < d2) {
+        const f = (depth - d1) / Math.max(1e-5, d2 - d1);
+        bw1 = 1 - f;
+        bw2 = f;
+      } else {
+        bw2 = Math.exp(-(depth - d2) / Math.max(0.5, d2));
+      }
 
-      if (bw0 > 1e-6) this.splatFlux(this.sourceBands[0], cx, cy, flux * bw0);
-      if (bw1 > 1e-6) this.splatFlux(this.sourceBands[1], cx, cy, flux * bw1);
-      if (bw2 > 1e-6) this.splatFlux(this.sourceBands[2], cx, cy, flux * bw2);
+      if (bw0 > 1e-6) this.splatFlux(sb0, cx, cy, flux * bw0);
+      if (bw1 > 1e-6) this.splatFlux(sb1, cx, cy, flux * bw1);
+      if (bw2 > 1e-6) this.splatFlux(sb2, cx, cy, flux * bw2);
     }
   }
 
@@ -288,222 +429,176 @@ export class KelvinWakeCPU {
     const N = this.N;
     const cells = N * N;
     const L = this.config.domainSize;
-    const dk = (2 * Math.PI) / L;
-    const kNyq = Math.PI / this.dx;
-    const kCut = kNyq * this.config.kCutoffFrac;
-    const [d0, d1, d2] = this.config.depthBands;
 
-    // 1. Forward 2D FFT of the 3 real source bands (pack bands 0 & 1 into tmpC0, band 2 into tmpC1)
-    for (let i = 0; i < cells; i++) {
-      this.tmpC0[i * 2] = this.sourceBands[0][i];
-      this.tmpC0[i * 2 + 1] = this.sourceBands[1][i];
-      this.tmpC1[i * 2] = this.sourceBands[2][i];
-      this.tmpC1[i * 2 + 1] = 0;
-    }
-    fft2d(this.tmpC0, N, false);
-    fft2d(this.tmpC1, N, false);
-
-    // 2. Spectral deep-water dispersion step + depth-attenuated source injection:
-    //    Unpack real FFTs from packed complex spectrum Z = A + iB:
-    //      A_hat[k] = 0.5 * (Z[k] + conj(Z[-k]))
-    //      B_hat[k] = -0.5i * (Z[k] - conj(Z[-k]))
-    const halfN = N >> 1;
-    const visc = this.config.viscosity;
-
-    for (let kyIdx = 0; kyIdx < N; kyIdx++) {
-      const kyInt = kyIdx <= halfN ? kyIdx : kyIdx - N;
-      const ky = kyInt * dk;
-      const negKyIdx = (N - kyIdx) & (N - 1);
-
-      for (let kxIdx = 0; kxIdx < N; kxIdx++) {
-        const kxInt = kxIdx <= halfN ? kxIdx : kxIdx - N;
-        const kx = kxInt * dk;
-        const negKxIdx = (N - kxIdx) & (N - 1);
-
-        const idx = kyIdx * N + kxIdx;
-        const negIdx = negKyIdx * N + negKxIdx;
-
-        // Zero DC mode so mean water level stays exact at 0
-        if (kxIdx === 0 && kyIdx === 0) {
-          this.etaHat[0] = 0;
-          this.etaHat[1] = 0;
-          this.phiHat[0] = 0;
-          this.phiHat[1] = 0;
-          continue;
-        }
-
-        const k = Math.hypot(kx, ky);
-        const omega = Math.sqrt(GRAVITY * k);
-
-        // Unpack S0_hat and S1_hat from tmpC0
-        const zr = this.tmpC0[idx * 2];
-        const zi = this.tmpC0[idx * 2 + 1];
-        const znr = this.tmpC0[negIdx * 2];
-        const zni = this.tmpC0[negIdx * 2 + 1];
-
-        const s0r = 0.5 * (zr + znr);
-        const s0i = 0.5 * (zi - zni);
-        const s1r = 0.5 * (zi + zni);
-        const s1i = 0.5 * (znr - zr);
-        const s2r = this.tmpC1[idx * 2];
-        const s2i = this.tmpC1[idx * 2 + 1];
-
-        // Smooth spectral low-pass rolloff near Nyquist to eliminate grid-scale ringing
-        let filter = 1.0;
-        if (k > kCut) {
-          const t = Math.min(1, (k - kCut) / Math.max(1e-5, kNyq - kCut));
-          filter = 0.5 * (1 + Math.cos(Math.PI * t));
-        }
-
-        const att0 = Math.exp(-k * d0) * filter;
-        const att1 = Math.exp(-k * d1) * filter;
-        const att2 = Math.exp(-k * d2) * filter;
-
-        const sr = s0r * att0 + s1r * att1 + s2r * att2;
-        const si = s0i * att0 + s1i * att1 + s2i * att2;
-
-        // Exact analytical integration of:
-        //   d(eta)/dt = k*phi + S,  d(phi)/dt = -g*eta  (constant S over [0, dt])
-        // Solution:
-        //   eta(dt) = eta0*cos(w*dt) + (k/w)*phi0*sin(w*dt) + S*(sin(w*dt)/w)
-        //   phi(dt) = phi0*cos(w*dt) - (g/w)*eta0*sin(w*dt) - S*(g*(1 - cos(w*dt))/(w^2))
-        const c = Math.cos(omega * dt);
-        const s = Math.sin(omega * dt);
-        const damp = Math.exp(-2 * visc * k * k * dt);
-
-        const e0r = this.etaHat[idx * 2];
-        const e0i = this.etaHat[idx * 2 + 1];
-        const p0r = this.phiHat[idx * 2];
-        const p0i = this.phiHat[idx * 2 + 1];
-
-        const kOverW = k / omega;
-        const gOverW = GRAVITY / omega;
-        const sEtaCoeff = s / omega;
-        const sPhiCoeff = (GRAVITY * (1 - c)) / (omega * omega);
-
-        const e1r = (e0r * c + kOverW * p0r * s + sr * sEtaCoeff) * damp;
-        const e1i = (e0i * c + kOverW * p0i * s + si * sEtaCoeff) * damp;
-        const p1r = (p0r * c - gOverW * e0r * s - sr * sPhiCoeff) * damp;
-        const p1i = (p0i * c - gOverW * e0i * s - si * sPhiCoeff) * damp;
-
-        this.etaHat[idx * 2] = e1r;
-        this.etaHat[idx * 2 + 1] = e1i;
-        this.phiHat[idx * 2] = p1r;
-        this.phiHat[idx * 2 + 1] = p1i;
+    // Refresh dt-dependent trigonometric/exponential dispersion tables only when dt changes
+    if (Math.abs(dt - this.cachedDt) > 1e-9) {
+      this.cachedDt = dt;
+      const visc = this.config.viscosity;
+      const kArr = this.kArr;
+      const omegaArr = this.omegaArr;
+      for (let i = 1; i < cells; i++) {
+        const k = kArr[i];
+        const w = omegaArr[i];
+        const c = Math.cos(w * dt);
+        const s = Math.sin(w * dt);
+        this.cosWdt[i] = c;
+        this.sinWdt[i] = s;
+        this.dampArr[i] = Math.exp(-2 * visc * k * k * dt);
+        this.sEtaArr[i] = s / w;
+        this.sPhiArr[i] = (GRAVITY * (1 - c)) / (w * w);
       }
     }
 
-    // 3. Apply ship-centered outer absorbing sponge layer in physical space to (eta, phi)
-    //    Pack eta (real) + i*phi (real) into tmpC0 -> 1 inverse FFT -> sponge -> 1 forward FFT!
+    // 1. Forward 2D FFT of the 3 real source bands (pack bands 0 & 1 into tmpC0, band 2 into tmpC1)
+    const sb0 = this.sourceBands[0], sb1 = this.sourceBands[1], sb2 = this.sourceBands[2];
+    const tmpC0 = this.tmpC0, tmpC1 = this.tmpC1;
     for (let i = 0; i < cells; i++) {
-      // For real fields A, B: Z_hat[k] = A_hat[k] + i * B_hat[k]
-      const er = this.etaHat[i * 2];
-      const ei = this.etaHat[i * 2 + 1];
-      const pr = this.phiHat[i * 2];
-      const pi = this.phiHat[i * 2 + 1];
-      this.tmpC0[i * 2] = er - pi;
-      this.tmpC0[i * 2 + 1] = ei + pr;
+      const o = i * 2;
+      tmpC0[o] = sb0[i];
+      tmpC0[o + 1] = sb1[i];
+      tmpC1[o] = sb2[i];
+      tmpC1[o + 1] = 0;
     }
-    fft2d(this.tmpC0, N, true);
+    fft2d(tmpC0, N, false);
+    fft2d(tmpC1, N, false);
+
+    // 2. Spectral deep-water dispersion step + depth-attenuated source injection
+    const etaHat = this.etaHat;
+    const phiHat = this.phiHat;
+    const negIdxArr = this.negIdxArr;
+    const att0Arr = this.att0Arr, att1Arr = this.att1Arr, att2Arr = this.att2Arr;
+    const cosWdt = this.cosWdt, sinWdt = this.sinWdt, dampArr = this.dampArr;
+    const kOverWArr = this.kOverWArr, gOverWArr = this.gOverWArr;
+    const sEtaArr = this.sEtaArr, sPhiArr = this.sPhiArr;
+
+    // Zero DC mode so mean water level stays exact at 0
+    etaHat[0] = 0;
+    etaHat[1] = 0;
+    phiHat[0] = 0;
+    phiHat[1] = 0;
+
+    for (let idx = 1; idx < cells; idx++) {
+      const o = idx * 2;
+      const no = negIdxArr[idx] * 2;
+
+      const zr = tmpC0[o];
+      const zi = tmpC0[o + 1];
+      const znr = tmpC0[no];
+      const zni = tmpC0[no + 1];
+
+      const att0 = att0Arr[idx];
+      const att1 = att1Arr[idx];
+      const att2 = att2Arr[idx];
+
+      const sr = 0.5 * (zr + znr) * att0 + 0.5 * (zi + zni) * att1 + tmpC1[o] * att2;
+      const si = 0.5 * (zi - zni) * att0 + 0.5 * (znr - zr) * att1 + tmpC1[o + 1] * att2;
+
+      const c = cosWdt[idx];
+      const s = sinWdt[idx];
+      const damp = dampArr[idx];
+      const kOverW = kOverWArr[idx];
+      const gOverW = gOverWArr[idx];
+      const sEtaCoeff = sEtaArr[idx];
+      const sPhiCoeff = sPhiArr[idx];
+
+      const e0r = etaHat[o];
+      const e0i = etaHat[o + 1];
+      const p0r = phiHat[o];
+      const p0i = phiHat[o + 1];
+
+      etaHat[o] = (e0r * c + kOverW * p0r * s + sr * sEtaCoeff) * damp;
+      etaHat[o + 1] = (e0i * c + kOverW * p0i * s + si * sEtaCoeff) * damp;
+      phiHat[o] = (p0r * c - gOverW * e0r * s - sr * sPhiCoeff) * damp;
+      phiHat[o + 1] = (p0i * c - gOverW * e0i * s - si * sPhiCoeff) * damp;
+    }
+
+    // 3. Apply ship-centered outer absorbing sponge layer in physical space to (eta, phi)
+    for (let i = 0; i < cells; i++) {
+      const o = i * 2;
+      tmpC0[o] = etaHat[o] - phiHat[o + 1];
+      tmpC0[o + 1] = etaHat[o + 1] + phiHat[o];
+    }
+    fft2d(tmpC0, N, true);
 
     const halfL = L * 0.5;
     const rStart = halfL * this.config.spongeStartFrac;
     const invSpan = 1 / Math.max(1e-5, halfL - rStart);
     const spongeStr = this.config.spongeStrength;
+    const etaSurface = this.etaSurface;
 
     for (let iy = 0; iy < N; iy++) {
-      const wy = iy * this.dx;
-      let dy = (wy - shipWorldY) % L;
+      let dy = (iy * this.dx - shipWorldY) % L;
       if (dy > halfL) dy -= L;
       if (dy < -halfL) dy += L;
       const ady = Math.abs(dy);
+      const rowOff = iy * N;
 
       for (let ix = 0; ix < N; ix++) {
-        const wx = ix * this.dx;
-        let dxRel = (wx - shipWorldX) % L;
+        let dxRel = (ix * this.dx - shipWorldX) % L;
         if (dxRel > halfL) dxRel -= L;
         if (dxRel < -halfL) dxRel += L;
         const adx = Math.abs(dxRel);
 
-        const dist = Math.max(adx, ady);
-        const idx = iy * N + ix;
-        const rawEta = this.tmpC0[idx * 2];
-        const rawPhi = this.tmpC0[idx * 2 + 1];
+        const dist = adx > ady ? adx : ady;
+        const idx = rowOff + ix;
+        const o = idx * 2;
+        const rawEta = tmpC0[o];
+        const rawPhi = tmpC0[o + 1];
         let etaVal = Number.isFinite(rawEta) ? Math.max(-8.0, Math.min(8.0, rawEta)) : 0;
         let phiVal = Number.isFinite(rawPhi) ? Math.max(-40.0, Math.min(40.0, rawPhi)) : 0;
 
         if (dist > rStart) {
           const u = Math.min(1, (dist - rStart) * invSpan);
-          const gamma = spongeStr * u * u;
-          const decay = Math.exp(-gamma * dt);
+          const decay = Math.exp(-spongeStr * u * u * dt);
           etaVal *= decay;
           phiVal *= decay;
         }
-        this.tmpC0[idx * 2] = etaVal;
-        this.tmpC0[idx * 2 + 1] = phiVal;
-        // Save physical free-surface Kelvin wake elevation (d = 0)
-        this.etaSurface[idx] = etaVal;
+        tmpC0[o] = etaVal;
+        tmpC0[o + 1] = phiVal;
+        etaSurface[idx] = etaVal;
       }
     }
 
     // Forward FFT back to spectral (etaHat, phiHat) after sponge damping
-    fft2d(this.tmpC0, N, false);
-    for (let kyIdx = 0; kyIdx < N; kyIdx++) {
-      const negKyIdx = (N - kyIdx) & (N - 1);
-      for (let kxIdx = 0; kxIdx < N; kxIdx++) {
-        const negKxIdx = (N - kxIdx) & (N - 1);
-        const idx = kyIdx * N + kxIdx;
-        const negIdx = negKyIdx * N + negKxIdx;
+    fft2d(tmpC0, N, false);
+    for (let idx = 0; idx < cells; idx++) {
+      const o = idx * 2;
+      const no = negIdxArr[idx] * 2;
+      const zr = tmpC0[o];
+      const zi = tmpC0[o + 1];
+      const znr = tmpC0[no];
+      const zni = tmpC0[no + 1];
 
-        const zr = this.tmpC0[idx * 2];
-        const zi = this.tmpC0[idx * 2 + 1];
-        const znr = this.tmpC0[negIdx * 2];
-        const zni = this.tmpC0[negIdx * 2 + 1];
-
-        this.etaHat[idx * 2] = 0.5 * (zr + znr);
-        this.etaHat[idx * 2 + 1] = 0.5 * (zi - zni);
-        this.phiHat[idx * 2] = 0.5 * (zi + zni);
-        this.phiHat[idx * 2 + 1] = 0.5 * (znr - zr);
-      }
+      etaHat[o] = 0.5 * (zr + znr);
+      etaHat[o + 1] = 0.5 * (zi - zni);
+      phiHat[o] = 0.5 * (zi + zni);
+      phiHat[o + 1] = 0.5 * (znr - zr);
     }
 
     // 4. Reconstruct physical depth-attenuated etaBands[0..2] via inverse FFT
-    //    Pack bands 0 & 1 into tmpC0, band 2 into tmpC1
-    for (let kyIdx = 0; kyIdx < N; kyIdx++) {
-      const kyInt = kyIdx <= halfN ? kyIdx : kyIdx - N;
-      const ky = kyInt * dk;
-      for (let kxIdx = 0; kxIdx < N; kxIdx++) {
-        const kxInt = kxIdx <= halfN ? kxIdx : kxIdx - N;
-        const kx = kxInt * dk;
-        const idx = kyIdx * N + kxIdx;
-        const k = Math.hypot(kx, ky);
-        let filter = 1.0;
-        if (k > kCut) {
-          const t = Math.min(1, (k - kCut) / Math.max(1e-5, kNyq - kCut));
-          filter = 0.5 * (1 + Math.cos(Math.PI * t));
-        }
-        const a0 = Math.exp(-k * d0) * filter;
-        const a1 = Math.exp(-k * d1) * filter;
-        const a2 = Math.exp(-k * d2) * filter;
+    for (let idx = 0; idx < cells; idx++) {
+      const o = idx * 2;
+      const er = etaHat[o];
+      const ei = etaHat[o + 1];
+      const a0 = att0Arr[idx];
+      const a1 = att1Arr[idx];
+      const a2 = att2Arr[idx];
 
-        const er = this.etaHat[idx * 2];
-        const ei = this.etaHat[idx * 2 + 1];
-
-        // Z = a0*eta + i*(a1*eta) => (a0*er - a1*ei) + i*(a0*ei + a1*er)
-        this.tmpC0[idx * 2] = a0 * er - a1 * ei;
-        this.tmpC0[idx * 2 + 1] = a0 * ei + a1 * er;
-        this.tmpC1[idx * 2] = a2 * er;
-        this.tmpC1[idx * 2 + 1] = a2 * ei;
-      }
+      tmpC0[o] = a0 * er - a1 * ei;
+      tmpC0[o + 1] = a0 * ei + a1 * er;
+      tmpC1[o] = a2 * er;
+      tmpC1[o + 1] = a2 * ei;
     }
 
-    fft2d(this.tmpC0, N, true);
-    fft2d(this.tmpC1, N, true);
+    fft2d(tmpC0, N, true);
+    fft2d(tmpC1, N, true);
 
+    const eb0 = this.etaBands[0], eb1 = this.etaBands[1], eb2 = this.etaBands[2];
     for (let i = 0; i < cells; i++) {
-      this.etaBands[0][i] = this.tmpC0[i * 2];
-      this.etaBands[1][i] = this.tmpC0[i * 2 + 1];
-      this.etaBands[2][i] = this.tmpC1[i * 2];
+      const o = i * 2;
+      eb0[i] = tmpC0[o];
+      eb1[i] = tmpC0[o + 1];
+      eb2[i] = tmpC1[o];
     }
   }
 
@@ -519,9 +614,12 @@ export class KelvinWakeCPU {
     sea: SeaStateConfig,
     time: number,
   ): WakeFeedbackResult {
-    const hullOrigin = getHullOriginWorld(state, massProps);
+    this.transformVerticesOnce(mesh, state, massProps, sea, time);
     const rhoG = SEAWATER_DENSITY * GRAVITY;
-    const { positions, indices, triangleCount } = mesh;
+    const { indices, triangleCount } = mesh;
+    const wv = this.wVerts;
+    const we = this.wEta;
+    const cgx = state.posCG.x, cgy = state.posCG.y, cgz = state.posCG.z;
 
     let fx = 0, fy = 0, fz = 0;
     let tx = 0, ty = 0, tz = 0;
@@ -531,47 +629,44 @@ export class KelvinWakeCPU {
       const i1 = indices[t * 3 + 1];
       const i2 = indices[t * 3 + 2];
 
-      const w0 = v3Add(
-        hullOrigin,
-        quatRotateVec3(state.quat, vec3(positions[i0 * 3], positions[i0 * 3 + 1], positions[i0 * 3 + 2])),
-      );
-      const w1 = v3Add(
-        hullOrigin,
-        quatRotateVec3(state.quat, vec3(positions[i1 * 3], positions[i1 * 3 + 1], positions[i1 * 3 + 2])),
-      );
-      const w2 = v3Add(
-        hullOrigin,
-        quatRotateVec3(state.quat, vec3(positions[i2 * 3], positions[i2 * 3 + 1], positions[i2 * 3 + 2])),
-      );
+      const e0 = we[i0], e1 = we[i1], e2 = we[i2];
+      const o0 = i0 * 3, o1 = i1 * 3, o2 = i2 * 3;
+      const w0x = wv[o0], w0y = wv[o0 + 1], w0z = wv[o0 + 2];
+      const w1x = wv[o1], w1y = wv[o1 + 1], w1z = wv[o1 + 2];
+      const w2x = wv[o2], w2y = wv[o2 + 1], w2z = wv[o2 + 2];
 
-      const e0 = evalWaterHeight(w0.x, w0.y, time, sea);
-      const e1 = evalWaterHeight(w1.x, w1.y, time, sea);
-      const e2 = evalWaterHeight(w2.x, w2.y, time, sea);
-
-      const h0 = e0 - w0.z;
-      const h1 = e1 - w1.z;
-      const h2 = e2 - w2.z;
+      const h0 = e0 - w0z;
+      const h1 = e1 - w1z;
+      const h2 = e2 - w2z;
       if (h0 <= 0 && h1 <= 0 && h2 <= 0) continue;
 
       const subFrac =
         h0 > 0 && h1 > 0 && h2 > 0
           ? 1.0
-          : Math.max(0, Math.min(1, (Math.max(0, h0) + Math.max(0, h1) + Math.max(0, h2)) /
-              (Math.abs(h0) + Math.abs(h1) + Math.abs(h2) + 1e-9)));
+          : Math.max(
+              0,
+              Math.min(
+                1,
+                (Math.max(0, h0) + Math.max(0, h1) + Math.max(0, h2)) /
+                  (Math.abs(h0) + Math.abs(h1) + Math.abs(h2) + 1e-9),
+              ),
+            );
 
-      const cross = v3Cross(v3Sub(w1, w0), v3Sub(w2, w0));
-      const area2 = v3Len(cross);
+      const abx = w1x - w0x, aby = w1y - w0y, abz = w1z - w0z;
+      const acx = w2x - w0x, acy = w2y - w0y, acz = w2z - w0z;
+      const crx = aby * acz - abz * acy;
+      const cry = abz * acx - abx * acz;
+      const crz = abx * acy - aby * acx;
+      const area2 = Math.sqrt(crx * crx + cry * cry + crz * crz);
       if (area2 < 1e-10) continue;
       const wetArea = 0.5 * area2 * subFrac;
-      const nx = cross.x / area2;
-      const ny = cross.y / area2;
-      const nz = cross.z / area2;
+      const invA2 = 1.0 / area2;
+      const nx = crx * invA2, ny = cry * invA2, nz = crz * invA2;
 
-      const cx = (w0.x + w1.x + w2.x) / 3;
-      const cy = (w0.y + w1.y + w2.y) / 3;
-      const cz = (w0.z + w1.z + w2.z) / 3;
-      const etaC = (e0 + e1 + e2) / 3;
-      const depth = Math.max(0, etaC - cz);
+      const cx = (w0x + w1x + w2x) / 3;
+      const cy = (w0y + w1y + w2y) / 3;
+      const cz = (w0z + w1z + w2z) / 3;
+      const depth = Math.max(0, (e0 + e1 + e2) / 3 - cz);
 
       const etaAtt = this.sampleWakeAtDepth(cx, cy, depth);
       const fMag = -rhoG * etaAtt * wetArea;
@@ -579,9 +674,9 @@ export class KelvinWakeCPU {
       const dfy = fMag * ny;
       const dfz = fMag * nz;
 
-      const rx = cx - state.posCG.x;
-      const ry = cy - state.posCG.y;
-      const rz = cz - state.posCG.z;
+      const rx = cx - cgx;
+      const ry = cy - cgy;
+      const rz = cz - cgz;
 
       fx += dfx;
       fy += dfy;
