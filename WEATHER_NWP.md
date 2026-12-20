@@ -2,7 +2,9 @@
 
 This document is the complete technical reference for WindSim's GPU-accelerated global Numerical Weather Prediction (NWP) prototype (`src/weather/`, `weather.html`, `tests/nwp.test.ts`). It explains **what** numerical methods and physics parameterizations are used, **why** each was chosen, how the codebase and WebGPU buffers are structured, every hard-won numerical/WGSL invariant, and verified baselines for continuing development in a fresh session.
 
-> For the sailboat hydrodynamics/aerodynamics prototype (`index.html`, `src/physics/`, `src/geometry/`), see [ARCHITECTURE.md](./ARCHITECTURE.md).
+> **Companion Docs:**
+> - **[NATIVE_WEATHER_PLAN.md](./NATIVE_WEATHER_PLAN.md)** — Engineering roadmap for porting this 12-level Global NWP engine to portable **C++17 + Google Highway (`hwy`)** compiling to both client **WASM SIMD128 + Pthreads** (`weather.html`) and native **x86-64/ARM64 authoritative multi-Realm servers** (fog-of-war local stencils, Owner god-view slabs, hibernation checkpoints, and in-process sailboat `WeatherFeed` coupling).
+> - **[ARCHITECTURE.md](./ARCHITECTURE.md)** & **[NATIVE_PHYSICS_PLAN.md](./NATIVE_PHYSICS_PLAN.md)** — Sailboat hydrodynamics/aerodynamics prototype and C++ Highway WASM physics engine.
 
 ---
 
@@ -39,7 +41,7 @@ Implemented in `src/weather/cubedSphere.ts`.
 - **Default & Configurable Resolutions (Earth radius $R = 6{,}371\text{ km}$):**
   - `C48`: `13,824` columns (`~190 km` mean $\Delta x$, `Δt ≈ 150 s`) — fast low-end GPU / preview.
   - `C64` *(default)*: `24,576` columns (`~144 km` mean $\Delta x$, `111 km` min edge width, `Δt = 110 s`) — Rossby deformation radius $L_D \approx 1{,}000\text{ km}$ spans ~7 cells; cyclones span ~14–20 cells.
-  - `C96`: `55,296` columns (`~96 km` mean $\Delta x$, `Δt = 70 s`) — sharper fronts and coastal diurnal thermal gradients on RTX 3080+.
+  - `C96`: `55,296` columns (`~96 km` mean $\Delta x$, `Δt = 75 s`) — sharper fronts and coastal diurnal thermal gradients on RTX 3080+.
   - `C16` / `C24`: used by Vitest CPU unit tests and live in-app CPU-vs-GPU parity checks.
 - **Exact Spherical Finite-Volume Geometry (Zero Halo-Exchange Shader):**
   - Every cell $c = (f \cdot N + j) \cdot N + i$ stores its exact 4 direct neighbor indices across all 6 faces (verified for strict reciprocity and shared-corner identity at construction time), eliminating separate ghost/halo exchange kernels.
@@ -194,10 +196,13 @@ Do **not** break these when extending the NWP solver or shaders:
   - **`C64×12` & `C96×12` Climate & Deep Tropical Cyclones:** `59–60 FPS`, `1.2e-5`–`1.6e-5` mass drift over 36–39 simulated days, global mean `T2m = 15.5–16.1 °C`, sharp ITCZ (`9.0°–11.1°N` in late NH summer), brisk trade winds (`-3.2` to `-3.4 m/s` zonal mean), deep mid-latitude lows (`964–968 hPa`, `38–41 kt`), and coherent, deeply intensifying emergent tropical cyclones across both grids (e.g., `992.4 hPa` with `36.7 kn` sustained eyewall + `+38 kn` gusts on `C64`, and `978–988 hPa` with `35–50 kn` sustained eyewall winds, `+38 kn` gusts, and `227+ mm/day` spiral rainbands on `C96`).
 
 ### Suggested Next Directions for the NWP Model
-1. **Optional Equatorial Ocean Upwelling & Stronger Mid-Latitude Gales:**
+1. **Portable C++17 + Google Highway SIMD / WASM & Authoritative Server Port ([NATIVE_WEATHER_PLAN.md](./NATIVE_WEATHER_PLAN.md)):**
+   - Empirical Node.js profiling of `nwpCpu.ts` (`C48`: `521 ms/step`, `C64`: `923 ms/step`, `C96`: `2,060 ms/step`) shows **`computeGradients` (48%–49%)** and **`computeFluxAndStage` (26%–28%)** dominate runtime due to ~684 redundant `log`/`exp`/`pow` calls and ~72 `acos`/`sqrt` calls per column per step.
+   - Follow Phases 0–4 in [NATIVE_WEATHER_PLAN.md](./NATIVE_WEATHER_PLAN.md): Level-Major SoA horizontal-column Highway SIMD, cubed-sphere interior unit-stride (`c±1`, `c±N`) fast paths, `hwy/contrib/math/math-inl.h` transcendentals, separate `256 MB` MT WASM bundles (`public/wasm/windsim_weather_{st,mt}.{mjs,wasm}`), lossless `float32` checkpoints, fog-of-war `3×3`/`5×5` local player stencils, authenticated Owner-only global slabs, and zero-IPC `WeatherFeed` integration with `native/solvers/`.
+2. **Optional Equatorial Ocean Upwelling & Stronger Mid-Latitude Gales:**
    - Add an optional universal wind-driven equatorial Ekman upwelling term to the slab ocean (forming a natural equatorial cool tongue under easterlies) if even sharper equatorial SST gradients or ENSO-like zonal asymmetries are desired.
    - Explore a mild stratospheric polar-vortex radiative floor (keeping polar highs below `~1035 hPa`) and split-explicit gravity-wave substepping for larger `Δt` at `C96×12`.
-2. **Coastal Diurnal Land/Sea Breeze Analysis at `C96`:** Add a localized coastal probe / diurnal wind-vector anomaly visualizer (subtracting the 24-hour running mean wind to highlight pure onshore afternoon sea-breeze and offshore nighttime land-breeze convergence along shorelines).
-3. **Subgrid Storm Cell & Wave Fetch Coupling (Preparing Integration with Sailboat Sim):**
-   - Build a clean `WeatherFeed` query API (`sampleWeatherAt(lat, lon, timeSec)`) interpolating NWP 10 m wind, MSLP/barometer tendency, CAPE/CIN, squall gust cells, and fetch-integrated JONSWAP wave height/period directly into the sailboat simulation (`src/main.ts` / `src/physics/waterSurface.ts`).
+3. **Coastal Diurnal Land/Sea Breeze Analysis at `C96`:** Add a localized coastal probe / diurnal wind-vector anomaly visualizer (subtracting the 24-hour running mean wind to highlight pure onshore afternoon sea-breeze and offshore nighttime land-breeze convergence along shorelines).
+4. **Subgrid Storm Cell & Wave Fetch Coupling (Preparing Integration with Sailboat Sim):**
+   - Build a clean `WeatherFeed` query API (`sampleWeatherAt(lat, lon, timeSec)`) interpolating NWP 10 m wind, MSLP/barometer tendency, CAPE/CIN, squall gust cells, and fetch-integrated JONSWAP wave height/period directly into the sailboat simulation (`src/main.ts` / `src/physics/waterSurface.ts` and `native/weather/weather_feed.{hpp,cpp}`).
    - Add a multi-year climate recorder (Hovmöller latitude-vs-day ITCZ & zonal-wind diagram) for tuning random planetary parameter ranges.
