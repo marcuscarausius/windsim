@@ -3,6 +3,7 @@
 This document is the complete technical reference for WindSim's GPU-accelerated global Numerical Weather Prediction (NWP) prototype (`src/weather/`, `weather.html`, `tests/nwp.test.ts`). It explains **what** numerical methods and physics parameterizations are used, **why** each was chosen, how the codebase and WebGPU buffers are structured, every hard-won numerical/WGSL invariant, and verified baselines for continuing development in a fresh session.
 
 > **Companion Docs:**
+> - **[WEATHER_PERFORMANCE.md](./WEATHER_PERFORMANCE.md)** — Measured 5-backend benchmark report (`GPU WGSL` · `Native AVX2 8T/1T` · `WASM 4T/1T` · `JS CPU`), ISA/threading analysis, optimization case study, and multi-Realm server sizing.
 > - **[NATIVE_WEATHER_PLAN.md](./NATIVE_WEATHER_PLAN.md)** — Engineering roadmap for porting this 12-level Global NWP engine to portable **C++17 + Google Highway (`hwy`)** compiling to both client **WASM SIMD128 + Pthreads** (`weather.html`) and native **x86-64/ARM64 authoritative multi-Realm servers** (fog-of-war local stencils, Owner god-view slabs, hibernation checkpoints, and in-process sailboat `WeatherFeed` coupling).
 > - **[ARCHITECTURE.md](./ARCHITECTURE.md)** & **[NATIVE_PHYSICS_PLAN.md](./NATIVE_PHYSICS_PLAN.md)** — Sailboat hydrodynamics/aerodynamics prototype and C++ Highway WASM physics engine.
 

@@ -31,6 +31,7 @@ import {
 } from './planetConfig';
 
 export type WeatherAppMode = 'builder' | 'simulation';
+export type WeatherBackend = 'gpu' | 'wasm' | 'cpu';
 
 export interface ZonalProfileData {
   latDegs: Float32Array;
@@ -92,6 +93,7 @@ export interface WeatherHudCallbacks {
   onSpeedChange: (simHoursPerSec: number) => void;
   onTogglePause: () => boolean;
   onJumpDays: (days: number) => void;
+  onBackendChange: (backend: WeatherBackend) => void;
   onRunParityCheck: () => Promise<string>;
   onRunGpuProfile: () => Promise<string>;
 }
@@ -166,6 +168,8 @@ export class WeatherHudController {
   private resolution: GridResolution;
   private speedHrsPerSec: number;
   private mode: WeatherAppMode = 'builder';
+  private activeBackend: WeatherBackend = 'gpu';
+  private activeBackendLabel = 'GPU (WGSL)';
   private activePresetId: string | null = 'ocean95';
   private lastPreviewSummary: LandmassPreviewSummary | null = null;
 
@@ -223,6 +227,8 @@ export class WeatherHudController {
   private speedButtons: HTMLButtonElement[] = [];
   private jumpStatusEl!: HTMLElement;
   private simPlanetBadgeEl!: HTMLElement;
+  private simBackendLblEl!: HTMLElement;
+  private simBackendButtons: { id: WeatherBackend; el: HTMLButtonElement }[] = [];
   private simResLblEl!: HTMLElement;
   private simResButtons: { n: GridResolution; el: HTMLButtonElement }[] = [];
   private simTiltSlider!: HTMLInputElement;
@@ -648,6 +654,23 @@ export class WeatherHudController {
     this.jumpStatusEl.style.display = text ? 'block' : 'none';
   }
 
+  public setBackendState(backend: WeatherBackend, shortLabel: string): void {
+    this.activeBackend = backend;
+    this.activeBackendLabel = shortLabel;
+    if (this.simBackendLblEl) {
+      this.simBackendLblEl.textContent = shortLabel;
+    }
+    for (const item of this.simBackendButtons) {
+      item.el.classList.toggle('active', item.id === backend);
+      if (item.id === 'wasm' && backend === 'wasm') {
+        item.el.textContent = shortLabel;
+      }
+    }
+    if (this.profileBtn) {
+      this.profileBtn.textContent = backend === 'gpu' ? 'GPU Profile' : `${shortLabel} Profile`;
+    }
+  }
+
   public updateTelemetry(
     summary: GlobalDiagnosticsSummary,
     massDriftRel: number,
@@ -685,7 +708,7 @@ export class WeatherHudController {
       <div class="stat"><span>Trades (6–26°)</span><strong class="${summary.meanTradeU10Ms < 0 ? 'good' : 'warn'}">${summary.meanTradeU10Ms.toFixed(1)} m/s</strong></div>
       <div class="stat"><span>Westerlies (36–58°)</span><strong class="${summary.meanMidLatU10Ms > 0 ? 'good' : 'warn'}">${summary.meanMidLatU10Ms >= 0 ? '+' : ''}${summary.meanMidLatU10Ms.toFixed(1)} m/s</strong></div>
       <div class="stat"><span>Mass Drift</span><strong>${massDriftRel.toExponential(1)}</strong></div>
-      <div class="stat"><span>GPU Perf (C${gridN}×12)</span><strong>${fps.toFixed(0)} FPS · ${stepsPerSec.toFixed(0)} st/s</strong></div>
+      <div class="stat"><span>${this.activeBackendLabel} (C${gridN}×12)</span><strong>${fps.toFixed(0)} FPS · ${stepsPerSec.toFixed(1)} st/s</strong></div>
     `;
   }
 
@@ -1274,6 +1297,10 @@ export class WeatherHudController {
             <h2>Simulation Config</h2>
             <div id="sim-planet-badge" class="planet-badge"></div>
             <div class="ctrl">
+              <div class="ctrl-lbl"><span>Compute Backend</span><strong id="sim-backend-lbl">GPU (WGSL)</strong></div>
+              <div id="sim-backend-btns" class="btn-row"></div>
+            </div>
+            <div class="ctrl">
               <div class="ctrl-lbl"><span>Grid Size</span><strong id="sim-res-lbl">C${this.resolution}</strong></div>
               <div id="sim-res-btns" class="btn-row"></div>
             </div>
@@ -1304,7 +1331,7 @@ export class WeatherHudController {
           <div class="card">
             <h2>Solver Verification</h2>
             <div class="btn-row">
-              <button id="btn-parity">CPU vs GPU Parity</button>
+              <button id="btn-parity">3-Way Parity</button>
               <button id="btn-profile">GPU Profile</button>
             </div>
             <div id="parity-out" class="parity-out"></div>
@@ -1432,6 +1459,7 @@ export class WeatherHudController {
     this.pauseBtn = this.root.querySelector('#btn-pause') as HTMLButtonElement;
     this.jumpStatusEl = this.root.querySelector('#jump-status')!;
     this.simPlanetBadgeEl = this.root.querySelector('#sim-planet-badge')!;
+    this.simBackendLblEl = this.root.querySelector('#sim-backend-lbl')!;
     this.simResLblEl = this.root.querySelector('#sim-res-lbl')!;
     this.simTiltSlider = this.root.querySelector('#sim-sld-tilt') as HTMLInputElement;
     this.simTiltValEl = this.root.querySelector('#sim-val-tilt')!;
@@ -1472,6 +1500,25 @@ export class WeatherHudController {
       };
       this.builderResButtons.push({ n: rc.n, el: b });
       builderResWrap.appendChild(b);
+    }
+
+    // Compute Backend selector in Simulation Mode (GPU WGSL · WASM C++ Highway · CPU Ref)
+    const backendChoices: { id: WeatherBackend; lbl: string }[] = [
+      { id: 'gpu', lbl: 'GPU (WGSL)' },
+      { id: 'wasm', lbl: 'WASM (Hwy)' },
+      { id: 'cpu', lbl: 'CPU Ref' },
+    ];
+    const simBackendWrap = this.root.querySelector('#sim-backend-btns')!;
+    for (const bc of backendChoices) {
+      const b = document.createElement('button');
+      b.textContent = bc.lbl;
+      if (bc.id === this.activeBackend) b.classList.add('active');
+      b.onclick = () => {
+        if (this.activeBackend === bc.id) return;
+        this.cb.onBackendChange(bc.id);
+      };
+      this.simBackendButtons.push({ id: bc.id, el: b });
+      simBackendWrap.appendChild(b);
     }
 
     // Resolution buttons in Simulation Mode (rebuilds live atmosphere on new grid size)
@@ -1628,7 +1675,7 @@ export class WeatherHudController {
 
     // Diagnostics
     (this.root.querySelector('#btn-parity') as HTMLButtonElement).onclick = async () => {
-      this.parityOutEl.textContent = 'Running C16 CPU vs GPU parity benchmark...';
+      this.parityOutEl.textContent = 'Running C16 3-way CPU · WASM · GPU parity benchmark...';
       try {
         this.parityOutEl.textContent = await this.cb.onRunParityCheck();
       } catch (err) {
@@ -1637,7 +1684,7 @@ export class WeatherHudController {
     };
     this.profileBtn.onclick = async () => {
       this.profileBtn.disabled = true;
-      this.parityOutEl.textContent = `Profiling active C${this.resolution}×12 GPU passes...`;
+      this.parityOutEl.textContent = `Profiling active C${this.resolution}×12 (${this.activeBackendLabel})...`;
       try {
         this.parityOutEl.textContent = await this.cb.onRunGpuProfile();
       } catch (err) {

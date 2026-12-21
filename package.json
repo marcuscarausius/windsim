@@ -13,7 +13,11 @@
     "bench:cpu": "node bench/runTs.mjs bench/profileSailboatCpu.ts",
     "bench:wasm": "node bench/runTs.mjs bench/profileSailboatWasm.ts",
     "bench:export-bem": "node bench/runTs.mjs bench/exportBemCases.ts",
-    "build:wasm": "powershell -ExecutionPolicy Bypass -File scripts/build-wasm.ps1"
+    "bench:weather-cpu": "node bench/runTs.mjs bench/profileWeatherCpu.ts",
+    "bench:weather-wasm": "node bench/runTs.mjs bench/profileWeatherWasm.ts",
+    "bench:export-weather": "node bench/runTs.mjs bench/exportWeatherCase.ts",
+    "build:wasm": "powershell -ExecutionPolicy Bypass -File scripts/build-wasm.ps1",
+    "build:weather-wasm": "powershell -ExecutionPolicy Bypass -File scripts/build-weather-wasm.ps1"
   },
   "devDependencies": {
     "@webgpu/types": "^0.1.50",

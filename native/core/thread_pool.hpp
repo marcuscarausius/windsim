@@ -91,8 +91,10 @@ public:
         doneWorkers_.store(0, std::memory_order_relaxed);
 
         uint32_t nextEpoch = epoch_.load(std::memory_order_relaxed) + 1u;
-        epoch_.store(nextEpoch, std::memory_order_release);
-        emscripten_futex_wake(reinterpret_cast<volatile void*>(&epoch_), workers);
+        epoch_.store(nextEpoch, std::memory_order_seq_cst);
+        if (sleepingWorkers_.load(std::memory_order_seq_cst) > 0) {
+            emscripten_futex_wake(reinterpret_cast<volatile void*>(&epoch_), workers);
+        }
 
         // Main thread runs chunk 0
         int c0Start = begin;
@@ -152,9 +154,24 @@ private:
                 uint32_t seenEpoch = epoch_.load(std::memory_order_acquire);
                 readyWorkers_.fetch_add(1, std::memory_order_release);
                 for (;;) {
+                    // Adaptive short spin (~150-250 us) keeps back-to-back NWP barriers at < 1 us
+                    // without OS futex overhead, then sleeps via emscripten_futex_wait (0% idle CPU).
+                    for (int spin = 0; spin < 16000; ++spin) {
+                        if (epoch_.load(std::memory_order_acquire) != seenEpoch ||
+                            shutdownFlag_.load(std::memory_order_acquire)) {
+                            break;
+                        }
+                        std::atomic_signal_fence(std::memory_order_seq_cst);
+                    }
                     while (epoch_.load(std::memory_order_acquire) == seenEpoch) {
                         if (shutdownFlag_.load(std::memory_order_acquire)) return;
-                        emscripten_futex_wait(reinterpret_cast<volatile void*>(&epoch_), seenEpoch, 50.0);
+                        // Dekker seq_cst handshake with main thread prevents lost wakeups
+                        sleepingWorkers_.fetch_add(1, std::memory_order_seq_cst);
+                        if (epoch_.load(std::memory_order_seq_cst) == seenEpoch &&
+                            !shutdownFlag_.load(std::memory_order_acquire)) {
+                            emscripten_futex_wait(reinterpret_cast<volatile void*>(&epoch_), seenEpoch, 50.0);
+                        }
+                        sleepingWorkers_.fetch_sub(1, std::memory_order_relaxed);
                     }
                     seenEpoch = epoch_.load(std::memory_order_acquire);
                     if (shutdownFlag_.load(std::memory_order_acquire)) return;
@@ -176,7 +193,7 @@ private:
         if (workers_.empty()) return;
         shutdownFlag_.store(true, std::memory_order_release);
         uint32_t nextEpoch = epoch_.load(std::memory_order_relaxed) + 1u;
-        epoch_.store(nextEpoch, std::memory_order_release);
+        epoch_.store(nextEpoch, std::memory_order_seq_cst);
         emscripten_futex_wake(reinterpret_cast<volatile void*>(&epoch_), activeWorkers_);
         for (auto& t : workers_) {
             if (t.joinable()) t.join();
@@ -184,11 +201,13 @@ private:
         workers_.clear();
         activeWorkers_ = 0;
         readyWorkers_.store(0, std::memory_order_relaxed);
+        sleepingWorkers_.store(0, std::memory_order_relaxed);
     }
 
     std::vector<std::thread> workers_;
     int activeWorkers_ = 0;
     std::atomic<int> readyWorkers_{0};
+    std::atomic<int> sleepingWorkers_{0};
     std::atomic<uint32_t> epoch_{0};
     std::atomic<int> doneWorkers_{0};
     std::atomic<bool> shutdownFlag_{false};

@@ -11,9 +11,9 @@
 import { Mat4, mat4LookAt, mat4Mul, mat4PerspectiveZeroToOne } from '../math/mat';
 import { Vec3, vec3 } from '../math/vec3';
 import { CubedSphereGrid, faceAlphaBetaToUnitVec } from './cubedSphere';
-import { DIAG2D_FLOATS, SURF2D_FLOATS } from './nwpCpu';
+import { DIAG2D_FLOATS, STATE3D_FLOATS, SURF2D_FLOATS } from './nwpCpu';
 import { NwpGpuSolver } from './nwpGpu';
-import { P_SEA_LEVEL } from './planetConfig';
+import { NUM_LEVELS, P_SEA_LEVEL } from './planetConfig';
 import { GeneratedPlanetSurface } from './planetGenerator';
 import globeShadersWgsl from './globeShaders.wgsl?raw';
 import globeParticlesWgsl from './globeParticles.wgsl?raw';
@@ -288,6 +288,13 @@ export class GlobeRenderer {
   private previewDiagBuf: GPUBuffer | null = null;
   private previewCells = 0;
   private isPreviewMode = true;
+
+  // Slot-0-only external solver buffers for WASM (C++ Highway) / CPU Ref backends (zero GPU NWP compute)
+  private wasmCellGeomBuf: GPUBuffer | null = null;
+  private wasmSurfBuf: GPUBuffer | null = null;
+  private wasmDiagBuf: GPUBuffer | null = null;
+  private wasmStateBuf: GPUBuffer | null = null;
+  private wasmCells = 0;
 
   private readonly planetPipeline: GPURenderPipeline;
   private readonly streamPipeline: GPURenderPipeline;
@@ -651,6 +658,13 @@ export class GlobeRenderer {
     }
   }
 
+  /** Clear active bind groups before destroying GPU solver buffers to prevent rAF use-after-destroy */
+  public clearBinding(): void {
+    this.renderBg0 = null;
+    this.renderBg1 = null;
+    this.particleCompBg = null;
+  }
+
   /** Bind renderer zero-copy to the active NwpGpuSolver buffers and visual elevation */
   public bindSolver(gpuSolver: NwpGpuSolver, visualElev: Float32Array): void {
     this.isPreviewMode = false;
@@ -691,6 +705,127 @@ export class GlobeRenderer {
         { binding: 4, resource: { buffer: this.particleTrailBuf } },
       ],
     });
+  }
+
+  /**
+   * Bind renderer to slot-0-only WebGPU storage buffers fed selectively by WASM (C++ Highway)
+   * or CPU Ref solvers, requiring zero GPU NWP compute passes.
+   */
+  public bindWasm(grid: CubedSphereGrid, visualElev: Float32Array, resetStreams = true): void {
+    const numCells = grid.numCells;
+    this.isPreviewMode = false;
+    this.boundGridN = grid.N;
+    this.uploadVisualElev(visualElev);
+    if (resetStreams) {
+      this.resetParticles();
+    }
+
+    if (!this.wasmCellGeomBuf || this.wasmCells !== numCells) {
+      this.wasmCellGeomBuf?.destroy();
+      this.wasmSurfBuf?.destroy();
+      this.wasmDiagBuf?.destroy();
+      this.wasmStateBuf?.destroy();
+      this.wasmCells = numCells;
+
+      this.wasmCellGeomBuf = this.device.createBuffer({
+        label: 'globe-wasm-cellGeom',
+        size: grid.cellGeom.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      this.wasmSurfBuf = this.device.createBuffer({
+        label: 'globe-wasm-surf0',
+        size: numCells * SURF2D_FLOATS * 4,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      this.wasmDiagBuf = this.device.createBuffer({
+        label: 'globe-wasm-diag2d',
+        size: numCells * DIAG2D_FLOATS * 4,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      this.wasmStateBuf = this.device.createBuffer({
+        label: 'globe-wasm-state0',
+        size: numCells * NUM_LEVELS * STATE3D_FLOATS * 4,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+    }
+
+    this.device.queue.writeBuffer(
+      this.wasmCellGeomBuf,
+      0,
+      grid.cellGeom.buffer,
+      grid.cellGeom.byteOffset,
+      grid.cellGeom.byteLength,
+    );
+
+    this.renderBg0 = this.device.createBindGroup({
+      label: 'globe-wasm-render-bg0',
+      layout: this.renderBgl0,
+      entries: [
+        { binding: 0, resource: { buffer: this.globeUniformBuf } },
+        { binding: 1, resource: { buffer: this.wasmCellGeomBuf } },
+        { binding: 2, resource: { buffer: this.visualElevBuf! } },
+        { binding: 3, resource: { buffer: this.wasmSurfBuf! } },
+        { binding: 4, resource: { buffer: this.wasmDiagBuf! } },
+        { binding: 5, resource: { buffer: this.wasmStateBuf! } },
+      ],
+    });
+
+    this.renderBg1 = this.device.createBindGroup({
+      label: 'globe-wasm-render-bg1',
+      layout: this.renderBgl1,
+      entries: [
+        { binding: 0, resource: { buffer: this.particleCurrBuf } },
+        { binding: 1, resource: { buffer: this.particleTrailBuf } },
+      ],
+    });
+
+    this.particleCompBg = this.device.createBindGroup({
+      label: 'globe-wasm-particle-comp-bg',
+      layout: this.particleCompBgl,
+      entries: [
+        { binding: 0, resource: { buffer: this.particleUniformBuf } },
+        { binding: 1, resource: { buffer: this.wasmDiagBuf! } },
+        { binding: 2, resource: { buffer: this.wasmStateBuf! } },
+        { binding: 3, resource: { buffer: this.particleCurrBuf } },
+        { binding: 4, resource: { buffer: this.particleTrailBuf } },
+      ],
+    });
+  }
+
+  /**
+   * Selective per-frame upload from non-shared JS Float32Arrays:
+   * always uploads surf0 + diag2d (~1.96 MB at C64), and uploads 3D state0 (~7.5 MB)
+   * ONLY when upper-air wind levels (vizMode === 1 && windLevel > 0) are active.
+   */
+  public uploadWasmFrame(
+    surf2d: Float32Array,
+    diag2d: Float32Array,
+    state3d?: Float32Array | null,
+  ): void {
+    if (!this.wasmSurfBuf || !this.wasmDiagBuf) return;
+    this.device.queue.writeBuffer(
+      this.wasmSurfBuf,
+      0,
+      surf2d.buffer,
+      surf2d.byteOffset,
+      surf2d.byteLength,
+    );
+    this.device.queue.writeBuffer(
+      this.wasmDiagBuf,
+      0,
+      diag2d.buffer,
+      diag2d.byteOffset,
+      diag2d.byteLength,
+    );
+    if (state3d && this.wasmStateBuf && state3d.byteLength === this.wasmStateBuf.size) {
+      this.device.queue.writeBuffer(
+        this.wasmStateBuf,
+        0,
+        state3d.buffer,
+        state3d.byteOffset,
+        state3d.byteLength,
+      );
+    }
   }
 
   private ensureTargets(w: number, h: number): void {

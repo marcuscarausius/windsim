@@ -1,13 +1,18 @@
 /**
  * Standalone entry point for WindSim's Global NWP Weather Simulation Demo (weather.html).
  *
- * Orchestrates a two-stage interactive workflow:
+ * Orchestrates a two-stage interactive workflow across three selectable compute backends:
+ *   - GPU (WGSL):  Zero-copy WebGPU compute shaders (highest desktop fast-forward speed)
+ *   - WASM (Hwy):  Portable C++17 + Google Highway WASM SIMD128 (4T Pthreads / 1T fallback)
+ *                  with selective slot-0 WebGPU uploads (zero GPU NWP compute passes)
+ *   - CPU Ref:     TypeScript Float64 reference solver
+ *
+ * Stages:
  *   1. Planet Setup & Landmass Preview — instant 3D cubed-sphere terrain/bathymetry
- *      preview (default 95% water) while adjusting Seed, Axial Tilt, Grid (C48/C64/C96),
- *      and Ocean Coverage, with zero atmospheric simulation running yet.
- *   2. Atmosphere Simulation — builds the 12-level WebGPU compute NWP solver on demand,
- *      spins up global weather, renders zero-copy overlays + dense curved wind streamlines,
- *      and drives live zonal climate profiling, click-to-probe telemetry & CPU-GPU parity.
+ *      preview while adjusting Seed, Axial Tilt, Grid (C48/C64/C96), and Ocean Coverage.
+ *   2. Atmosphere Simulation — builds the 12-level NWP solver on the active backend,
+ *      spins up global weather, renders overlays + GPU wind streamlines, and drives
+ *      live zonal climate profiling, click-to-probe telemetry & 3-way CPU·WASM·GPU parity.
  */
 
 import { Vec3 } from '../math/vec3';
@@ -40,6 +45,12 @@ import {
 } from './planetConfig';
 import { GeneratedPlanetSurface, generatePlanetSurface } from './planetGenerator';
 import {
+  WasmWeatherEngine,
+  WasmWeatherRuntime,
+  loadWasmWeatherRuntime,
+} from './wasmWeather';
+import {
+  WeatherBackend,
   WeatherHudController,
   WeatherProbeData,
   ZonalProfileData,
@@ -197,6 +208,53 @@ function buildProbeData(
   };
 }
 
+function compareStates(
+  numCells: number,
+  refState: Float32Array,
+  refSurf: Float32Array,
+  refDiag: Float32Array,
+  testState: Float32Array,
+  testSurf: Float32Array,
+  testDiag: Float32Array,
+): { psRelPct: number; thRelPct: number; vRelPct: number; maxVErr: number; maxCapeDiff: number } {
+  let maxPsRel = 0;
+  let maxVErr = 0;
+  let maxVRef = 1.0;
+  let maxThRel = 0;
+  let maxCapeDiff = 0;
+  for (let c = 0; c < numCells; c++) {
+    const psR = refSurf[c * SURF2D_FLOATS];
+    const psT = testSurf[c * SURF2D_FLOATS];
+    maxPsRel = Math.max(maxPsRel, Math.abs(psR - psT) / Math.max(1, psR));
+
+    const capeR = refDiag[c * DIAG2D_FLOATS + 4];
+    const capeT = testDiag[c * DIAG2D_FLOATS + 4];
+    maxCapeDiff = Math.max(maxCapeDiff, Math.abs(capeR - capeT));
+
+    for (let k = 0; k < NUM_LEVELS; k++) {
+      const i = (c * NUM_LEVELS + k) * STATE3D_FLOATS;
+      const dv = Math.hypot(
+        refState[i] - testState[i],
+        refState[i + 1] - testState[i + 1],
+        refState[i + 2] - testState[i + 2],
+      );
+      const vm = Math.hypot(refState[i], refState[i + 1], refState[i + 2]);
+      if (dv > maxVErr) maxVErr = dv;
+      if (vm > maxVRef) maxVRef = vm;
+      const thR = refState[i + 3];
+      const thT = testState[i + 3];
+      maxThRel = Math.max(maxThRel, Math.abs(thR - thT) / Math.max(1, thR));
+    }
+  }
+  return {
+    psRelPct: maxPsRel * 100,
+    thRelPct: maxThRel * 100,
+    vRelPct: (maxVErr / maxVRef) * 100,
+    maxVErr,
+    maxCapeDiff,
+  };
+}
+
 async function bootstrap(): Promise<void> {
   const canvas = document.getElementById('gpu-canvas') as HTMLCanvasElement;
   const hudRoot = document.getElementById('hud-root') as HTMLElement;
@@ -215,6 +273,7 @@ async function bootstrap(): Promise<void> {
 
   let params: PlanetParams = createDefaultPlanetParams(1337);
   let resolution: GridResolution = 64;
+  let activeBackend: WeatherBackend = 'gpu';
   let renderOpts: GlobeRenderOptions = {
     vizMode: 0,
     windLevel: 0,
@@ -248,6 +307,10 @@ async function bootstrap(): Promise<void> {
   let grid!: CubedSphereGrid;
   let surface!: GeneratedPlanetSurface;
   let gpuSolver: NwpGpuSolver | null = null;
+  let wasmSolver: WasmWeatherEngine | null = null;
+  let cpuSolver: NwpCpuSolver | null = null;
+  let wasmRuntime: WasmWeatherRuntime | null = null;
+  let wasmUpperAirDirty = true;
   let initialMassKg = 1.0;
 
   let cachedSurf2d: Float32Array | null = null;
@@ -263,15 +326,56 @@ async function bootstrap(): Promise<void> {
   let pendingPreview: { params: PlanetParams; res: GridResolution } | null = null;
   let previewRafId = 0;
 
+  function hasActiveAtmosphere(): boolean {
+    return gpuSolver !== null || wasmSolver !== null || cpuSolver !== null;
+  }
+
+  function getActiveDtDyn(): number {
+    if (gpuSolver) return gpuSolver.dtDyn;
+    if (wasmSolver) return wasmSolver.dtDyn;
+    if (cpuSolver) return cpuSolver.dtDyn;
+    return 110.0;
+  }
+
+  function getActiveSimTime(): number {
+    if (gpuSolver) return gpuSolver.simTimeSec;
+    if (wasmSolver) return wasmSolver.simTimeSec;
+    if (cpuSolver) return cpuSolver.simTimeSec;
+    return 0;
+  }
+
+  async function ensureWasmRuntime(): Promise<WasmWeatherRuntime> {
+    if (wasmRuntime) return wasmRuntime;
+    wasmRuntime = await loadWasmWeatherRuntime();
+    return wasmRuntime;
+  }
+
+  function backendShortLabel(b: WeatherBackend): string {
+    if (b === 'gpu') return 'GPU (WGSL)';
+    if (b === 'wasm') return wasmRuntime ? wasmRuntime.shortLabel : 'WASM (Hwy)';
+    return 'CPU Ref';
+  }
+
+  function destroySolvers(): void {
+    renderer.clearBinding();
+    if (gpuSolver) {
+      gpuSolver.destroy();
+      gpuSolver = null;
+    }
+    if (wasmSolver) {
+      wasmSolver.destroy();
+      wasmSolver = null;
+    }
+    cpuSolver = null;
+    wasmUpperAirDirty = true;
+  }
+
   function teardownAtmosphere(): void {
     buildToken++;
     pendingJumpSteps = 0;
     totalJumpSteps = 0;
     paused = false;
-    if (gpuSolver) {
-      gpuSolver.destroy();
-      gpuSolver = null;
-    }
+    destroySolvers();
     cachedSurf2d = null;
     cachedDiag2d = null;
   }
@@ -326,6 +430,21 @@ async function bootstrap(): Promise<void> {
     }
   }
 
+  function refreshHudFrom2D(surf2d: Float32Array, diag2d: Float32Array, simTimeSec: number): void {
+    const tTel0 = performance.now();
+    cachedSurf2d = surf2d;
+    cachedDiag2d = diag2d;
+    const summary = summarizeGlobalState(grid, surf2d, diag2d, simTimeSec, params);
+    const massDrift = Math.abs(summary.totalMassKg - initialMassKg) / Math.max(1, initialMassKg);
+    hud.updateTelemetry(summary, massDrift, fpsSmooth, stepsPerSecSmooth, grid.N);
+    hud.drawZonalChart(computeZonalProfile(grid, diag2d, summary.declDeg, summary.itczLatDeg));
+    if (probeDir) {
+      hud.updateProbe(buildProbeData(probeDir, grid, surface, surf2d, diag2d, simTimeSec, params));
+    }
+    const telMs = performance.now() - tTel0;
+    telemetryCpuMsSmooth = telemetryCpuMsSmooth === 0 ? telMs : telemetryCpuMsSmooth * 0.8 + telMs * 0.2;
+  }
+
   async function buildAtmosphere(newParams: PlanetParams, newRes: GridResolution): Promise<void> {
     if (previewRafId !== 0) {
       cancelAnimationFrame(previewRafId);
@@ -337,10 +456,7 @@ async function bootstrap(): Promise<void> {
     totalJumpSteps = 0;
     paused = false;
 
-    if (gpuSolver) {
-      gpuSolver.destroy();
-      gpuSolver = null;
-    }
+    destroySolvers();
 
     params = { ...newParams };
     resolution = newRes;
@@ -348,53 +464,208 @@ async function bootstrap(): Promise<void> {
     surface = generatePlanetSurface(grid, params);
     hud.updatePreviewSummary(makePreviewSummary(grid, surface, resolution));
 
-    // Initialize realistic balanced climate on CPU, then upload once to GPU
+    // Initialize realistic balanced climate on CPU, then hydrate active backend
     const cpuInit = new NwpCpuSolver(grid, params, {
       enablePhysics: true,
       enableHyperdiff: true,
     });
     initialMassKg = cpuInit.computeSummary().totalMassKg;
 
-    const solver = await NwpGpuSolver.create(renderer.device, grid, params, {
-      dtDyn: cpuInit.dtDyn,
-      physicsInterval: cpuInit.physicsInterval,
-      enablePhysics: true,
-      enableHyperdiff: true,
-    });
-    if (myToken !== buildToken) {
-      solver.destroy();
-      return;
+    if (activeBackend === 'gpu') {
+      const solver = await NwpGpuSolver.create(renderer.device, grid, params, {
+        dtDyn: cpuInit.dtDyn,
+        physicsInterval: cpuInit.physicsInterval,
+        enablePhysics: true,
+        enableHyperdiff: true,
+      });
+      if (myToken !== buildToken) {
+        solver.destroy();
+        return;
+      }
+      gpuSolver = solver;
+      gpuSolver.uploadFromCpu(cpuInit);
+      renderer.bindSolver(gpuSolver, surface.visualElevM);
+    } else if (activeBackend === 'wasm') {
+      const rt = await ensureWasmRuntime();
+      if (myToken !== buildToken) return;
+      const engine = rt.createEngine();
+      engine.buildGrid(resolution, params, {
+        dtDyn: cpuInit.dtDyn,
+        physicsInterval: cpuInit.physicsInterval,
+        enablePhysics: true,
+        enableHyperdiff: true,
+      });
+      engine.uploadFromCpu(cpuInit, surface);
+      wasmSolver = engine;
+      renderer.bindWasm(grid, surface.visualElevM, true);
+      const { surf2d, diag2d } = wasmSolver.packRender2D();
+      const state3d = wasmSolver.packRender3D();
+      renderer.uploadWasmFrame(surf2d, diag2d, state3d);
+      wasmUpperAirDirty = false;
+    } else {
+      cpuSolver = cpuInit;
+      renderer.bindWasm(grid, surface.visualElevM, true);
+      renderer.uploadWasmFrame(cpuSolver.surf2d, cpuSolver.diag2d, cpuSolver.state3d);
+      wasmUpperAirDirty = false;
     }
 
-    gpuSolver = solver;
-    gpuSolver.uploadFromCpu(cpuInit);
-    renderer.bindSolver(gpuSolver, surface.visualElevM);
-
+    hud.setBackendState(activeBackend, backendShortLabel(activeBackend));
     cachedSurf2d = Float32Array.from(cpuInit.surf2d);
     cachedDiag2d = Float32Array.from(cpuInit.diag2d);
 
     hud.setAtmosphereActive(true, paused);
-    if (probeDir) {
-      hud.updateProbe(
-        buildProbeData(probeDir, grid, surface, cachedSurf2d, cachedDiag2d, gpuSolver.simTimeSec, params),
-      );
-    }
+    refreshHudFrom2D(cachedSurf2d, cachedDiag2d, getActiveSimTime());
 
-    // Queue an automatic 6-day spin-up so baroclinic lows, ITCZ & trades emerge right away!
-    adaptiveMaxSteps = resolution >= 96 ? 6 : 12;
+    // Queue automatic initial spin-up (6 days on GPU, 2 days on WASM so launch feels snappy, 0.25d on CPU Ref)
+    adaptiveMaxSteps =
+      activeBackend === 'gpu' ? (resolution >= 96 ? 6 : 12) : activeBackend === 'wasm' ? 2 : 1;
     lastAdaptMs = performance.now();
-    const stepsPerDay = Math.round(86400 / gpuSolver.dtDyn);
-    pendingJumpSteps = stepsPerDay * 6;
+    const stepsPerDay = Math.round(86400 / getActiveDtDyn());
+    const spinDays = activeBackend === 'gpu' ? 6 : activeBackend === 'wasm' ? 1.5 : 0.25;
+    pendingJumpSteps = Math.max(6, Math.round(stepsPerDay * spinDays));
     totalJumpSteps = pendingJumpSteps;
-    hud.setJumpStatus('Spinning up atmosphere (6 simulated days)...');
+    hud.setJumpStatus(`Spinning up atmosphere (${spinDays} simulated days on ${backendShortLabel(activeBackend)})...`);
   }
 
-  async function runCpuVsGpuParity(): Promise<string> {
+  /** Seamlessly switch compute backend while preserving live planetary state */
+  async function switchBackend(target: WeatherBackend): Promise<void> {
+    if (target === activeBackend) return;
+    if (!hasActiveAtmosphere()) {
+      activeBackend = target;
+      if (target === 'wasm') {
+        await ensureWasmRuntime();
+      }
+      hud.setBackendState(activeBackend, backendShortLabel(activeBackend));
+      return;
+    }
+
+    const myToken = ++buildToken;
+    pendingJumpSteps = 0;
+    totalJumpSteps = 0;
+
+    // 1. Capture live state snapshot from current active backend
+    let snapState3d: Float32Array;
+    let snapSurf2d: Float32Array;
+    let snapDiag2d: Float32Array;
+    let snapOceanMix: Float32Array | null = null;
+    const snapTime = getActiveSimTime();
+    let snapStepCount = 0;
+    const snapDt = getActiveDtDyn();
+
+    if (gpuSolver) {
+      snapStepCount = gpuSolver.stepCount;
+      const full = await gpuSolver.readbackFullState();
+      if (myToken !== buildToken) return;
+      snapState3d = full.state3d;
+      snapSurf2d = full.surf2d;
+      snapDiag2d = full.diag2d;
+    } else if (wasmSolver) {
+      snapStepCount = wasmSolver.stepCount;
+      const { surf2d, diag2d } = wasmSolver.packRender2D();
+      snapSurf2d = Float32Array.from(surf2d);
+      snapDiag2d = Float32Array.from(diag2d);
+      snapState3d = Float32Array.from(wasmSolver.packRender3D());
+      snapOceanMix = wasmSolver.getOceanMixArray();
+    } else if (cpuSolver) {
+      snapStepCount = cpuSolver.stepCount;
+      snapState3d = Float32Array.from(cpuSolver.state3d);
+      snapSurf2d = Float32Array.from(cpuSolver.surf2d);
+      snapDiag2d = Float32Array.from(cpuSolver.diag2d);
+      snapOceanMix = Float32Array.from(cpuSolver.oceanMixDepth);
+    } else {
+      return;
+    }
+
+    // 2. Initialize target backend BEFORE destroying old one if async load could fail
+    if (target === 'wasm') {
+      try {
+        await ensureWasmRuntime();
+      } catch (err) {
+        console.error('[WindSim Weather] Failed to load WASM weather runtime:', err);
+        hud.setJumpStatus(`WASM load failed: ${String(err)}`);
+        return;
+      }
+      if (myToken !== buildToken) return;
+    }
+
+    destroySolvers();
+    activeBackend = target;
+
+    if (target === 'gpu') {
+      const cpuBridge = new NwpCpuSolver(grid, params, {
+        dtDyn: snapDt,
+        enablePhysics: true,
+        enableHyperdiff: true,
+      });
+      cpuBridge.state3d.set(snapState3d);
+      cpuBridge.surf2d.set(snapSurf2d);
+      cpuBridge.diag2d.set(snapDiag2d);
+      if (snapOceanMix) cpuBridge.oceanMixDepth.set(snapOceanMix);
+      cpuBridge.simTimeSec = snapTime;
+      cpuBridge.stepCount = snapStepCount;
+
+      const solver = await NwpGpuSolver.create(renderer.device, grid, params, {
+        dtDyn: snapDt,
+        physicsInterval: cpuBridge.physicsInterval,
+        enablePhysics: true,
+        enableHyperdiff: true,
+      });
+      if (myToken !== buildToken) {
+        solver.destroy();
+        return;
+      }
+      gpuSolver = solver;
+      gpuSolver.uploadFromCpu(cpuBridge);
+      renderer.bindSolver(gpuSolver, surface.visualElevM);
+      adaptiveMaxSteps = resolution >= 96 ? 6 : 12;
+    } else if (target === 'wasm') {
+      const engine = wasmRuntime!.createEngine();
+      engine.buildGrid(resolution, params, {
+        dtDyn: snapDt,
+        physicsInterval: 3,
+        enablePhysics: true,
+        enableHyperdiff: true,
+      });
+      engine.importSurfaceFromGrid(grid, surface);
+      engine.uploadStateAoS(snapState3d, snapSurf2d, snapOceanMix, snapDiag2d, snapTime, snapStepCount);
+      wasmSolver = engine;
+      renderer.bindWasm(grid, surface.visualElevM, false);
+      const { surf2d, diag2d } = wasmSolver.packRender2D();
+      renderer.uploadWasmFrame(surf2d, diag2d, snapState3d);
+      wasmUpperAirDirty = false;
+      adaptiveMaxSteps = resolution >= 96 ? 1 : 2;
+    } else {
+      const cpu = new NwpCpuSolver(grid, params, {
+        dtDyn: snapDt,
+        enablePhysics: true,
+        enableHyperdiff: true,
+      });
+      cpu.state3d.set(snapState3d);
+      cpu.surf2d.set(snapSurf2d);
+      cpu.diag2d.set(snapDiag2d);
+      if (snapOceanMix) cpu.oceanMixDepth.set(snapOceanMix);
+      cpu.simTimeSec = snapTime;
+      cpu.stepCount = snapStepCount;
+      cpuSolver = cpu;
+      renderer.bindWasm(grid, surface.visualElevM, false);
+      renderer.uploadWasmFrame(cpuSolver.surf2d, cpuSolver.diag2d, cpuSolver.state3d);
+      wasmUpperAirDirty = false;
+      adaptiveMaxSteps = 1;
+    }
+
+    hud.setBackendState(activeBackend, backendShortLabel(activeBackend));
+    hud.setJumpStatus('');
+    stepsDoneWindow = 0;
+    stepsWindowStartMs = performance.now();
+    refreshHudFrom2D(snapSurf2d, snapDiag2d, snapTime);
+  }
+
+  async function runThreeWayParity(): Promise<string> {
     const testN = 16;
     const pTest = createDefaultPlanetParams(params.seed);
     pTest.oceanFraction = 0.68; // ensure ample land & ocean columns in C16 parity check
     const gTest = buildCubedSphereGrid(testN, pTest.radiusM);
-    generatePlanetSurface(gTest, pTest);
+    const sTest = generatePlanetSurface(gTest, pTest);
 
     const cpu = new NwpCpuSolver(gTest, pTest, {
       enablePhysics: true,
@@ -408,72 +679,76 @@ async function bootstrap(): Promise<void> {
     });
     gpu.uploadFromCpu(cpu);
 
-    const nSteps = 6; // includes 2 full physics passes + 6 RK3 dynamics + 6 hyperdiff passes!
+    const rt = await ensureWasmRuntime();
+    const wasm = rt.createEngine();
+    wasm.buildGrid(testN, pTest, {
+      dtDyn: cpu.dtDyn,
+      physicsInterval: cpu.physicsInterval,
+      enablePhysics: true,
+      enableHyperdiff: true,
+    });
+    wasm.uploadFromCpu(cpu, sTest);
+
+    const nSteps = 6; // 2 full physics passes + 6 RK3 dynamics + 6 hyperdiff passes!
     const tCpu0 = performance.now();
     cpu.stepMany(nSteps);
     const cpuMs = performance.now() - tCpu0;
+
+    const tWasm0 = performance.now();
+    wasm.stepMany(nSteps);
+    const wasm2d = wasm.packRender2D();
+    const wasm3d = wasm.packRender3D();
+    const wasmMs = performance.now() - tWasm0;
 
     const tGpu0 = performance.now();
     gpu.stepMany(nSteps);
     const gpuOut = await gpu.readbackFullState();
     const gpuMs = performance.now() - tGpu0;
 
-    let maxPsRel = 0;
-    let maxVErr = 0;
-    let maxVRef = 1.0;
-    let maxThRel = 0;
-    let maxCapeDiff = 0;
-    for (let c = 0; c < gTest.numCells; c++) {
-      const psC = cpu.surf2d[c * SURF2D_FLOATS];
-      const psG = gpuOut.surf2d[c * SURF2D_FLOATS];
-      maxPsRel = Math.max(maxPsRel, Math.abs(psC - psG) / Math.max(1, psC));
+    const dWasm = compareStates(
+      gTest.numCells,
+      cpu.state3d,
+      cpu.surf2d,
+      cpu.diag2d,
+      wasm3d,
+      wasm2d.surf2d,
+      wasm2d.diag2d,
+    );
+    const dGpu = compareStates(
+      gTest.numCells,
+      cpu.state3d,
+      cpu.surf2d,
+      cpu.diag2d,
+      gpuOut.state3d,
+      gpuOut.surf2d,
+      gpuOut.diag2d,
+    );
 
-      const capeC = cpu.diag2d[c * DIAG2D_FLOATS + 4];
-      const capeG = gpuOut.diag2d[c * DIAG2D_FLOATS + 4];
-      maxCapeDiff = Math.max(maxCapeDiff, Math.abs(capeC - capeG));
-
-      for (let k = 0; k < NUM_LEVELS; k++) {
-        const i = (c * NUM_LEVELS + k) * STATE3D_FLOATS;
-        const dv = Math.hypot(
-          cpu.state3d[i] - gpuOut.state3d[i],
-          cpu.state3d[i + 1] - gpuOut.state3d[i + 1],
-          cpu.state3d[i + 2] - gpuOut.state3d[i + 2],
-        );
-        const vm = Math.hypot(cpu.state3d[i], cpu.state3d[i + 1], cpu.state3d[i + 2]);
-        if (dv > maxVErr) maxVErr = dv;
-        if (vm > maxVRef) maxVRef = vm;
-        const thC = cpu.state3d[i + 3];
-        const thG = gpuOut.state3d[i + 3];
-        maxThRel = Math.max(maxThRel, Math.abs(thC - thG) / Math.max(1, thC));
-      }
-    }
     gpu.destroy();
+    wasm.destroy();
 
     return (
-      `C16×12 (${nSteps} RK3+Phys steps):\n` +
-      `CPU ${cpuMs.toFixed(1)} ms · GPU ${gpuMs.toFixed(1)} ms (${(cpuMs / Math.max(0.1, gpuMs)).toFixed(1)}×)\n` +
-      `ps rel diff: ${(maxPsRel * 100).toExponential(2)}%\n` +
-      `θ  rel diff: ${(maxThRel * 100).toExponential(2)}%\n` +
-      `v  max diff: ${maxVErr.toExponential(2)} m/s (${((maxVErr / maxVRef) * 100).toExponential(2)}%)\n` +
-      `CAPE diff:   ${maxCapeDiff.toFixed(2)} J/kg`
+      `C16×12 (${nSteps} RK3+Phys steps · ${rt.shortLabel}):\n` +
+      `CPU ${cpuMs.toFixed(1)}ms · WASM ${wasmMs.toFixed(1)}ms (${(cpuMs / Math.max(0.1, wasmMs)).toFixed(1)}×) · GPU ${gpuMs.toFixed(1)}ms\n` +
+      `WASM vs CPU:\n` +
+      `  ps ${dWasm.psRelPct.toExponential(2)}% · θ ${dWasm.thRelPct.toExponential(2)}%\n` +
+      `  v  ${dWasm.vRelPct.toExponential(2)}% (${dWasm.maxVErr.toExponential(2)} m/s) · CAPE ${dWasm.maxCapeDiff.toFixed(2)} J/kg\n` +
+      `GPU  vs CPU:\n` +
+      `  ps ${dGpu.psRelPct.toExponential(2)}% · θ ${dGpu.thRelPct.toExponential(2)}%\n` +
+      `  v  ${dGpu.vRelPct.toExponential(2)}% (${dGpu.maxVErr.toExponential(2)} m/s) · CAPE ${dGpu.maxCapeDiff.toFixed(2)} J/kg`
     );
   }
 
-  async function runGpuProfile(): Promise<string> {
-    const solver = gpuSolver;
-    if (!solver) {
-      return 'Build the atmosphere first to profile GPU execution.';
+  async function runActiveProfile(): Promise<string> {
+    if (!hasActiveAtmosphere()) {
+      return 'Build the atmosphere first to profile solver execution.';
     }
     profilingActive = true;
     const liveFpsSnap = fpsSmooth;
     const liveStSnap = stepsPerSecSmooth;
-    const batchCap = Math.max(6, adaptiveMaxSteps);
 
     try {
-      const nwpProf = await solver.profileSteps(batchCap, 6);
-      if (solver !== gpuSolver) return 'Profile aborted (planet rebuilt).';
-
-      const sun = computeSunDirection(solver.simTimeSec, params);
+      const sun = computeSunDirection(getActiveSimTime(), params);
       const renderProf = await renderer.profileFrame(
         canvas,
         renderOpts,
@@ -482,50 +757,101 @@ async function bootstrap(): Promise<void> {
         probeDir,
         4,
       );
-
       const renderGpuMs = renderProf.particlesGpuMs + renderProf.renderPassGpuMs;
-      const frameBudgetEstMs = nwpProf.singlePassMsPerStep * batchCap + renderGpuMs;
-      const estCombinedStSec = frameBudgetEstMs > 0 ? (batchCap * 1000.0) / frameBudgetEstMs : 0;
 
-      const lines: string[] = [
-        `GPU Profile C${nwpProf.gridN}×12 (${nwpProf.numCells.toLocaleString()} cols)`,
-        `Adapter: ${renderer.adapterDesc}`,
-        `Timers: ${nwpProf.usedTimestampQuery ? 'timestamp-query (HW GPU)' : 'queue wall-clock fallback'}`,
-        `Live: ${liveFpsSnap.toFixed(0)} FPS · ${liveStSnap.toFixed(0)} st/s (cap ${adaptiveMaxSteps}/fr)`,
-        `Batch(${batchCap} st): ${(nwpProf.singlePassMsPerStep * batchCap).toFixed(2)} ms (${nwpProf.singlePassMsPerStep.toFixed(2)} ms/st)`,
-        `Compute ceiling: ${nwpProf.singlePassMaxStepsPerSec.toFixed(0)} st/s`,
-        `Compute+Render est: ${estCombinedStSec.toFixed(0)} st/s (${frameBudgetEstMs.toFixed(1)} ms/fr)`,
-        ``,
-        `NWP Kernels (ms/step · % · ms/call):`,
-      ];
+      if (gpuSolver) {
+        const solver = gpuSolver;
+        const batchCap = Math.max(6, adaptiveMaxSteps);
+        const nwpProf = await solver.profileSteps(batchCap, 6);
+        if (solver !== gpuSolver) return 'Profile aborted (planet rebuilt).';
 
-      for (const k of nwpProf.kernels) {
-        const shortName = k.name
-          .replace('computeHydrostatic', 'Hydrostatic')
-          .replace('computeGradients', 'Gradients')
-          .replace('computeFluxAndStage', 'Flux+Stage')
-          .replace('hyperdiffPrep', 'HD Prep')
-          .replace('hyperdiffLap', 'HD Lap')
-          .replace('hyperdiffApply', 'HD Apply')
-          .replace('computeOceanHeatDiff', 'OceanDiff')
-          .replace('stepColumnPhysics', 'ColPhysics')
-          .replace('snapshotBarometer', 'BaroSnap');
+        const frameBudgetEstMs = nwpProf.singlePassMsPerStep * batchCap + renderGpuMs;
+        const estCombinedStSec = frameBudgetEstMs > 0 ? (batchCap * 1000.0) / frameBudgetEstMs : 0;
+
+        const lines: string[] = [
+          `GPU Profile C${nwpProf.gridN}×12 (${nwpProf.numCells.toLocaleString()} cols)`,
+          `Adapter: ${renderer.adapterDesc}`,
+          `Timers: ${nwpProf.usedTimestampQuery ? 'timestamp-query (HW GPU)' : 'queue wall-clock fallback'}`,
+          `Live: ${liveFpsSnap.toFixed(0)} FPS · ${liveStSnap.toFixed(0)} st/s (cap ${adaptiveMaxSteps}/fr)`,
+          `Batch(${batchCap} st): ${(nwpProf.singlePassMsPerStep * batchCap).toFixed(2)} ms (${nwpProf.singlePassMsPerStep.toFixed(2)} ms/st)`,
+          `Compute ceiling: ${nwpProf.singlePassMaxStepsPerSec.toFixed(0)} st/s`,
+          `Compute+Render est: ${estCombinedStSec.toFixed(0)} st/s (${frameBudgetEstMs.toFixed(1)} ms/fr)`,
+          ``,
+          `NWP Kernels (ms/step · % · ms/call):`,
+        ];
+
+        for (const k of nwpProf.kernels) {
+          const shortName = k.name
+            .replace('computeHydrostatic', 'Hydrostatic')
+            .replace('computeGradients', 'Gradients')
+            .replace('computeFluxAndStage', 'Flux+Stage')
+            .replace('hyperdiffPrep', 'HD Prep')
+            .replace('hyperdiffLap', 'HD Lap')
+            .replace('hyperdiffApply', 'HD Apply')
+            .replace('computeOceanHeatDiff', 'OceanDiff')
+            .replace('stepColumnPhysics', 'ColPhysics')
+            .replace('snapshotBarometer', 'BaroSnap');
+          lines.push(
+            `  ${shortName.padEnd(12)} ${k.msPerStep.toFixed(2).padStart(5)}ms ${k.pct.toFixed(1).padStart(4)}% (${k.msPerCall.toFixed(2)}×${(k.calls / nwpProf.profiledSteps).toFixed(2).replace(/\.00$/, '')})`,
+          );
+        }
         lines.push(
-          `  ${shortName.padEnd(12)} ${k.msPerStep.toFixed(2).padStart(5)}ms ${k.pct.toFixed(1).padStart(4)}% (${k.msPerCall.toFixed(2)}×${(k.calls / nwpProf.profiledSteps).toFixed(2).replace(/\.00$/, '')})`,
+          `  Sum kernels  ${nwpProf.sumKernelsMsPerStep.toFixed(2).padStart(5)}ms (split wall ${nwpProf.splitPassWallMsPerStep.toFixed(2)}ms)`,
+          ``,
+          `Render (${renderProf.canvasW}×${renderProf.canvasH}, ${(renderProf.streamlineCount / 1000).toFixed(0)}k streams):`,
+          `  Particles    ${renderProf.particlesGpuMs.toFixed(2).padStart(5)}ms/fr`,
+          `  Globe 4×MSAA ${renderProf.renderPassGpuMs.toFixed(2).padStart(5)}ms/fr  (tot ${renderGpuMs.toFixed(2)}ms)`,
+          `CPU: enc ${encodeCpuMsSmooth.toFixed(2)}ms · tel ${telemetryCpuMsSmooth.toFixed(1)}ms · rb ${readbackRttMsSmooth.toFixed(0)}ms`,
         );
-      }
-      lines.push(
-        `  Sum kernels  ${nwpProf.sumKernelsMsPerStep.toFixed(2).padStart(5)}ms (split wall ${nwpProf.splitPassWallMsPerStep.toFixed(2)}ms)`,
-        ``,
-        `Render (${renderProf.canvasW}×${renderProf.canvasH}, ${(renderProf.streamlineCount / 1000).toFixed(0)}k streams):`,
-        `  Particles    ${renderProf.particlesGpuMs.toFixed(2).padStart(5)}ms/fr`,
-        `  Globe 4×MSAA ${renderProf.renderPassGpuMs.toFixed(2).padStart(5)}ms/fr  (tot ${renderGpuMs.toFixed(2)}ms)`,
-        `CPU: enc ${encodeCpuMsSmooth.toFixed(2)}ms · tel ${telemetryCpuMsSmooth.toFixed(1)}ms · rb ${readbackRttMsSmooth.toFixed(0)}ms`,
-      );
 
-      const report = lines.join('\n');
-      console.log('[WindSim GPU Profile]\n' + report);
-      return report;
+        const report = lines.join('\n');
+        console.log('[WindSim GPU Profile]\n' + report);
+        return report;
+      }
+
+      if (wasmSolver) {
+        const nSteps = resolution >= 96 ? 3 : 6;
+        const t0 = performance.now();
+        wasmSolver.stepMany(nSteps);
+        const stepMs = (performance.now() - t0) / nSteps;
+
+        const tP2 = performance.now();
+        const { surf2d, diag2d } = wasmSolver.packRender2D();
+        renderer.uploadWasmFrame(surf2d, diag2d, null);
+        const upload2dMs = performance.now() - tP2;
+
+        const tP3 = performance.now();
+        const state3d = wasmSolver.packRender3D();
+        renderer.uploadWasmFrame(surf2d, diag2d, state3d);
+        const upload3dMs = performance.now() - tP3;
+
+        const stSec = 1000.0 / Math.max(0.01, stepMs);
+        const rtX = (wasmSolver.dtDyn * 1000.0) / Math.max(0.01, stepMs);
+        const report = [
+          `${wasmSolver.runtime.label} Profile C${resolution}×12 (${grid.numCells.toLocaleString()} cols)`,
+          `Live: ${liveFpsSnap.toFixed(0)} FPS · ${liveStSnap.toFixed(1)} st/s (0 GPU NWP dispatches)`,
+          `Step (${nSteps}-st avg): ${stepMs.toFixed(2)} ms/st (${stSec.toFixed(1)} st/s · ${rtX.toFixed(0)}× RT)`,
+          `Selective GPU Upload: 2D ${upload2dMs.toFixed(2)} ms · 2D+3D ${upload3dMs.toFixed(2)} ms`,
+          `Render (${renderProf.canvasW}×${renderProf.canvasH}, ${(renderProf.streamlineCount / 1000).toFixed(0)}k streams): ${renderGpuMs.toFixed(2)} ms/fr`,
+        ].join('\n');
+        console.log('[WindSim WASM Profile]\n' + report);
+        return report;
+      }
+
+      if (cpuSolver) {
+        const nSteps = 3;
+        const t0 = performance.now();
+        cpuSolver.stepMany(nSteps);
+        const stepMs = (performance.now() - t0) / nSteps;
+        const rtX = (cpuSolver.dtDyn * 1000.0) / Math.max(0.01, stepMs);
+        return [
+          `CPU Ref Profile C${resolution}×12 (${grid.numCells.toLocaleString()} cols)`,
+          `Step (${nSteps}-st avg): ${stepMs.toFixed(1)} ms/st (${rtX.toFixed(0)}× RT)`,
+          `Render GPU: ${renderGpuMs.toFixed(2)} ms/fr`,
+        ].join('\n');
+      }
+
+      return 'No active solver.';
     } finally {
       profilingActive = false;
       prevFrameMs = performance.now();
@@ -545,6 +871,8 @@ async function bootstrap(): Promise<void> {
       onParamsLiveUpdate: (p) => {
         params = { ...p };
         gpuSolver?.updateParams(params);
+        wasmSolver?.updateParams(params);
+        if (cpuSolver) cpuSolver.params = { ...params };
       },
       onBuildAtmosphere: (p, res) => {
         void buildAtmosphere(p, res);
@@ -553,7 +881,12 @@ async function bootstrap(): Promise<void> {
         applyLandmassPreview(params, resolution);
       },
       onRenderOptionsChange: (opts) => {
+        const prevUpper = renderOpts.vizMode === 1 && renderOpts.windLevel > 0;
+        const nextUpper = opts.vizMode === 1 && opts.windLevel > 0;
         renderOpts = opts;
+        if (!prevUpper && nextUpper && (wasmSolver || cpuSolver)) {
+          wasmUpperAirDirty = true;
+        }
       },
       onSpeedChange: (hrs) => {
         speedHrsPerSec = hrs;
@@ -563,14 +896,17 @@ async function bootstrap(): Promise<void> {
         return paused;
       },
       onJumpDays: (days) => {
-        if (!gpuSolver) return;
-        const steps = Math.round((days * 86400) / gpuSolver.dtDyn);
+        if (!hasActiveAtmosphere()) return;
+        const steps = Math.round((days * 86400) / getActiveDtDyn());
         pendingJumpSteps += steps;
         totalJumpSteps = pendingJumpSteps;
         hud.setJumpStatus(`Fast-forwarding +${days} simulated days...`);
       },
-      onRunParityCheck: runCpuVsGpuParity,
-      onRunGpuProfile: runGpuProfile,
+      onBackendChange: (backend) => {
+        void switchBackend(backend);
+      },
+      onRunParityCheck: runThreeWayParity,
+      onRunGpuProfile: runActiveProfile,
     },
   );
 
@@ -581,9 +917,9 @@ async function bootstrap(): Promise<void> {
       hud.updateProbe(null);
       return;
     }
-    if (gpuSolver && cachedSurf2d && cachedDiag2d) {
+    if (hasActiveAtmosphere() && cachedSurf2d && cachedDiag2d) {
       hud.updateProbe(
-        buildProbeData(hit, grid, surface, cachedSurf2d, cachedDiag2d, gpuSolver.simTimeSec, params),
+        buildProbeData(hit, grid, surface, cachedSurf2d, cachedDiag2d, getActiveSimTime(), params),
       );
     } else if (grid && surface) {
       hud.updateProbe(buildPreviewProbeData(hit, grid, surface));
@@ -611,15 +947,24 @@ async function bootstrap(): Promise<void> {
     fpsSmooth = fpsSmooth * 0.9 + (1000.0 / rawFrameMs) * 0.1;
     frameMsSmooth = frameMsSmooth * 0.85 + rawFrameMs * 0.15;
 
-    if (gpuSolver && !profilingActive) {
+    if (hasActiveAtmosphere() && !profilingActive) {
       const tEnc0 = performance.now();
-      const hardMaxSteps = resolution >= 96 ? 24 : 36; // stays <= 48 steps/submit (TDR-safe)
+      const hardMaxSteps =
+        activeBackend === 'gpu'
+          ? resolution >= 96
+            ? 24
+            : 36 // stays <= 48 steps/submit (TDR-safe)
+          : activeBackend === 'wasm'
+            ? resolution >= 96
+              ? 1
+              : 3
+            : 1;
+      const curDt = getActiveDtDyn();
       let stepsThisFrame = 0;
       let capHit = false;
       if (pendingJumpSteps > 0) {
-        // Adaptive chunked fast-forward: scales up on fast GPUs, stays responsive & TDR-safe on slow GPUs
-        stepsThisFrame = Math.min(adaptiveMaxSteps, pendingJumpSteps);
-        capHit = stepsThisFrame >= adaptiveMaxSteps;
+        stepsThisFrame = Math.min(Math.min(adaptiveMaxSteps, hardMaxSteps), pendingJumpSteps);
+        capHit = stepsThisFrame >= Math.min(adaptiveMaxSteps, hardMaxSteps);
         pendingJumpSteps -= stepsThisFrame;
         if (pendingJumpSteps === 0) {
           hud.setJumpStatus('');
@@ -629,15 +974,15 @@ async function bootstrap(): Promise<void> {
         }
       } else if (!paused) {
         const targetSimSec = speedHrsPerSec * 3600.0 * dtFrame;
-        stepAccum += targetSimSec / gpuSolver.dtDyn;
+        stepAccum += targetSimSec / curDt;
         const wanted = Math.floor(stepAccum);
-        stepsThisFrame = Math.min(adaptiveMaxSteps, wanted);
-        capHit = wanted >= adaptiveMaxSteps;
+        const cap = Math.min(adaptiveMaxSteps, hardMaxSteps);
+        stepsThisFrame = Math.min(cap, wanted);
+        capHit = wanted >= cap;
         stepAccum -= stepsThisFrame;
-        if (stepAccum > adaptiveMaxSteps) stepAccum = 0;
+        if (stepAccum > cap) stepAccum = 0;
       }
 
-      // Adapt per-frame step budget every ~150 ms targeting ~33 ms/frame (~30 FPS) when demand saturates the cap
       if (nowMs - lastAdaptMs >= 150) {
         if (capHit && frameMsSmooth < 26.0 && adaptiveMaxSteps < hardMaxSteps) {
           adaptiveMaxSteps++;
@@ -648,9 +993,43 @@ async function bootstrap(): Promise<void> {
         }
       }
 
-      if (stepsThisFrame > 0) {
-        gpuSolver.stepMany(stepsThisFrame);
-        stepsDoneWindow += stepsThisFrame;
+      const needUpperAir = renderOpts.vizMode === 1 && renderOpts.windLevel > 0;
+
+      if (gpuSolver) {
+        if (stepsThisFrame > 0) {
+          gpuSolver.stepMany(stepsThisFrame);
+          stepsDoneWindow += stepsThisFrame;
+        }
+      } else if (wasmSolver) {
+        if (stepsThisFrame > 0) {
+          wasmSolver.stepMany(stepsThisFrame);
+          stepsDoneWindow += stepsThisFrame;
+          wasmUpperAirDirty = true;
+          const { surf2d, diag2d } = wasmSolver.packRender2D();
+          const state3d = needUpperAir ? wasmSolver.packRender3D() : null;
+          renderer.uploadWasmFrame(surf2d, diag2d, state3d);
+          if (needUpperAir) wasmUpperAirDirty = false;
+        } else if (needUpperAir && wasmUpperAirDirty) {
+          const { surf2d, diag2d } = wasmSolver.packRender2D();
+          const state3d = wasmSolver.packRender3D();
+          renderer.uploadWasmFrame(surf2d, diag2d, state3d);
+          wasmUpperAirDirty = false;
+        }
+      } else if (cpuSolver) {
+        if (stepsThisFrame > 0) {
+          cpuSolver.stepMany(stepsThisFrame);
+          stepsDoneWindow += stepsThisFrame;
+          wasmUpperAirDirty = true;
+          renderer.uploadWasmFrame(
+            cpuSolver.surf2d,
+            cpuSolver.diag2d,
+            needUpperAir ? cpuSolver.state3d : null,
+          );
+          if (needUpperAir) wasmUpperAirDirty = false;
+        } else if (needUpperAir && wasmUpperAirDirty) {
+          renderer.uploadWasmFrame(cpuSolver.surf2d, cpuSolver.diag2d, cpuSolver.state3d);
+          wasmUpperAirDirty = false;
+        }
       }
 
       if (nowMs - stepsWindowStartMs >= 500) {
@@ -659,8 +1038,8 @@ async function bootstrap(): Promise<void> {
         stepsWindowStartMs = nowMs;
       }
 
-      // Render 3D globe + GPU streamlines zero-copy every frame
-      const sun = computeSunDirection(gpuSolver.simTimeSec, params);
+      // Render 3D globe + GPU streamlines every frame
+      const sun = computeSunDirection(getActiveSimTime(), params);
       renderer.render(
         canvas,
         dtFrame,
@@ -672,44 +1051,36 @@ async function bootstrap(): Promise<void> {
       const encMs = performance.now() - tEnc0;
       encodeCpuMsSmooth = encodeCpuMsSmooth === 0 ? encMs : encodeCpuMsSmooth * 0.9 + encMs * 0.1;
 
-      // Periodic non-blocking async readback (~4 Hz) for telemetry, zonal chart & clicked probe
-      if (!readbackInFlight && nowMs - lastReadbackMs >= 260) {
-        readbackInFlight = true;
+      // Periodic telemetry, zonal chart & clicked probe refresh (~4 Hz)
+      if (gpuSolver) {
+        if (!readbackInFlight && nowMs - lastReadbackMs >= 260) {
+          readbackInFlight = true;
+          lastReadbackMs = nowMs;
+          const tRbStart = performance.now();
+          const solverRef = gpuSolver;
+          const tSnap = solverRef.simTimeSec;
+          solverRef
+            .readbackSurfaceAndDiag()
+            .then(({ surf2d, diag2d }) => {
+              if (solverRef !== gpuSolver) return;
+              const rttMs = performance.now() - tRbStart;
+              readbackRttMsSmooth = readbackRttMsSmooth === 0 ? rttMs : readbackRttMsSmooth * 0.8 + rttMs * 0.2;
+              refreshHudFrom2D(surf2d, diag2d, tSnap);
+            })
+            .catch(() => {})
+            .finally(() => {
+              readbackInFlight = false;
+            });
+        }
+      } else if (nowMs - lastReadbackMs >= 260) {
         lastReadbackMs = nowMs;
-        const tRbStart = performance.now();
-        const solverRef = gpuSolver;
-        const gridRef = grid;
-        const surfRef = surface;
-        const tSnap = solverRef.simTimeSec;
-        solverRef
-          .readbackSurfaceAndDiag()
-          .then(({ surf2d, diag2d }) => {
-            if (solverRef !== gpuSolver) return; // stale world rebuilt or returned to preview
-            const rttMs = performance.now() - tRbStart;
-            readbackRttMsSmooth = readbackRttMsSmooth === 0 ? rttMs : readbackRttMsSmooth * 0.8 + rttMs * 0.2;
-            const tTel0 = performance.now();
-            cachedSurf2d = surf2d;
-            cachedDiag2d = diag2d;
-            const summary = summarizeGlobalState(gridRef, surf2d, diag2d, tSnap, params);
-            const massDrift = Math.abs(summary.totalMassKg - initialMassKg) / Math.max(1, initialMassKg);
-            hud.updateTelemetry(summary, massDrift, fpsSmooth, stepsPerSecSmooth, gridRef.N);
-            hud.drawZonalChart(
-              computeZonalProfile(gridRef, diag2d, summary.declDeg, summary.itczLatDeg),
-            );
-            if (probeDir) {
-              hud.updateProbe(
-                buildProbeData(probeDir, gridRef, surfRef, surf2d, diag2d, tSnap, params),
-              );
-            }
-            const telMs = performance.now() - tTel0;
-            telemetryCpuMsSmooth = telemetryCpuMsSmooth === 0 ? telMs : telemetryCpuMsSmooth * 0.8 + telMs * 0.2;
-          })
-          .catch(() => {})
-          .finally(() => {
-            readbackInFlight = false;
-          });
+        if (wasmSolver) {
+          refreshHudFrom2D(wasmSolver.surf2dOut, wasmSolver.diag2dOut, wasmSolver.simTimeSec);
+        } else if (cpuSolver) {
+          refreshHudFrom2D(cpuSolver.surf2d, cpuSolver.diag2d, cpuSolver.simTimeSec);
+        }
       }
-    } else if (!gpuSolver) {
+    } else if (!hasActiveAtmosphere()) {
       // Landmass Preview Mode — render 3D planet topology & graticule with zero NWP compute
       const sun = computeSunDirection(0, params);
       renderer.render(
