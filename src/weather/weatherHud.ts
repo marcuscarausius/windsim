@@ -29,7 +29,7 @@ import {
   PlanetParams,
   computeScaledOceanDepth,
 } from './planetConfig';
-import { RemoteControlCommand, RemoteServerStatus } from './remoteWeatherClient';
+import { RemoteControlCommand, RemoteServerRole, RemoteServerStatus } from './remoteWeatherClient';
 
 export type WeatherAppMode = 'builder' | 'simulation';
 export type SetupSourceTab = 'new' | 'checkpoint' | 'server';
@@ -308,6 +308,7 @@ export class WeatherHudController {
   private serverSpeedBtns: { rt: number; el: HTMLButtonElement }[] = [];
   private serverConnected = false;
   private serverPaused = false;
+  private serverRole: RemoteServerRole = 'admin';
 
   private vizButtons: HTMLButtonElement[] = [];
   private legendEl!: HTMLElement;
@@ -606,20 +607,56 @@ export class WeatherHudController {
     }
   }
 
+  public setServerConnectionInputs(url: string, token = ''): void {
+    const cleanUrl = url.trim();
+    if (this.setupServerUrlInput) this.setupServerUrlInput.value = cleanUrl;
+    if (this.serverUrlInput) this.serverUrlInput.value = cleanUrl;
+    if (this.setupServerTokenInput) this.setupServerTokenInput.value = token;
+    if (this.serverTokenInput) this.serverTokenInput.value = token;
+  }
+
+  public setSetupServerStatus(msg: string): void {
+    if (this.setupServerStatusEl) {
+      this.setupServerStatusEl.textContent = msg;
+    }
+  }
+
+  public selectSetupTab(tab: SetupSourceTab): void {
+    this.setupTab = tab;
+    this.applySetupTabView(false);
+  }
+
   public setRemoteServerState(
     connected: boolean,
     infoText: string,
     serverPaused = false,
     serverSpeedRt?: number,
+    serverRole: RemoteServerRole = 'admin',
   ): void {
     this.serverConnected = connected;
     this.serverPaused = serverPaused;
+    this.serverRole = serverRole;
+    const isAdmin = serverRole === 'admin';
     if (this.serverConnectBtn) {
       this.serverConnectBtn.textContent = connected ? 'Disconnect' : 'Connect';
       this.serverConnectBtn.classList.toggle('active', connected);
     }
     if (this.serverControlsRowEl) {
-      this.serverControlsRowEl.style.display = connected ? 'flex' : 'none';
+      this.serverControlsRowEl.style.display = connected && isAdmin ? 'flex' : 'none';
+    }
+    if (this.serverPushBtn) {
+      this.serverPushBtn.disabled = connected && !isAdmin;
+      this.serverPushBtn.title =
+        connected && !isAdmin
+          ? 'Admin token (WINDSIM_TOKEN) required to push a .wsck checkpoint'
+          : 'Capture current local simulation state (.wsck) and warm-start the remote Native AVX2 server';
+    }
+    if (this.serverPullBtn) {
+      this.serverPullBtn.disabled = connected && !isAdmin;
+      this.serverPullBtn.title =
+        connected && !isAdmin
+          ? 'Admin token (WINDSIM_TOKEN) required to download full .wsck checkpoint'
+          : 'Download lossless WSCK checkpoint from server into local solver';
     }
     if (this.serverPauseBtn) {
       this.serverPauseBtn.textContent = serverPaused ? 'Srv Resume' : 'Srv Pause';
@@ -630,7 +667,7 @@ export class WeatherHudController {
       }
     }
     if (connected) {
-      this.topModePillEl.textContent = 'Server Monitor';
+      this.topModePillEl.textContent = isAdmin ? 'Server Monitor' : 'Live Viewer (RO)';
       this.topModePillEl.className = 'mode-pill simulation';
     } else if (this.mode === 'simulation') {
       this.topModePillEl.textContent = 'Simulation';
@@ -741,14 +778,15 @@ export class WeatherHudController {
       : srv.targetSpeedRt <= 0
         ? `MAX (${srv.effectiveRt.toFixed(0)}×)`
         : `${srv.targetSpeedRt.toFixed(0)}× RT`;
+    const roleLabel = srv.role === 'viewer' ? 'Viewer (Read-Only)' : 'Admin (Full Control)';
     this.setupServerPreviewEl.innerHTML = `
       <div class="stat-grid">
         <div class="stat"><span>Server Engine</span><strong class="good">${srv.target} (${srv.threads}T)</strong></div>
-        <div class="stat"><span>Probe RTT</span><strong>${latencyMs.toFixed(0)} ms</strong></div>
+        <div class="stat"><span>Access Role</span><strong>${roleLabel}</strong></div>
         <div class="stat"><span>World &amp; Seed</span><strong>C${w.gridN}×12 · #${w.params.seed}</strong></div>
         <div class="stat"><span>Sim Clock</span><strong>Day ${simDay} · #${w.stepCount}</strong></div>
         <div class="stat"><span>Pace / Step</span><strong>${spdStr} · ${srv.msPerStep.toFixed(1)}ms</strong></div>
-        <div class="stat"><span>World RAM</span><strong>${srv.persistentRamMb.toFixed(1)} MB</strong></div>
+        <div class="stat"><span>Probe / RAM</span><strong>${latencyMs.toFixed(0)} ms · ${srv.persistentRamMb.toFixed(1)} MB</strong></div>
       </div>
     `;
   }
@@ -759,7 +797,11 @@ export class WeatherHudController {
     this.simViewEl.style.display = active ? 'block' : 'none';
 
     if (active) {
-      this.topModePillEl.textContent = this.serverConnected ? 'Server Monitor' : 'Simulation';
+      this.topModePillEl.textContent = this.serverConnected
+        ? this.serverRole === 'viewer'
+          ? 'Live Viewer (RO)'
+          : 'Server Monitor'
+        : 'Simulation';
       this.topModePillEl.className = 'mode-pill simulation';
       this.topSwitchBtn.textContent = '◀ World Setup';
       this.topSwitchBtn.className = 'cta-return';

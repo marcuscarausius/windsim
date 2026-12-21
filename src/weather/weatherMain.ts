@@ -923,8 +923,9 @@ async function bootstrap(): Promise<void> {
       : srv.targetSpeedRt <= 0
         ? `MAX (${srv.effectiveRt.toFixed(0)}× RT)`
         : `${srv.targetSpeedRt.toFixed(0)}× RT (${srv.effectiveRt.toFixed(1)}× actual)`;
+    const roleTag = srv.role === 'viewer' ? 'READ-ONLY' : 'ADMIN';
     return [
-      `LIVE ${srv.target} (${srv.threads}T) · C${st.world.gridN} · ${spd}`,
+      `LIVE [${roleTag}] ${srv.target} (${srv.threads}T) · C${st.world.gridN} · ${spd}`,
       `Step ${st.world.stepCount} · ${srv.msPerStep.toFixed(1)} ms/st · ${srv.persistentRamMb.toFixed(1)} MB RAM`,
       `Owner Slab: ${slabKb.toFixed(0)} KB @ ${rttMs.toFixed(0)} ms RTT`,
     ].join('\n');
@@ -1000,6 +1001,7 @@ async function bootstrap(): Promise<void> {
         formatRemoteServerBanner(status, lastRemoteSlabKb, lastRemoteRttMs),
         status.server.paused,
         status.server.targetSpeedRt,
+        status.server.role ?? 'admin',
       );
     } finally {
       remotePollInFlight = false;
@@ -1356,6 +1358,7 @@ async function bootstrap(): Promise<void> {
           formatRemoteServerBanner(st, lastRemoteSlabKb, lastRemoteRttMs),
           st.server.paused,
           st.server.targetSpeedRt,
+          st.server.role ?? 'admin',
         );
         void syncRemoteServerFrame(remoteClient, false);
       },
@@ -1380,6 +1383,23 @@ async function bootstrap(): Promise<void> {
 
   // Start in unobstructed Landmass Preview mode (default 95% water) — do NOT start atmosphere yet!
   applyLandmassPreview(params, resolution);
+
+  // Support direct shareable links: weather.html#server=https://...&token=<viewer-token> (or ?server=...)
+  // Putting tokens in the URL #fragment keeps them out of HTTP requests and server/proxy logs.
+  {
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const queryParams = new URLSearchParams(window.location.search);
+    const autoServer = (hashParams.get('server') ?? queryParams.get('server') ?? '').trim();
+    const autoToken = (hashParams.get('token') ?? queryParams.get('token') ?? '').trim();
+    if (autoServer) {
+      hud.selectSetupTab('server');
+      hud.setServerConnectionInputs(autoServer, autoToken);
+      hud.setSetupServerStatus(`Auto-connecting to ${autoServer}...`);
+      void connectToRemoteServer(autoServer, autoToken).catch((err) => {
+        hud.setSetupServerStatus(`Auto-connect failed: ${String(err)}`);
+      });
+    }
+  }
 
   // Main animation loop
   let prevFrameMs = performance.now();

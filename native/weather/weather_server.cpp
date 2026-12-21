@@ -98,11 +98,40 @@ struct ServerConfig {
     std::string autosavePath;
     double autosaveIntervalSec = 300.0;
     std::string authToken;
+    std::string viewerToken;
+    bool publicRead = false;
     std::string corsOrigin = "*";
 };
 
+enum class AuthRole {
+    None,
+    Viewer,
+    Admin,
+};
+
+bool constantTimeEquals(const std::string& a, const std::string& b) {
+    const size_t maxLen = std::max(a.size(), b.size());
+    uint8_t diff = static_cast<uint8_t>(a.size() ^ b.size());
+    for (size_t i = 0; i < maxLen; ++i) {
+        const uint8_t ca = i < a.size() ? static_cast<uint8_t>(a[i]) : 0u;
+        const uint8_t cb = i < b.size() ? static_cast<uint8_t>(b[i]) : 0u;
+        diff |= static_cast<uint8_t>(ca ^ cb);
+    }
+    return diff == 0u;
+}
+
+bool parseEnvBool(const char* val) {
+    if (!val) return false;
+    std::string s(val);
+    for (char& ch : s) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return s == "1" || s == "true" || s == "yes" || s == "on";
+}
+
 struct WeatherServerState {
     std::mutex mtx;
+    std::atomic<int> httpWaiters{0};
     NwpHwySolver solver;
     std::unordered_map<int, std::shared_ptr<const CubedSphereGridHwy>> gridCache;
     GlobalDiagnosticsSummary cachedSummary{};
@@ -115,6 +144,16 @@ struct WeatherServerState {
     std::chrono::steady_clock::time_point startTime = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point lastSummaryTime = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point lastAutosaveTime = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point lastSnapshotTime = std::chrono::steady_clock::now();
+
+    // Lock-isolated read-only snapshot cache so GET /api/status, /api/geography, and /api/slab
+    // never block on the background simulation mutex (even at Max speed!).
+    std::mutex snapshotMtx;
+    uint64_t snapWorldVersion = 0;
+    std::string snapStatusAdminJson;
+    std::string snapStatusViewerJson;
+    std::vector<uint8_t> snapGeoBytes;
+    std::vector<uint8_t> snapSlabBytes;
 
     std::shared_ptr<const CubedSphereGridHwy> getOrBuildGrid(int N, double radiusM) {
         auto it = gridCache.find(N);
@@ -324,12 +363,6 @@ void sendHttpResponse(
     }
 }
 
-void sendJson(SocketFd sock, int code, const char* reason, const std::string& json, const std::string& cors) {
-    sendHttpResponse(
-        sock, code, reason, "application/json; charset=utf-8",
-        reinterpret_cast<const uint8_t*>(json.data()), json.size(), cors);
-}
-
 std::string getQueryParam(const std::string& query, const std::string& key, const std::string& defVal = "") {
     size_t pos = 0;
     while (pos < query.size()) {
@@ -402,7 +435,64 @@ void packGeographyBytes(const CubedSphereGridHwy& grid, const NwpWorldState& wor
     std::memcpy(h + 28, &crc, 4);
 }
 
-std::string buildStatusJson(const WeatherServerState& st) {
+std::string resolveCorsOrigin(const HttpRequest& req, const std::string& corsConfig, bool& outVaryOrigin) {
+    outVaryOrigin = false;
+    if (corsConfig.empty() || corsConfig == "*") return "*";
+    if (corsConfig.find(',') == std::string::npos) return corsConfig;
+
+    outVaryOrigin = true;
+    auto itOrig = req.headers.find("origin");
+    const std::string reqOrigin = itOrig != req.headers.end() ? trim(itOrig->second) : "";
+    size_t pos = 0;
+    std::string firstAllowed;
+    while (pos <= corsConfig.size()) {
+        size_t comma = corsConfig.find(',', pos);
+        if (comma == std::string::npos) comma = corsConfig.size();
+        const std::string entry = trim(corsConfig.substr(pos, comma - pos));
+        if (!entry.empty()) {
+            if (firstAllowed.empty()) firstAllowed = entry;
+            if (!reqOrigin.empty() && entry == reqOrigin) {
+                return entry;
+            }
+        }
+        if (comma == corsConfig.size()) break;
+        pos = comma + 1;
+    }
+    return firstAllowed.empty() ? "*" : firstAllowed;
+}
+
+AuthRole authenticateRequest(const HttpRequest& req, const ServerConfig& cfg, bool& outInvalidToken) {
+    outInvalidToken = false;
+    if (cfg.authToken.empty() && cfg.viewerToken.empty()) {
+        return AuthRole::Admin;
+    }
+
+    auto itAuth = req.headers.find("authorization");
+    if (itAuth != req.headers.end() && !trim(itAuth->second).empty()) {
+        const std::string authVal = trim(itAuth->second);
+        static constexpr const char* kBearer = "Bearer ";
+        static constexpr size_t kBearerLen = 7;
+        if (authVal.size() > kBearerLen &&
+            toLower(authVal.substr(0, kBearerLen)) == "bearer ") {
+            const std::string presented = trim(authVal.substr(kBearerLen));
+            if (!cfg.authToken.empty() && constantTimeEquals(presented, cfg.authToken)) {
+                return AuthRole::Admin;
+            }
+            if (!cfg.viewerToken.empty() && constantTimeEquals(presented, cfg.viewerToken)) {
+                return AuthRole::Viewer;
+            }
+        }
+        outInvalidToken = true;
+        return AuthRole::None;
+    }
+
+    if (cfg.publicRead) {
+        return AuthRole::Viewer;
+    }
+    return AuthRole::None;
+}
+
+std::string buildStatusJson(const WeatherServerState& st, AuthRole role) {
     const auto& g = st.solver.grid();
     const auto& w = st.solver.world();
     const auto& p = w.params;
@@ -411,6 +501,7 @@ std::string buildStatusJson(const WeatherServerState& st) {
         std::chrono::steady_clock::now() - st.startTime).count();
     const double ramMb =
         static_cast<double>(g.cellStride) * (5.0 + 8.0 * NUM_LEVELS + 6.0 + 16.0) * 4.0 / (1024.0 * 1024.0);
+    const char* roleStr = (role == AuthRole::Admin) ? "admin" : "viewer";
 
     std::ostringstream j;
     j << std::fixed << std::setprecision(4);
@@ -418,6 +509,7 @@ std::string buildStatusJson(const WeatherServerState& st) {
       << "\"ok\":true,"
       << "\"server\":{"
       << "\"target\":\"" << weatherHighwayTargetName() << "\","
+      << "\"role\":\"" << roleStr << "\","
       << "\"threads\":" << windsim::ParallelRuntime::instance().numThreads() << ","
       << "\"uptimeSec\":" << uptimeSec << ","
       << "\"worldVersion\":" << st.worldVersion << ","
@@ -480,6 +572,40 @@ std::string buildStatusJson(const WeatherServerState& st) {
     return j.str();
 }
 
+struct PriorityLock {
+    WeatherServerState& st;
+    std::unique_lock<std::mutex> lk;
+    explicit PriorityLock(WeatherServerState& s) : st(s), lk(s.mtx, std::defer_lock) {
+        st.httpWaiters.fetch_add(1, std::memory_order_release);
+        lk.lock();
+        st.httpWaiters.fetch_sub(1, std::memory_order_release);
+    }
+};
+
+void publishReadSnapshotLocked(WeatherServerState& st, bool includeGeo) {
+    std::string adminJson = buildStatusJson(st, AuthRole::Admin);
+    std::string viewerJson = buildStatusJson(st, AuthRole::Viewer);
+    std::vector<uint8_t> slabBytes;
+    exportOwnerGlobalSlab(st.solver.grid(), st.solver.world(), slabBytes);
+    std::vector<uint8_t> geoBytes;
+    const uint64_t ver = st.worldVersion;
+    const bool needGeo = includeGeo || st.snapGeoBytes.empty() || st.snapWorldVersion != ver;
+    if (needGeo) {
+        packGeographyBytes(st.solver.grid(), st.solver.world(), ver, geoBytes);
+    }
+    {
+        std::lock_guard<std::mutex> slk(st.snapshotMtx);
+        st.snapWorldVersion = ver;
+        st.snapStatusAdminJson = std::move(adminJson);
+        st.snapStatusViewerJson = std::move(viewerJson);
+        st.snapSlabBytes = std::move(slabBytes);
+        if (needGeo) {
+            st.snapGeoBytes = std::move(geoBytes);
+        }
+    }
+    st.lastSnapshotTime = std::chrono::steady_clock::now();
+}
+
 void handleClient(SocketFd sock, WeatherServerState& state, const ServerConfig& cfg) {
 #if defined(_WIN32)
     DWORD timeoutMs = 15000;
@@ -497,63 +623,104 @@ void handleClient(SocketFd sock, WeatherServerState& state, const ServerConfig& 
         return;
     }
 
+    bool varyOrigin = false;
+    const std::string cors = resolveCorsOrigin(req, cfg.corsOrigin, varyOrigin);
+    const std::string varyHdr = varyOrigin ? "Vary: Origin\r\n" : "";
+
     if (req.method == "OPTIONS") {
-        sendHttpResponse(sock, 204, "No Content", "text/plain", nullptr, 0, cfg.corsOrigin);
+        sendHttpResponse(sock, 204, "No Content", "text/plain", nullptr, 0, cors, varyHdr);
         closeSocket(sock);
         return;
     }
 
     if (req.method == "GET" && req.path == "/health") {
-        sendJson(sock, 200, "OK", "{\"ok\":true,\"status\":\"ready\"}", cfg.corsOrigin);
+        sendHttpResponse(
+            sock, 200, "OK", "application/json; charset=utf-8",
+            reinterpret_cast<const uint8_t*>("{\"ok\":true,\"status\":\"ready\"}"), 28, cors, varyHdr);
         closeSocket(sock);
         return;
     }
 
-    // Optional Bearer token authentication on /api/*
-    if (!cfg.authToken.empty()) {
-        auto itAuth = req.headers.find("authorization");
-        const std::string expected = "Bearer " + cfg.authToken;
-        if (itAuth == req.headers.end() || itAuth->second != expected) {
-            sendJson(sock, 401, "Unauthorized", "{\"ok\":false,\"error\":\"Unauthorized\"}", cfg.corsOrigin);
-            closeSocket(sock);
-            return;
-        }
+    if (req.method == "GET" && req.path == "/") {
+        const std::string html =
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>WindSim Weather Server</title>"
+            "<style>body{font-family:system-ui,sans-serif;background:#0b1220;color:#e6edf7;max-width:640px;"
+            "margin:4rem auto;padding:0 1.5rem;line-height:1.5}a{color:#58b8ff}code{background:#162238;"
+            "padding:.15rem .4rem;border-radius:4px}</style></head><body>"
+            "<h1>WindSim Authoritative Weather Server</h1>"
+            "<p>Status: <strong>Online</strong> (<code>/health</code> ready).</p>"
+            "<p>Connect from <a href=\"https://marcuscarausius.github.io/windsim/weather.html\">WindSim Global Weather</a> "
+            "using the <strong>Connect Server</strong> tab and this server URL.</p>"
+            "</body></html>";
+        sendHttpResponse(
+            sock, 200, "OK", "text/html; charset=utf-8",
+            reinterpret_cast<const uint8_t*>(html.data()), html.size(), cors, varyHdr);
+        closeSocket(sock);
+        return;
+    }
+
+    // Dual-role Bearer token authentication on /api/*:
+    //   - WINDSIM_TOKEN (Admin): full access (read + POST /api/checkpoint + POST /api/control + GET /api/checkpoint)
+    //   - WINDSIM_VIEWER_TOKEN or WINDSIM_PUBLIC_READ (Viewer): read-only status/geography/slab/sample/stencil
+    bool invalidToken = false;
+    const AuthRole role = authenticateRequest(req, cfg, invalidToken);
+    const bool isAdminEndpoint =
+        (req.method == "POST" && req.path == "/api/checkpoint") ||
+        (req.method == "POST" && req.path == "/api/control") ||
+        (req.method == "GET" && req.path == "/api/checkpoint");
+
+    if (invalidToken || role == AuthRole::None) {
+        sendHttpResponse(
+            sock, 401, "Unauthorized", "application/json; charset=utf-8",
+            reinterpret_cast<const uint8_t*>("{\"ok\":false,\"error\":\"Unauthorized\"}"), 35, cors, varyHdr);
+        closeSocket(sock);
+        return;
+    }
+    if (isAdminEndpoint && role != AuthRole::Admin) {
+        const std::string msg = "{\"ok\":false,\"error\":\"Forbidden: admin token required\"}";
+        sendHttpResponse(
+            sock, 403, "Forbidden", "application/json; charset=utf-8",
+            reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), cors, varyHdr);
+        closeSocket(sock);
+        return;
     }
 
     if (req.method == "GET" && req.path == "/api/status") {
         std::string json;
         {
-            std::lock_guard<std::mutex> lk(state.mtx);
-            json = buildStatusJson(state);
+            std::lock_guard<std::mutex> lk(state.snapshotMtx);
+            json = (role == AuthRole::Admin) ? state.snapStatusAdminJson : state.snapStatusViewerJson;
         }
-        sendJson(sock, 200, "OK", json, cfg.corsOrigin);
+        sendHttpResponse(
+            sock, 200, "OK", "application/json; charset=utf-8",
+            reinterpret_cast<const uint8_t*>(json.data()), json.size(), cors, varyHdr);
     } else if (req.method == "GET" && req.path == "/api/geography") {
         std::vector<uint8_t> bytes;
         uint64_t ver = 0;
         {
-            std::lock_guard<std::mutex> lk(state.mtx);
-            ver = state.worldVersion;
-            packGeographyBytes(state.solver.grid(), state.solver.world(), ver, bytes);
+            std::lock_guard<std::mutex> lk(state.snapshotMtx);
+            ver = state.snapWorldVersion;
+            bytes = state.snapGeoBytes;
         }
         sendHttpResponse(
-            sock, 200, "OK", "application/octet-stream", bytes.data(), bytes.size(), cfg.corsOrigin,
-            "X-World-Version: " + std::to_string(ver) + "\r\n");
+            sock, 200, "OK", "application/octet-stream", bytes.data(), bytes.size(), cors,
+            varyHdr + "X-World-Version: " + std::to_string(ver) + "\r\n");
     } else if (req.method == "GET" && req.path == "/api/slab") {
         std::vector<uint8_t> slab;
         uint64_t ver = 0;
         {
-            std::lock_guard<std::mutex> lk(state.mtx);
-            ver = state.worldVersion;
-            exportOwnerGlobalSlab(state.solver.grid(), state.solver.world(), slab);
+            std::lock_guard<std::mutex> lk(state.snapshotMtx);
+            ver = state.snapWorldVersion;
+            slab = state.snapSlabBytes;
         }
         sendHttpResponse(
-            sock, 200, "OK", "application/octet-stream", slab.data(), slab.size(), cfg.corsOrigin,
-            "X-World-Version: " + std::to_string(ver) + "\r\n");
+            sock, 200, "OK", "application/octet-stream", slab.data(), slab.size(), cors,
+            varyHdr + "X-World-Version: " + std::to_string(ver) + "\r\n");
     } else if (req.method == "GET" && req.path == "/api/checkpoint") {
         std::vector<uint8_t> ckpt;
         std::string filename;
         {
-            std::lock_guard<std::mutex> lk(state.mtx);
+            PriorityLock lk(state);
             serializeCheckpoint(state.solver.grid(), state.solver.world(), ckpt);
             const int dayInt = static_cast<int>(std::floor(state.solver.world().simTimeSec / 86400.0));
             std::ostringstream fn;
@@ -563,14 +730,14 @@ void handleClient(SocketFd sock, WeatherServerState& state, const ServerConfig& 
             filename = fn.str();
         }
         sendHttpResponse(
-            sock, 200, "OK", "application/octet-stream", ckpt.data(), ckpt.size(), cfg.corsOrigin,
-            "Content-Disposition: attachment; filename=\"" + filename + "\"\r\n");
+            sock, 200, "OK", "application/octet-stream", ckpt.data(), ckpt.size(), cors,
+            varyHdr + "Content-Disposition: attachment; filename=\"" + filename + "\"\r\n");
     } else if (req.method == "POST" && req.path == "/api/checkpoint") {
         std::string err;
         bool ok = false;
         std::string respJson;
         {
-            std::lock_guard<std::mutex> lk(state.mtx);
+            PriorityLock lk(state);
             ok = state.loadCheckpointBytesLocked(req.body.data(), req.body.size(), err);
             if (ok) {
                 if (!cfg.autosavePath.empty()) {
@@ -578,6 +745,7 @@ void handleClient(SocketFd sock, WeatherServerState& state, const ServerConfig& 
                     state.saveCheckpointFileLocked(cfg.autosavePath, saveErr);
                     state.lastAutosaveTime = std::chrono::steady_clock::now();
                 }
+                publishReadSnapshotLocked(state, true);
                 std::cout << "[WindSim Server] Loaded WSCK checkpoint (" << req.body.size()
                           << " B): C" << state.solver.grid().N
                           << " seed=" << state.solver.world().params.seed
@@ -585,21 +753,27 @@ void handleClient(SocketFd sock, WeatherServerState& state, const ServerConfig& 
                           << " simDay=" << std::fixed << std::setprecision(2)
                           << (state.solver.world().simTimeSec / 86400.0)
                           << " worldVer=" << state.worldVersion << "\n" << std::flush;
-                respJson = buildStatusJson(state);
+                respJson = buildStatusJson(state, role);
             }
         }
         if (ok) {
-            sendJson(sock, 200, "OK", respJson, cfg.corsOrigin);
+            sendHttpResponse(
+                sock, 200, "OK", "application/json; charset=utf-8",
+                reinterpret_cast<const uint8_t*>(respJson.data()), respJson.size(), cors, varyHdr);
         } else {
-            sendJson(sock, 400, "Bad Request", "{\"ok\":false,\"error\":\"" + err + "\"}", cfg.corsOrigin);
+            const std::string errJson = "{\"ok\":false,\"error\":\"" + err + "\"}";
+            sendHttpResponse(
+                sock, 400, "Bad Request", "application/json; charset=utf-8",
+                reinterpret_cast<const uint8_t*>(errJson.data()), errJson.size(), cors, varyHdr);
         }
     } else if (req.method == "POST" && req.path == "/api/control") {
         const std::string bodyStr(req.body.begin(), req.body.end());
         std::string respJson;
         {
-            std::lock_guard<std::mutex> lk(state.mtx);
+            PriorityLock lk(state);
             bool bVal = false;
             double dVal = 0.0;
+            bool geoChanged = false;
             if (extractJsonBool(bodyStr, "paused", bVal)) {
                 state.paused = bVal;
             }
@@ -627,10 +801,14 @@ void handleClient(SocketFd sock, WeatherServerState& state, const ServerConfig& 
                 state.solver.initRealisticClimate();
                 state.cachedSummary = state.solver.computeSummary();
                 state.worldVersion++;
+                geoChanged = true;
             }
-            respJson = buildStatusJson(state);
+            publishReadSnapshotLocked(state, geoChanged);
+            respJson = buildStatusJson(state, role);
         }
-        sendJson(sock, 200, "OK", respJson, cfg.corsOrigin);
+        sendHttpResponse(
+            sock, 200, "OK", "application/json; charset=utf-8",
+            reinterpret_cast<const uint8_t*>(respJson.data()), respJson.size(), cors, varyHdr);
     } else if (req.method == "GET" && req.path == "/api/sample") {
         const double latDeg = std::atof(getQueryParam(req.query, "lat", "0").c_str());
         const double lonDeg = std::atof(getQueryParam(req.query, "lon", "0").c_str());
@@ -638,7 +816,7 @@ void handleClient(SocketFd sock, WeatherServerState& state, const ServerConfig& 
         WeatherSample smp{};
         double simTime = 0.0;
         {
-            std::lock_guard<std::mutex> lk(state.mtx);
+            PriorityLock lk(state);
             simTime = state.solver.world().simTimeSec;
             smp = WeatherFeed::sampleAt(
                 state.solver.grid(), state.solver.world(),
@@ -667,22 +845,28 @@ void handleClient(SocketFd sock, WeatherServerState& state, const ServerConfig& 
           << ",\"seaWaveHsM\":" << smp.seaWaveHsM
           << ",\"seaWaveTpS\":" << smp.seaWaveTpS
           << "}";
-        sendJson(sock, 200, "OK", j.str(), cfg.corsOrigin);
+        const std::string js = j.str();
+        sendHttpResponse(
+            sock, 200, "OK", "application/json; charset=utf-8",
+            reinterpret_cast<const uint8_t*>(js.data()), js.size(), cors, varyHdr);
     } else if (req.method == "GET" && req.path == "/api/stencil") {
         const double latDeg = std::atof(getQueryParam(req.query, "lat", "0").c_str());
         const double lonDeg = std::atof(getQueryParam(req.query, "lon", "0").c_str());
         const int hw = std::max(0, std::min(4, std::atoi(getQueryParam(req.query, "hw", "1").c_str())));
         std::vector<uint8_t> bytes;
         {
-            std::lock_guard<std::mutex> lk(state.mtx);
+            PriorityLock lk(state);
             const LocalWeatherStencil st = extractLocalStencil(
                 state.solver.grid(), state.solver.world(),
                 latDeg * PI_VAL / 180.0, lonDeg * PI_VAL / 180.0, hw);
             packLocalStencilBytes(st, bytes);
         }
-        sendHttpResponse(sock, 200, "OK", "application/octet-stream", bytes.data(), bytes.size(), cfg.corsOrigin);
+        sendHttpResponse(sock, 200, "OK", "application/octet-stream", bytes.data(), bytes.size(), cors, varyHdr);
     } else {
-        sendJson(sock, 404, "Not Found", "{\"ok\":false,\"error\":\"Not found\"}", cfg.corsOrigin);
+        const std::string nf = "{\"ok\":false,\"error\":\"Not found\"}";
+        sendHttpResponse(
+            sock, 404, "Not Found", "application/json; charset=utf-8",
+            reinterpret_cast<const uint8_t*>(nf.data()), nf.size(), cors, varyHdr);
     }
 
     closeSocket(sock);
@@ -702,8 +886,10 @@ void printUsage() {
         << "  --checkpoint <path>     Load initial .wsck checkpoint from disk if present\n"
         << "  --autosave <path>       Periodically save atomic .wsck checkpoint to path\n"
         << "  --autosave-sec <sec>    Autosave interval in seconds (default 300)\n"
-        << "  --token <secret>        Require Authorization: Bearer <secret> on /api/*\n"
-        << "  --cors <origin>         Access-Control-Allow-Origin value (default *)\n";
+        << "  --token <secret>        Admin Bearer token for all /api/* + mutations (env WINDSIM_TOKEN)\n"
+        << "  --viewer-token <secret> Read-only Viewer Bearer token for GET status/geo/slab/sample/stencil (env WINDSIM_VIEWER_TOKEN)\n"
+        << "  --public-read           Allow unauthenticated read-only GET endpoints even when --token is set (env WINDSIM_PUBLIC_READ=1)\n"
+        << "  --cors <origins>        Allowed CORS origin or comma-separated list (default *, env WINDSIM_CORS)\n";
 }
 
 ServerConfig parseArgs(int argc, char** argv) {
@@ -712,7 +898,9 @@ ServerConfig parseArgs(int argc, char** argv) {
     if (const char* e = std::getenv("PORT")) cfg.port = std::atoi(e);
     if (const char* e = std::getenv("WINDSIM_PORT")) cfg.port = std::atoi(e);
     if (const char* e = std::getenv("WINDSIM_THREADS")) cfg.threads = std::atoi(e);
-    if (const char* e = std::getenv("WINDSIM_TOKEN")) cfg.authToken = e;
+    if (const char* e = std::getenv("WINDSIM_TOKEN")) cfg.authToken = trim(e);
+    if (const char* e = std::getenv("WINDSIM_VIEWER_TOKEN")) cfg.viewerToken = trim(e);
+    if (const char* e = std::getenv("WINDSIM_PUBLIC_READ")) cfg.publicRead = parseEnvBool(e);
     if (const char* e = std::getenv("WINDSIM_CORS")) cfg.corsOrigin = e;
     if (const char* e = std::getenv("WINDSIM_CHECKPOINT")) cfg.checkpointPath = e;
     if (const char* e = std::getenv("WINDSIM_AUTOSAVE")) cfg.autosavePath = e;
@@ -737,7 +925,9 @@ ServerConfig parseArgs(int argc, char** argv) {
         else if (arg == "--checkpoint") cfg.checkpointPath = needVal("--checkpoint");
         else if (arg == "--autosave") cfg.autosavePath = needVal("--autosave");
         else if (arg == "--autosave-sec") cfg.autosaveIntervalSec = std::atof(needVal("--autosave-sec").c_str());
-        else if (arg == "--token") cfg.authToken = needVal("--token");
+        else if (arg == "--token") cfg.authToken = trim(needVal("--token"));
+        else if (arg == "--viewer-token") cfg.viewerToken = trim(needVal("--viewer-token"));
+        else if (arg == "--public-read") cfg.publicRead = true;
         else if (arg == "--cors") cfg.corsOrigin = needVal("--cors");
     }
     return cfg;
@@ -822,19 +1012,34 @@ int main(int argc, char** argv) {
         closeSocket(gListenSock);
         return 1;
     }
-    if (listen(gListenSock, 32) != 0) {
+    {
+        std::lock_guard<std::mutex> lk(state.mtx);
+        publishReadSnapshotLocked(state, true);
+    }
+
+    if (listen(gListenSock, 128) != 0) {
         std::cerr << "listen() failed\n";
         closeSocket(gListenSock);
         return 1;
     }
+
+    const char* authSummary =
+        (cfg.authToken.empty() && cfg.viewerToken.empty())
+            ? " (open auth)"
+            : (!cfg.authToken.empty() && !cfg.viewerToken.empty())
+                ? (cfg.publicRead ? " (admin + viewer tokens + public read)" : " (admin + viewer tokens)")
+                : (!cfg.authToken.empty() && cfg.publicRead)
+                    ? " (admin token + public read)"
+                    : !cfg.authToken.empty()
+                        ? " (admin token only)"
+                        : " (viewer token only; admin mutations disabled)";
 
     std::cout << "=== WindSim Authoritative Native Weather Server ===\n"
               << "SIMD Target: " << weatherHighwayTargetName() << " | Threads: " << threads
               << " | Grid: C" << state.solver.grid().N << "x12"
               << " | Speed: " << (state.targetSpeedRt > 0 ? (std::to_string(state.targetSpeedRt) + "x RT") : "MAX")
               << (state.paused ? " (PAUSED)" : "") << "\n"
-              << "Listening on http://" << cfg.host << ":" << cfg.port
-              << (cfg.authToken.empty() ? " (open auth)" : " (Bearer token enabled)") << "\n"
+              << "Listening on http://" << cfg.host << ":" << cfg.port << authSummary << "\n"
               << std::flush;
 
     // Background authoritative simulation thread
@@ -846,13 +1051,22 @@ int main(int argc, char** argv) {
         auto windowStart = std::chrono::steady_clock::now();
 
         while (gRunning.load()) {
+            // Yield immediately to any waiting HTTP control/checkpoint/sample request so Max speed
+            // can never starve interactive admin or player API calls.
+            while (gRunning.load() && state.httpWaiters.load(std::memory_order_acquire) > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (!gRunning.load()) break;
+
             const auto now = std::chrono::steady_clock::now();
             const double dtWall = std::min(1.0, std::chrono::duration<double>(now - lastTick).count());
             lastTick = now;
 
             bool didWork = false;
+            bool isMaxMode = false;
             {
                 std::lock_guard<std::mutex> lk(state.mtx);
+                isMaxMode = !state.paused && state.targetSpeedRt <= 0.0;
                 if (!state.paused) {
                     const double dtDyn = state.solver.world().dtDyn;
                     int stepsToRun = 0;
@@ -906,9 +1120,13 @@ int main(int argc, char** argv) {
                     windowStart = nowAfter;
                 }
 
-                if (std::chrono::duration<double>(nowAfter - state.lastSummaryTime).count() >= 0.5) {
-                    state.cachedSummary = state.solver.computeSummary();
-                    state.lastSummaryTime = nowAfter;
+                const double sinceSnap = std::chrono::duration<double>(nowAfter - state.lastSnapshotTime).count();
+                if ((didWork && (!isMaxMode || sinceSnap >= 0.20)) || sinceSnap >= 0.5) {
+                    if (didWork || std::chrono::duration<double>(nowAfter - state.lastSummaryTime).count() >= 0.5) {
+                        state.cachedSummary = state.solver.computeSummary();
+                        state.lastSummaryTime = nowAfter;
+                    }
+                    publishReadSnapshotLocked(state, false);
                 }
 
                 if (!cfg.autosavePath.empty() && cfg.autosaveIntervalSec > 0.0 &&
@@ -925,6 +1143,8 @@ int main(int argc, char** argv) {
 
             if (!didWork) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            } else if (isMaxMode) {
+                std::this_thread::yield();
             }
         }
     });

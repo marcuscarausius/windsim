@@ -47,11 +47,10 @@ USER windsim
 WORKDIR /data
 EXPOSE 8787
 
-ENV WINDSIM_HOST=0.0.0.0 \
-    WINDSIM_PORT=8787
+ENV WINDSIM_HOST=0.0.0.0
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:${WINDSIM_PORT}/health || exit 1
+    CMD curl -fsS http://127.0.0.1:${PORT:-${WINDSIM_PORT:-8787}}/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/windsim_weather_server"]
 CMD ["--grid", "64", "--speed", "24"]

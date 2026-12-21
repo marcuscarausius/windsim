@@ -15,8 +15,11 @@ import {
 import { GlobalDiagnosticsSummary } from './nwpCpu';
 import { PlanetParams } from './planetConfig';
 
+export type RemoteServerRole = 'admin' | 'viewer';
+
 export interface RemoteServerInfo {
   target: string;
+  role?: RemoteServerRole;
   threads: number;
   uptimeSec: number;
   worldVersion: number;

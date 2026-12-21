@@ -1,0 +1,24 @@
+# Cloud Build ignore list for windsim_weather_server (uploads only C++ solver + Highway + Dockerfile)
+/*
+!docker/
+!native/
+!third_party/
+
+# Keep only Highway inside third_party/
+third_party/*
+!third_party/highway/
+third_party/highway/.git/
+
+# Keep only weather-server files inside docker/
+docker/*
+!docker/Dockerfile.weather-server
+!docker/cloudbuild.weather-server.yaml
+
+# Exclude local native build outputs and binaries
+native/build/
+native/**/build/
+native/**/data/
+*.exe
+*.obj
+*.pdb
+*.wsck

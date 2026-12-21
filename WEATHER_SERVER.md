@@ -44,16 +44,16 @@ flowchart LR
 | Endpoint | Auth | Response / Payload | Purpose |
 | :--- | :---: | :--- | :--- |
 | `GET /health` | Public | JSON `{"ok":true,"status":"ready"}` | GCP load-balancer / container liveness probe |
-| `GET /api/status` | Token* | JSON `{server, world, summary}` | SIMD target (`AVX2`/`AVX3_ZEN4`), threads, `worldVersion`, speed, `ms/step`, RAM, params & climate diagnostics |
-| `GET /api/geography` | Token* | Binary `"WSGO"` v1 (`480 KB` @ `C64`, CRC32) | Static `elevM`, `landFrac`, `albedoBase`, `roughnessZ0`, `visualElevM` (fetched once per `worldVersion`) |
-| `GET /api/slab` | Token* | Binary `"WSOS"` v1 (`384 KB` @ `C64`, CRC32) | Planar byte-split + delta-encoded 16 B/cell Owner God-View slab (`X-World-Version` header) |
-| `GET /api/checkpoint` | Token* | Binary `"WSCK"` v1 (`11.53 MB` @ `C64`, CRC32) | Lossless `float32` 3D/2D checkpoint download (resumes bit-identically on any SIMD width or GPU) |
-| `POST /api/checkpoint` | Token* | Request: raw `"WSCK"` v1 → JSON status | Hot-swap / warm-start the running world (auto-switches `gridN`, bumps `worldVersion`, triggers autosave) |
-| `POST /api/control` | Token* | JSON `{"paused", "speedRt", "step", "save", "reset"}` | Live pause/resume, target `RT×` (`0` = max), manual step, immediate disk autosave, or climate reset |
-| `GET /api/sample?lat=&lon=&squall=1` | Token* | JSON `WeatherSample` | Continuous `C^0` bilinear wind, gust, MSLP, CAPE, precip, and JONSWAP `Hs`/`Tp` wave state (`WeatherFeed`) |
-| `GET /api/stencil?lat=&lon=&hw=1` | Token* | Binary `"WSLS"` (`144 B` for `3×3`, `400 B` for `5×5`) | Player Fog-of-War local weather patch (never leaks global storm positions) |
+| `GET /api/status` | Viewer / Admin* | JSON `{server, world, summary}` | SIMD target, `role` (`admin`/`viewer`), threads, `worldVersion`, speed, `ms/step`, RAM & climate diagnostics |
+| `GET /api/geography` | Viewer / Admin* | Binary `"WSGO"` v1 (`480 KB` @ `C64`, CRC32) | Static `elevM`, `landFrac`, `albedoBase`, `roughnessZ0`, `visualElevM` (fetched once per `worldVersion`) |
+| `GET /api/slab` | Viewer / Admin* | Binary `"WSOS"` v1 (`384 KB` @ `C64`, CRC32) | Planar byte-split + delta-encoded 16 B/cell Owner God-View slab (`X-World-Version` header) |
+| `GET /api/checkpoint` | Admin* | Binary `"WSCK"` v1 (`11.53 MB` @ `C64`, CRC32) | Lossless `float32` 3D/2D checkpoint download (resumes bit-identically on any SIMD width or GPU) |
+| `POST /api/checkpoint` | Admin* | Request: raw `"WSCK"` v1 → JSON status | Hot-swap / warm-start the running world (auto-switches `gridN`, bumps `worldVersion`, triggers autosave) |
+| `POST /api/control` | Admin* | JSON `{"paused", "speedRt", "step", "save", "reset"}` | Live pause/resume, target `RT×` (`0` = max), manual step, immediate disk autosave, or climate reset |
+| `GET /api/sample?lat=&lon=&squall=1` | Viewer / Admin* | JSON `WeatherSample` | Continuous `C^0` bilinear wind, gust, MSLP, CAPE, precip, and JONSWAP `Hs`/`Tp` wave state (`WeatherFeed`) |
+| `GET /api/stencil?lat=&lon=&hw=1` | Viewer / Admin* | Binary `"WSLS"` (`144 B` for `3×3`, `400 B` for `5×5`) | Player Fog-of-War local weather patch (never leaks global storm positions) |
 
-*\*When `--token <secret>` (or `WINDSIM_TOKEN`) is configured, all `/api/*` endpoints require `Authorization: Bearer <secret>`.*
+*\*When `--token` (`WINDSIM_TOKEN`) is set, Admin endpoints (`POST /api/checkpoint`, `POST /api/control`, `GET /api/checkpoint`) strictly require `Authorization: Bearer <WINDSIM_TOKEN>`. Set `--viewer-token` (`WINDSIM_VIEWER_TOKEN`) for a separate read-only viewer passcode (viewers get `403 Forbidden` on Admin routes), or `--public-read` (`WINDSIM_PUBLIC_READ=1`) for unauthenticated read-only viewing.*
 
 ### Server CLI Flags & Environment Variables
 
@@ -69,8 +69,10 @@ flowchart LR
 | `--checkpoint <path>` | `WINDSIM_CHECKPOINT` | none | Load `.wsck` from disk on startup if file exists |
 | `--autosave <path>` | `WINDSIM_AUTOSAVE` | none | Atomic write-temp-then-rename `.wsck` persistence |
 | `--autosave-sec <sec>` | — | `300` | Periodic autosave interval (seconds) |
-| `--token <secret>` | `WINDSIM_TOKEN` | none | Bearer auth secret for `/api/*` |
-| `--cors <origin>` | `WINDSIM_CORS` | `*` | `Access-Control-Allow-Origin` header (lock to `https://marcuscarausius.github.io` in prod) |
+| `--token <secret>` | `WINDSIM_TOKEN` | none | Admin Bearer secret (full access + mutations) |
+| `--viewer-token <secret>` | `WINDSIM_VIEWER_TOKEN` | none | Read-only Viewer Bearer secret (`403` on Admin mutations) |
+| `--public-read` | `WINDSIM_PUBLIC_READ` | off | Allow unauthenticated read-only `GET` access even when `WINDSIM_TOKEN` is set |
+| `--cors <origins>` | `WINDSIM_CORS` | `*` | Allowed `Access-Control-Allow-Origin` origin or comma-separated allowlist |
 
 ---
 
@@ -95,31 +97,90 @@ Because Google Highway uses **`HWY_DYNAMIC_DISPATCH` (`foreach_target.h`)**, com
 - **`HWY_AVX2` (256-bit, `8 × f32`):** GCP `e2`, `n2`, `n2d`
 - **`HWY_NEON` (128-bit, `4 × f32`):** GCP `t2a` / `c4a` (ARM64)
 
-### Option A — Containerized Build (`docker/Dockerfile.weather-server`, Recommended for GCP)
+### Option A — Containerized Build & 100% Google Cloud Run Deployment (Verified for Short-Term Testing)
 
-Build locally with Docker or directly in Google Cloud Build with zero local cross-compiler setup:
+Everything in this workflow uses **100% Google-owned services** (Google Cloud Build, Artifact Registry, Cloud Run Gen2, and Google-managed `https://*.run.app` TLS — zero third-party proxies or external DNS).
 
-```bash
-# Local Docker build (~80 MB debian:bookworm-slim non-root runtime image)
-docker build -f docker/Dockerfile.weather-server -t windsim-weather-server .
+#### 1. Local `gcloud` Profile Isolation (Windows PowerShell 5.1)
+Keep WindSim isolated from any other Google accounts via a named `gcloud` configuration (use `gcloud.cmd` in PowerShell 5.1 if script execution policy blocks `gcloud.ps1`):
 
-# Or build & push directly in GCP Artifact Registry via Cloud Build:
-gcloud builds submit --tag us-central1-docker.pkg.dev/<PROJECT_ID>/windsim/weather-server:latest \
-  --file docker/Dockerfile.weather-server .
+```powershell
+gcloud.cmd config configurations create windsim
+gcloud.cmd auth login marcuscarausius@gmail.com
+gcloud.cmd config set project windsim-518313
+gcloud.cmd config set compute/region us-central1
+gcloud.cmd config set compute/zone us-central1-a
 ```
 
-Run container with persistent `.wsck` volume & Bearer auth:
+#### 2. Build & Push to Artifact Registry via Cloud Build
+Note that `.gitignore` excludes `third_party/`, so always pass `--ignore-file=docker/gcloudignore.weather-server` to include `third_party/highway/` while keeping the upload tarball compact (`~7.3 MiB`, `277` files; compiles in `~2 min`, well inside Cloud Build's 2,500 free build-min/month and Artifact Registry's 0.5 GB free tier):
 
-```bash
-docker run -d --name windsim-weather --restart unless-stopped \
-  -p 127.0.0.1:8787:8787 \
-  -v /var/lib/windsim:/data \
-  -e WINDSIM_CHECKPOINT=/data/world.wsck \
-  -e WINDSIM_AUTOSAVE=/data/world.wsck \
-  -e WINDSIM_TOKEN="<STRONG_RANDOM_TOKEN>" \
-  -e WINDSIM_CORS="https://marcuscarausius.github.io" \
-  windsim-weather-server --threads 4 --speed 24 --autosave-sec 300
+```powershell
+# One-time setup (if not already enabled/created):
+gcloud.cmd services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com --configuration=windsim --project=windsim-518313 --quiet
+gcloud.cmd artifacts repositories create windsim --repository-format=docker --location=us-central1 --configuration=windsim --project=windsim-518313 --quiet
+
+# Build Linux C++17 + Highway multi-target container (~80 MB debian:bookworm-slim non-root image):
+gcloud.cmd builds submit . `
+  --config=docker/cloudbuild.weather-server.yaml `
+  --ignore-file=docker/gcloudignore.weather-server `
+  --substitutions=_IMAGE_URI=us-central1-docker.pkg.dev/windsim-518313/windsim/weather-server:latest `
+  --timeout=15m --configuration=windsim --project=windsim-518313 --quiet
 ```
+
+#### 3. Deploy to Cloud Run Gen2 (Secrets via Temporary Env File — Never in GitHub)
+Write runtime tokens into a temporary YAML file **outside** the repository (e.g., `%TEMP%\windsim-cloudrun-env.yaml`), deploy, and immediately delete the temp file:
+
+```yaml
+WINDSIM_TOKEN: "<RANDOM_ADMIN_TOKEN>"
+WINDSIM_VIEWER_TOKEN: "<RANDOM_VIEWER_TOKEN>"
+WINDSIM_CORS: "https://marcuscarausius.github.io,http://localhost:5173,http://127.0.0.1:5173"
+WINDSIM_THREADS: "1"
+```
+
+```powershell
+gcloud.cmd run deploy windsim-weather `
+  --image=us-central1-docker.pkg.dev/windsim-518313/windsim/weather-server:latest `
+  --region=us-central1 `
+  --execution-environment=gen2 `
+  --port=8787 `
+  --cpu=2 --memory=1Gi `
+  --concurrency=80 `
+  --min-instances=1 --max-instances=1 `
+  --scaling-cpu-target=disabled `
+  --no-cpu-throttling `
+  --no-invoker-iam-check `
+  --env-vars-file="$env:TEMP\windsim-cloudrun-env.yaml" `
+  --configuration=windsim --project=windsim-518313 --quiet
+
+Remove-Item "$env:TEMP\windsim-cloudrun-env.yaml" -Force
+```
+
+#### 4. Key Engineering Lessons Learned from Live Cloud Run Testing
+- **Why `--execution-environment=gen2` + `WINDSIM_THREADS=1` (on 2 vCPU):** Cloud Run Gen1 runs inside gVisor where LLVM `libomp5`'s default busy-wait barriers add severe thread-sync contention (`78+ ms/st` and 100% CPU saturation). Running on **Gen2** (full Linux microVM) with `WINDSIM_THREADS=1` on a 2-vCPU container keeps vCPU #2 100% free for HTTP polling while Google Highway automatically dispatches **`AVX3_ZEN4`** (512-bit AMD Zen 4 AVX-512).
+- **Why `--scaling-cpu-target=disabled` is mandatory for `--max-instances=1`:** Without it, clicking **`Max`** speed saturates CPU above Cloud Run's 60% autoscaling target; because `--max-instances=1` prevents scale-out, Cloud Run's front-end rejects all requests (even `OPTIONS` and `/health`) with HTTP **`429 Too Many Requests`** (lacking CORS headers, surfaced by Chrome as `TypeError: Failed to fetch`).
+- **Why `weather_server.cpp` uses a lock-isolated snapshot cache (`snapshotMtx`) + `PriorityLock` (`httpWaiters`):** In `Max` mode (`speedRt = 0`), `simThread` continuously advances steps. Publishing pre-encoded `status`/`geography`/`slab` snapshots into `snapshotMtx` lets any number of Admin and Viewer tabs poll `/api/status` and `/api/slab` with zero solver mutex contention, while `httpWaiters` guarantees `POST /api/control` and `POST /api/checkpoint` always win `state.mtx` immediately after the current step finishes (`73 ms` RTT observed live at `Max` speed).
+- **Measured Live Cloud Run Gen2 Results (`C48 × 12`, `windsim_C48_s337219_d092.wsck`):**
+  - Target: `AVX3_ZEN4` (1T), `99.5 ms/st`, **`10.6 st/s` (`~1,591× RT` — ~1.8 sim-days/min)** at uncapped `Max` speed.
+  - Concurrent Admin + Viewer + Slab + Health stress test at `Max`: `0` errors (`0` `429`s), bit-identical step/day synchronization across Admin & Viewer clients, and `73 ms` RTT to switch back to `24× RT`.
+- **Shareable Read-Only Live Viewer Link:** Use the URL `#fragment` (never query strings) so the viewer token stays out of HTTP requests and server/proxy logs:
+  ```text
+  https://marcuscarausius.github.io/windsim/weather.html#server=https://<CLOUD_RUN_URL>&token=<WINDSIM_VIEWER_TOKEN>
+  ```
+  The HUD detects `role: "viewer"` from `/api/status`, opens directly in **`Live Viewer (RO)`** mode, hides admin speed/pause controls, and the server enforces **`403 Forbidden`** on `POST /api/control`, `POST /api/checkpoint`, and `GET /api/checkpoint`.
+- **Direct PowerShell `.wsck` Warm-Start Upload:**
+  ```powershell
+  Invoke-WebRequest -Method POST `
+    -Uri "https://<CLOUD_RUN_URL>/api/checkpoint" `
+    -Headers @{ Authorization = "Bearer <WINDSIM_TOKEN>" } `
+    -ContentType "application/octet-stream" `
+    -InFile "C:\path\to\world.wsck" -UseBasicParsing
+  ```
+- **Teardown After Short-Term Testing (Stops Compute Billing Immediately):**
+  ```powershell
+  gcloud.cmd run services delete windsim-weather --region=us-central1 --configuration=windsim --project=windsim-518313 --quiet
+  ```
+  *(The ~80 MB image in Artifact Registry stays inside the 0.5 GB free tier at \$0/mo, so future tests redeploy in ~15 seconds without rebuilding.)*
 
 ### Option B — Direct Native Linux Build on a GCE VM (`scripts/build-linux-server.sh`)
 
@@ -133,17 +194,26 @@ bash scripts/build-linux-server.sh
 ./native/build/linux_release/windsim_weather_server \
   --host 127.0.0.1 --port 8787 --threads 4 --speed 24 \
   --checkpoint /var/lib/windsim/world.wsck --autosave /var/lib/windsim/world.wsck \
-  --token "<STRONG_RANDOM_TOKEN>" --cors "https://marcuscarausius.github.io"
+  --token "<STRONG_ADMIN_TOKEN>" --viewer-token "<STRONG_VIEWER_TOKEN>" \
+  --cors "https://apparentwind.games,https://marcuscarausius.github.io"
 ```
 
-### GCP Production Checklist (Next Session)
-1. **VM Choice:** A single `e2-medium` (2 vCPU, 4 GB RAM, ~\$25/mo) easily runs `C64 × 12` at `24× RT` using `< 2%` CPU and `~60 MB` total RSS; `c3d-standard-4` (4 vCPU Zen 4 AVX-512) handles `100+` concurrent Realms.
-2. **HTTPS Termination (Required for GitHub Pages Client):** Because `https://marcuscarausius.github.io/windsim/weather.html` is served over HTTPS, browsers block plain `http://<gcp-ip>:8787` requests (Mixed Content). Put **Caddy** (automatic Let's Encrypt TLS in 4 lines of `Caddyfile`) or a GCP HTTPS Load Balancer in front of `127.0.0.1:8787`:
-   ```caddyfile
-   weather.yourdomain.com {
-       reverse_proxy 127.0.0.1:8787
-   }
-   ```
-3. **Firewall & Auth:** Open only `443/tcp` (and `80/tcp` for ACME HTTP-01) in the GCP VPC firewall; keep `8787` bound to `127.0.0.1`; always set `WINDSIM_TOKEN` and lock `WINDSIM_CORS`.
-4. **Systemd / Persistent Disk:** Mount a persistent disk at `/var/lib/windsim` with `--checkpoint /var/lib/windsim/world.wsck --autosave /var/lib/windsim/world.wsck` so VM reboots resume bit-identically in `~21 ms`.
-5. **Warm-Start Upload:** Open `weather.html` locally on your RTX 3080, spin up 20–30 days in ~30 seconds, paste `https://weather.yourdomain.com` + your token into **`Checkpoint & Native Server`**, click **`Push Local → Srv`**, and then **`Connect`** to verify live cloud simulation!
+### GCP Hosting Cost Comparison & `apparentwind.games` Production Roadmap
+
+We purchased **`apparentwind.games`** via **Google Cloud Domains** (hosted on **Google Cloud DNS**, ~\$0.20/mo) in project `windsim-518313` to keep the entire production multiplayer stack **100% Google-owned** (no third-party reverse proxies or external wildcard DNS):
+
+| Hosting Option (`us-central1`, 24/7 Always-On) | Compute | 100%-Google HTTPS | Est. Cost / Day | Est. Cost / Month | Role |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Cloud Run Gen2** (2 vCPU, 1 GiB, `--no-cpu-throttling`) | ~\$98/mo | Included (`*.run.app`) | ~\$3.28 | ~\$98 | Short-term tests (pay per hour, delete after test) |
+| **Cloud Run Gen2** (1 vCPU, 512 MiB, `--no-cpu-throttling`) | ~\$49/mo | Included (`*.run.app`) | ~\$1.64 | ~\$49 | Lower-cost short/medium Cloud Run test |
+| **GCE `e2-small`** (2 vCPU shared, 2 GiB) + **GCP HTTPS LB** | ~\$12/mo | ~\$18/mo (Google-managed SSL) | ~\$1.00 | ~\$30 | Cheapest 24/7 live weather server w/ persistent SSD |
+| **GCE `e2-medium`** (2 vCPU shared, 4 GiB) + **GCP HTTPS LB** | ~\$25/mo | ~\$18/mo (Google-managed SSL) | ~\$1.42 | ~\$43 | Recommended 24/7 weather + early multiplayer hosts |
+| **GCE `c3d-standard-4`** (4 vCPU Zen 4 AVX-512) + **GCP HTTPS LB** | ~\$130/mo | ~\$18/mo (Google-managed SSL) | ~\$4.90 | ~\$148 | Multi-Realm production (100+ worlds + sailboat sims) |
+
+*(Note on viewer egress: first 1 GiB/mo North America egress is free, then ~\$0.12/GiB; an active open browser tab streaming `384 KB` slabs at ~1.5 Hz pulls ~2 GiB/hr.)*
+
+#### Production Checklist for `apparentwind.games`
+1. **100% Google-Managed HTTPS Frontend:** Attach a single **Google Cloud External Application Load Balancer** (~\$18/mo) with a **Google-managed SSL certificate** covering `apparentwind.games` (web client), `weather.apparentwind.games` (weather server), and future `play.apparentwind.games` (multiplayer sailboat servers) via Cloud DNS `A` records.
+2. **Persistent Disk & Systemd:** Mount a persistent SSD at `/var/lib/windsim` with `--checkpoint /var/lib/windsim/world.wsck --autosave /var/lib/windsim/world.wsck` so VM reboots resume bit-identically in `~21 ms`.
+3. **Firewall & Auth Hygiene:** Keep `windsim_weather_server` private behind the Load Balancer / VPC firewall, store `WINDSIM_TOKEN` and `WINDSIM_VIEWER_TOKEN` in **Google Cloud Secret Manager** (never in GitHub), and lock `WINDSIM_CORS` to `https://apparentwind.games,https://marcuscarausius.github.io`.
+4. **Warm-Start Workflow:** Spin up 20–90 simulated days locally on desktop WebGPU in seconds, push via **`Push Local → Srv`** (or PowerShell `POST /api/checkpoint`) using `WINDSIM_TOKEN`, and share read-only `weather.apparentwind.games` access using `WINDSIM_VIEWER_TOKEN` (or `--public-read` for open public demos).
