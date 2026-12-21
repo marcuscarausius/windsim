@@ -242,8 +242,8 @@ export class NwpCpuSolver {
   public readonly diag2d: Float32Array;
 
   /** Previous-hour surface pressure snapshot for barometer tendency (Pa/hr) */
-  private readonly prevPs: Float32Array;
-  private prevPsTimeSec = 0;
+  public readonly prevPs: Float32Array;
+  public prevPsTimeSec = 0;
   /** Scratch for ocean-only horizontal heat diffusion */
   private readonly oceanTempScratch: Float32Array;
   /** Prognostic ocean mixed-layer depth (m), deepened smoothly by gale winds & storm convection */

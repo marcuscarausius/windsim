@@ -29,9 +29,25 @@ import {
   PlanetParams,
   computeScaledOceanDepth,
 } from './planetConfig';
+import { RemoteControlCommand, RemoteServerStatus } from './remoteWeatherClient';
 
 export type WeatherAppMode = 'builder' | 'simulation';
+export type SetupSourceTab = 'new' | 'checkpoint' | 'server';
 export type WeatherBackend = 'gpu' | 'wasm' | 'cpu';
+
+export interface CheckpointPreviewInfo {
+  filename: string;
+  byteLength: number;
+  gridN: number;
+  seed: number;
+  simTimeSec: number;
+  stepCount: number;
+  oceanFraction: number;
+  axialTiltDeg: number;
+  yearDays: number;
+  diurnalCycle: boolean;
+  enablePhysics: boolean;
+}
 
 export interface ZonalProfileData {
   latDegs: Float32Array;
@@ -96,6 +112,16 @@ export interface WeatherHudCallbacks {
   onBackendChange: (backend: WeatherBackend) => void;
   onRunParityCheck: () => Promise<string>;
   onRunGpuProfile: () => Promise<string>;
+  onExportCheckpoint: () => Promise<string>;
+  onImportCheckpoint: (bytes: Uint8Array, filename: string) => Promise<string>;
+  onPreviewCheckpoint: (bytes: Uint8Array, filename: string) => CheckpointPreviewInfo;
+  onClearCheckpointPreview: () => void;
+  onResumeCheckpoint: (bytes: Uint8Array, backend: WeatherBackend) => Promise<string>;
+  onProbeServer: (url: string, token: string) => Promise<{ status: RemoteServerStatus; latencyMs: number }>;
+  onServerConnectToggle: (url: string, token: string) => Promise<boolean>;
+  onServerPushLocal: (url: string, token: string) => Promise<string>;
+  onServerPullToLocal: (url: string, token: string) => Promise<string>;
+  onServerControl: (cmd: RemoteControlCommand) => Promise<void>;
 }
 
 interface VizModeDef {
@@ -168,6 +194,9 @@ export class WeatherHudController {
   private resolution: GridResolution;
   private speedHrsPerSec: number;
   private mode: WeatherAppMode = 'builder';
+  private setupTab: SetupSourceTab = 'new';
+  private stagedCheckpointBytes: Uint8Array | null = null;
+  private stagedCheckpointInfo: CheckpointPreviewInfo | null = null;
   private activeBackend: WeatherBackend = 'gpu';
   private activeBackendLabel = 'GPU (WGSL)';
   private activePresetId: string | null = 'ocean95';
@@ -241,6 +270,44 @@ export class WeatherHudController {
   private simDiurnalCheck!: HTMLInputElement;
   private parityOutEl!: HTMLElement;
   private profileBtn!: HTMLButtonElement;
+  private ckptFileInput!: HTMLInputElement;
+  private ckptStatusEl!: HTMLElement;
+  private exportCkptBtn!: HTMLButtonElement;
+  private importCkptBtn!: HTMLButtonElement;
+  // 3-tab Setup workbench refs
+  private setupTabBtns: { id: SetupSourceTab; el: HTMLButtonElement }[] = [];
+  private setupLeftNewEl!: HTMLElement;
+  private setupLeftCkptEl!: HTMLElement;
+  private setupLeftServerEl!: HTMLElement;
+  private setupRightGeoEl!: HTMLElement;
+  private setupRightClimateEl!: HTMLElement;
+  private setupRightCkptEl!: HTMLElement;
+  private setupRightServerEl!: HTMLElement;
+  private setupRightProbeEl!: HTMLElement;
+  private ckptDropzoneEl!: HTMLElement;
+  private setupCkptFileInput!: HTMLInputElement;
+  private setupCkptBackendBtns: { id: WeatherBackend; el: HTMLButtonElement }[] = [];
+  private setupResumeCkptBtn!: HTMLButtonElement;
+  private setupCkptStatusEl!: HTMLElement;
+  private setupCkptSummaryEl!: HTMLElement;
+  private setupServerUrlInput!: HTMLInputElement;
+  private setupServerTokenInput!: HTMLInputElement;
+  private setupProbeServerBtn!: HTMLButtonElement;
+  private setupConnectServerBtn!: HTMLButtonElement;
+  private setupServerStatusEl!: HTMLElement;
+  private setupServerPreviewEl!: HTMLElement;
+  // Simulation-mode server monitor refs
+  private serverUrlInput!: HTMLInputElement;
+  private serverTokenInput!: HTMLInputElement;
+  private serverConnectBtn!: HTMLButtonElement;
+  private serverPushBtn!: HTMLButtonElement;
+  private serverPullBtn!: HTMLButtonElement;
+  private serverControlsRowEl!: HTMLElement;
+  private serverPauseBtn!: HTMLButtonElement;
+  private serverStepBtn!: HTMLButtonElement;
+  private serverSpeedBtns: { rt: number; el: HTMLButtonElement }[] = [];
+  private serverConnected = false;
+  private serverPaused = false;
 
   private vizButtons: HTMLButtonElement[] = [];
   private legendEl!: HTMLElement;
@@ -522,16 +589,181 @@ export class WeatherHudController {
     ctx.fillText('90N', W - padR - 18, H - 4);
   }
 
+  public syncFromLoadedWorld(
+    params: PlanetParams,
+    res: GridResolution,
+    previewSummary: LandmassPreviewSummary,
+  ): void {
+    this.resolution = res;
+    this.syncPlanetParams(params);
+    this.refreshResolutionButtons();
+    this.updatePreviewSummary(previewSummary);
+  }
+
+  public setCheckpointStatus(msg: string): void {
+    if (this.ckptStatusEl) {
+      this.ckptStatusEl.textContent = msg;
+    }
+  }
+
+  public setRemoteServerState(
+    connected: boolean,
+    infoText: string,
+    serverPaused = false,
+    serverSpeedRt?: number,
+  ): void {
+    this.serverConnected = connected;
+    this.serverPaused = serverPaused;
+    if (this.serverConnectBtn) {
+      this.serverConnectBtn.textContent = connected ? 'Disconnect' : 'Connect';
+      this.serverConnectBtn.classList.toggle('active', connected);
+    }
+    if (this.serverControlsRowEl) {
+      this.serverControlsRowEl.style.display = connected ? 'flex' : 'none';
+    }
+    if (this.serverPauseBtn) {
+      this.serverPauseBtn.textContent = serverPaused ? 'Srv Resume' : 'Srv Pause';
+    }
+    if (serverSpeedRt !== undefined) {
+      for (const item of this.serverSpeedBtns) {
+        item.el.classList.toggle('active', Math.abs(item.rt - serverSpeedRt) < 0.01);
+      }
+    }
+    if (connected) {
+      this.topModePillEl.textContent = 'Server Monitor';
+      this.topModePillEl.className = 'mode-pill simulation';
+    } else if (this.mode === 'simulation') {
+      this.topModePillEl.textContent = 'Simulation';
+      this.topModePillEl.className = 'mode-pill simulation';
+    }
+    if (infoText && this.ckptStatusEl) {
+      this.ckptStatusEl.textContent = infoText;
+    }
+  }
+
+  private applySetupTabView(triggerCallbacks: boolean): void {
+    const t = this.setupTab;
+    for (const item of this.setupTabBtns) {
+      item.el.classList.toggle('active', item.id === t);
+    }
+    this.setupLeftNewEl.style.display = t === 'new' ? 'flex' : 'none';
+    this.setupLeftCkptEl.style.display = t === 'checkpoint' ? 'flex' : 'none';
+    this.setupLeftServerEl.style.display = t === 'server' ? 'flex' : 'none';
+
+    this.setupRightGeoEl.style.display = t === 'server' ? 'none' : 'block';
+    this.setupRightClimateEl.style.display = t === 'new' ? 'block' : 'none';
+    this.setupRightCkptEl.style.display = t === 'checkpoint' ? 'block' : 'none';
+    this.setupRightServerEl.style.display = t === 'server' ? 'block' : 'none';
+    this.setupRightProbeEl.style.display = t === 'server' ? 'none' : 'block';
+
+    if (this.mode === 'builder') {
+      this.updateSetupTopBar();
+    }
+
+    if (triggerCallbacks && t === 'new' && this.stagedCheckpointBytes !== null) {
+      this.cb.onClearCheckpointPreview();
+    }
+  }
+
+  private updateSetupTopBar(): void {
+    this.topModePillEl.className = 'mode-pill builder';
+    this.topSwitchBtn.className = 'cta-launch';
+    if (this.setupTab === 'new') {
+      this.topModePillEl.textContent = 'New World';
+      this.topSwitchBtn.textContent = 'Launch Simulation ▶';
+      this.topSwitchBtn.disabled = false;
+      this.hintBarEl.textContent =
+        'New World Setup · Left-drag: Rotate Globe · Scroll: Zoom · Click Globe: Inspect Elevation · Adjust landmasses then Launch Simulation';
+    } else if (this.setupTab === 'checkpoint') {
+      this.topModePillEl.textContent = 'Load .wsck';
+      this.topSwitchBtn.textContent = 'Resume Simulation ▶';
+      this.topSwitchBtn.disabled = this.stagedCheckpointBytes === null;
+      this.hintBarEl.textContent =
+        'Load Checkpoint · Drop or browse a lossless .wsck file to inspect its terrain & metadata, then Resume Simulation';
+    } else {
+      this.topModePillEl.textContent = 'Connect Server';
+      this.topSwitchBtn.textContent = 'Connect & Monitor ▶';
+      this.topSwitchBtn.disabled = false;
+      this.hintBarEl.textContent =
+        'Native Server · Enter your windsim_weather_server URL (localhost or GCP HTTPS) to stream live Owner God-View weather';
+    }
+  }
+
+  private renderCheckpointPreviewCard(info: CheckpointPreviewInfo | null): void {
+    if (!this.setupCkptSummaryEl) return;
+    if (!info) {
+      this.setupCkptSummaryEl.innerHTML =
+        '<div class="probe-hint">Select or drop a <code>.wsck</code> checkpoint on the left to validate its CRC32 checksum, inspect parameters, and preview its exact terrain on the 3D globe.</div>';
+      this.setupResumeCkptBtn.disabled = true;
+      if (this.mode === 'builder' && this.setupTab === 'checkpoint') {
+        this.topSwitchBtn.disabled = true;
+      }
+      return;
+    }
+    const mb = (info.byteLength / (1024 * 1024)).toFixed(2);
+    const simDay = (info.simTimeSec / 86400).toFixed(2);
+    const hr = ((info.simTimeSec % 86400) / 3600).toFixed(1);
+    const oceanPct = (info.oceanFraction * 100).toFixed(0);
+    this.setupCkptSummaryEl.innerHTML = `
+      <div class="stat-grid">
+        <div class="stat"><span>Resolution &amp; Seed</span><strong>C${info.gridN}×12 · #${info.seed}</strong></div>
+        <div class="stat"><span>Integrity</span><strong class="good">CRC32 OK · ${mb} MB</strong></div>
+        <div class="stat"><span>Sim Clock</span><strong>Day ${simDay} (${hr}h)</strong></div>
+        <div class="stat"><span>Dynamics Steps</span><strong>${info.stepCount.toLocaleString()}</strong></div>
+        <div class="stat"><span>Ocean / Tilt</span><strong>${oceanPct}% · ${info.axialTiltDeg.toFixed(1)}°</strong></div>
+        <div class="stat"><span>Year / Diurnal</span><strong>${info.yearDays}d · ${info.diurnalCycle ? '24h' : 'Mean'}</strong></div>
+      </div>
+    `;
+    this.setupResumeCkptBtn.disabled = false;
+    if (this.mode === 'builder' && this.setupTab === 'checkpoint') {
+      this.topSwitchBtn.disabled = false;
+    }
+  }
+
+  private renderServerPreviewCard(status: RemoteServerStatus | null, latencyMs = 0): void {
+    if (!this.setupServerPreviewEl) return;
+    if (!status) {
+      this.setupServerPreviewEl.innerHTML = `
+        <div class="probe-hint">
+          Connect directly to a running <strong>Native C++17 + Highway</strong> server (<code>windsim_weather_server</code>) without starting a local browser simulation.<br/><br/>
+          • Streams compact <strong>384 KB</strong> <code>WSOS</code> Owner God-View slabs straight into the 3D WebGPU globe<br/>
+          • Live remote <strong>Pause / Step / Speed</strong> controls<br/>
+          • Pull a lossless <code>.wsck</code> snapshot back to local WGSL anytime
+        </div>
+      `;
+      return;
+    }
+    const srv = status.server;
+    const w = status.world;
+    const simDay = (w.simTimeSec / 86400).toFixed(2);
+    const spdStr = srv.paused
+      ? 'PAUSED'
+      : srv.targetSpeedRt <= 0
+        ? `MAX (${srv.effectiveRt.toFixed(0)}×)`
+        : `${srv.targetSpeedRt.toFixed(0)}× RT`;
+    this.setupServerPreviewEl.innerHTML = `
+      <div class="stat-grid">
+        <div class="stat"><span>Server Engine</span><strong class="good">${srv.target} (${srv.threads}T)</strong></div>
+        <div class="stat"><span>Probe RTT</span><strong>${latencyMs.toFixed(0)} ms</strong></div>
+        <div class="stat"><span>World &amp; Seed</span><strong>C${w.gridN}×12 · #${w.params.seed}</strong></div>
+        <div class="stat"><span>Sim Clock</span><strong>Day ${simDay} · #${w.stepCount}</strong></div>
+        <div class="stat"><span>Pace / Step</span><strong>${spdStr} · ${srv.msPerStep.toFixed(1)}ms</strong></div>
+        <div class="stat"><span>World RAM</span><strong>${srv.persistentRamMb.toFixed(1)} MB</strong></div>
+      </div>
+    `;
+  }
+
   public setAtmosphereActive(active: boolean, paused = false): void {
     this.mode = active ? 'simulation' : 'builder';
     this.builderViewEl.style.display = active ? 'none' : 'block';
     this.simViewEl.style.display = active ? 'block' : 'none';
 
     if (active) {
-      this.topModePillEl.textContent = 'Simulation';
+      this.topModePillEl.textContent = this.serverConnected ? 'Server Monitor' : 'Simulation';
       this.topModePillEl.className = 'mode-pill simulation';
-      this.topSwitchBtn.textContent = '◀ Planet Builder';
+      this.topSwitchBtn.textContent = '◀ World Setup';
       this.topSwitchBtn.className = 'cta-return';
+      this.topSwitchBtn.disabled = false;
       this.hintBarEl.textContent =
         'Simulation Mode · Left-drag: Rotate Globe · Scroll: Zoom · Click Globe: Live Weather Station Probe';
       this.pauseBtn.textContent = paused ? 'Resume' : 'Pause';
@@ -539,12 +771,7 @@ export class WeatherHudController {
       this.updateStreamlineSliderState();
       this.updateSimPlanetBadge();
     } else {
-      this.topModePillEl.textContent = 'Planet Builder';
-      this.topModePillEl.className = 'mode-pill builder';
-      this.topSwitchBtn.textContent = 'Launch Simulation ▶';
-      this.topSwitchBtn.className = 'cta-launch';
-      this.hintBarEl.textContent =
-        'Planet Builder · Left-drag: Rotate Globe · Scroll: Zoom · Click Globe: Inspect Elevation · Adjust landmasses then Launch Simulation';
+      this.updateSetupTopBar();
       this.setJumpStatus('');
       this.clearZonalChart();
     }
@@ -661,6 +888,12 @@ export class WeatherHudController {
       this.simBackendLblEl.textContent = shortLabel;
     }
     for (const item of this.simBackendButtons) {
+      item.el.classList.toggle('active', item.id === backend);
+      if (item.id === 'wasm' && backend === 'wasm') {
+        item.el.textContent = shortLabel;
+      }
+    }
+    for (const item of this.setupCkptBackendBtns) {
       item.el.classList.toggle('active', item.id === backend);
       if (item.id === 'wasm' && backend === 'wasm') {
         item.el.textContent = shortLabel;
@@ -1093,6 +1326,48 @@ export class WeatherHudController {
           border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 6px; padding: 3px 6px; font-size: 12px;
           user-select: text;
         }
+        .srv-input {
+          width: 100%; box-sizing: border-box;
+          background: rgba(15, 23, 42, 0.9); color: #f8fafc;
+          border: 1px solid rgba(148, 163, 184, 0.32); border-radius: 6px;
+          padding: 4px 7px; font-size: 11px;
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+          user-select: text; margin-bottom: 5px;
+        }
+        .srv-input:focus { outline: none; border-color: #38bdf8; }
+        .ckpt-status {
+          font-size: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+          color: #93c5fd; margin-top: 6px; white-space: pre-wrap; line-height: 1.35;
+          user-select: text;
+        }
+        .setup-tabs {
+          display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px;
+          padding: 4px;
+        }
+        .setup-tab-btn {
+          padding: 6px 4px; font-size: 11px; font-weight: 600;
+          text-align: center; border-radius: 7px;
+          background: rgba(15, 23, 42, 0.55); color: #94a3b8;
+          border: 1px solid rgba(148, 163, 184, 0.18);
+        }
+        .setup-tab-btn:hover { color: #e2e8f0; border-color: rgba(148, 163, 184, 0.45); }
+        .setup-tab-btn.active {
+          background: rgba(14, 116, 144, 0.82); color: #f8fafc;
+          border-color: #38bdf8; box-shadow: 0 0 12px rgba(56, 189, 248, 0.22);
+        }
+        .setup-pane { display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+        .dropzone {
+          border: 1.5px dashed rgba(56, 189, 248, 0.45);
+          background: rgba(15, 23, 42, 0.65);
+          border-radius: 9px; padding: 14px 10px; text-align: center;
+          cursor: pointer; transition: border-color 0.14s, background 0.14s;
+          margin-bottom: 8px;
+        }
+        .dropzone:hover, .dropzone.dragover {
+          border-color: #7dd3fc; background: rgba(14, 116, 144, 0.25);
+        }
+        .dropzone-title { font-size: 12px; font-weight: 600; color: #f1f5f9; margin-bottom: 3px; }
+        .dropzone-sub { font-size: 10.5px; color: #94a3b8; line-height: 1.32; }
         .divider {
           border-top: 1px solid rgba(148, 163, 184, 0.16);
           margin: 7px 0 6px 0; padding-top: 6px;
@@ -1161,77 +1436,142 @@ export class WeatherHudController {
       </div>
 
       <!-- =============================================================== -->
-      <!-- MODE 1: PLANET BUILDER WORKBENCH                                -->
+      <!-- MODE 1: WORLD SETUP (3 MUTUALLY EXCLUSIVE TABS)                 -->
       <!-- =============================================================== -->
       <div id="view-builder">
         <div class="hud-col hud-left">
-          <div class="card">
-            <div class="card-hdr">
-              <h2>World Presets &amp; Seed</h2>
-              <span class="badge-sub">Live 3D Preview</span>
+          <div class="card setup-tabs">
+            <button id="tab-setup-new" class="setup-tab-btn active">New World</button>
+            <button id="tab-setup-ckpt" class="setup-tab-btn">Load .wsck</button>
+            <button id="tab-setup-server" class="setup-tab-btn">Connect Server</button>
+          </div>
+
+          <!-- TAB 1: NEW PROCEDURAL WORLD -->
+          <div id="setup-left-new" class="setup-pane">
+            <div class="card">
+              <div class="card-hdr">
+                <h2>World Presets &amp; Seed</h2>
+                <span class="badge-sub">Live 3D Preview</span>
+              </div>
+              <div id="preset-grid" class="preset-grid"></div>
+              <div id="preset-hint" class="preset-hint"></div>
+              <div class="btn-row" style="align-items:center; margin-bottom:7px">
+                <label style="font-size:11px; color:#cbd5e1">Seed:</label>
+                <input id="inp-seed" type="number" min="1" value="${this.params.seed}" />
+                <button id="btn-shuffle-seed" title="Pick a new random seed without changing other sliders">Shuffle</button>
+              </div>
+              <div class="ctrl">
+                <div class="ctrl-lbl"><span>Ocean Coverage</span><strong id="val-ocean">95%</strong></div>
+                <input id="sld-ocean" type="range" min="0" max="100" step="1" value="95" />
+              </div>
             </div>
-            <div id="preset-grid" class="preset-grid"></div>
-            <div id="preset-hint" class="preset-hint"></div>
-            <div class="btn-row" style="align-items:center; margin-bottom:7px">
-              <label style="font-size:11px; color:#cbd5e1">Seed:</label>
-              <input id="inp-seed" type="number" min="1" value="${this.params.seed}" />
-              <button id="btn-shuffle-seed" title="Pick a new random seed without changing other sliders">Shuffle</button>
+
+            <div class="card">
+              <h2>Tectonics &amp; Continents</h2>
+              <div class="ctrl">
+                <div class="ctrl-lbl"><span>Tectonic Plates</span><strong id="val-plates">12</strong></div>
+                <input id="sld-plates" type="range" min="6" max="20" step="1" value="12" />
+              </div>
+              <div class="ctrl">
+                <div class="ctrl-lbl"><span>Continent Nuclei</span><strong id="val-continents">5</strong></div>
+                <input id="sld-continents" type="range" min="1" max="10" step="1" value="5" />
+              </div>
+              <div class="ctrl">
+                <div class="ctrl-lbl"><span>Global Spread (Uniformity)</span><strong id="val-spread">78%</strong></div>
+                <input id="sld-spread" type="range" min="0" max="100" step="1" value="78" />
+              </div>
+              <div class="ctrl">
+                <div class="ctrl-lbl"><span>Coastline Roughness</span><strong id="val-rough">60%</strong></div>
+                <input id="sld-rough" type="range" min="0" max="100" step="1" value="60" />
+              </div>
+              <div class="ctrl">
+                <div class="ctrl-lbl"><span>Peak Mountain Height</span><strong id="val-mountain">3,600 m</strong></div>
+                <input id="sld-mountain" type="range" min="1000" max="5500" step="100" value="3600" />
+              </div>
             </div>
-            <div class="ctrl">
-              <div class="ctrl-lbl"><span>Ocean Coverage</span><strong id="val-ocean">95%</strong></div>
-              <input id="sld-ocean" type="range" min="0" max="100" step="1" value="95" />
+
+            <div class="card">
+              <h2>Ocean Islands &amp; Archipelagos</h2>
+              <div class="ctrl">
+                <div class="ctrl-lbl"><span>Ocean Island Density</span><strong id="val-isl-density">60%</strong></div>
+                <input id="sld-isl-density" type="range" min="0" max="100" step="1" value="60" />
+              </div>
+              <div class="ctrl">
+                <div class="ctrl-lbl"><span>Volcanic Island Arcs</span><strong id="val-isl-arc">55%</strong></div>
+                <input id="sld-isl-arc" type="range" min="0" max="100" step="1" value="55" />
+              </div>
+              <div class="ctrl">
+                <div class="ctrl-lbl"><span>Island Scale</span><strong id="val-isl-scale">1.00×</strong></div>
+                <input id="sld-isl-scale" type="range" min="0.60" max="1.80" step="0.05" value="1.00" />
+              </div>
             </div>
           </div>
 
-          <div class="card">
-            <h2>Tectonics &amp; Continents</h2>
-            <div class="ctrl">
-              <div class="ctrl-lbl"><span>Tectonic Plates</span><strong id="val-plates">12</strong></div>
-              <input id="sld-plates" type="range" min="6" max="20" step="1" value="12" />
-            </div>
-            <div class="ctrl">
-              <div class="ctrl-lbl"><span>Continent Nuclei</span><strong id="val-continents">5</strong></div>
-              <input id="sld-continents" type="range" min="1" max="10" step="1" value="5" />
-            </div>
-            <div class="ctrl">
-              <div class="ctrl-lbl"><span>Global Spread (Uniformity)</span><strong id="val-spread">78%</strong></div>
-              <input id="sld-spread" type="range" min="0" max="100" step="1" value="78" />
-            </div>
-            <div class="ctrl">
-              <div class="ctrl-lbl"><span>Coastline Roughness</span><strong id="val-rough">60%</strong></div>
-              <input id="sld-rough" type="range" min="0" max="100" step="1" value="60" />
-            </div>
-            <div class="ctrl">
-              <div class="ctrl-lbl"><span>Peak Mountain Height</span><strong id="val-mountain">3,600 m</strong></div>
-              <input id="sld-mountain" type="range" min="1000" max="5500" step="100" value="3600" />
+          <!-- TAB 2: LOAD .WSCK CHECKPOINT -->
+          <div id="setup-left-ckpt" class="setup-pane" style="display:none">
+            <div class="card">
+              <div class="card-hdr">
+                <h2>Load Saved World (.wsck)</h2>
+                <span class="badge-sub">Lossless float32</span>
+              </div>
+              <input id="inp-setup-ckpt-file" type="file" accept=".wsck,.bin" style="display:none" />
+              <div id="ckpt-dropzone" class="dropzone">
+                <div class="dropzone-title">Drop .wsck file here or click to browse</div>
+                <div class="dropzone-sub">Restores exact planet geography, seed, climate config, clock, and 12-level atmosphere (CRC32 verified).</div>
+              </div>
+              <div class="ctrl">
+                <div class="ctrl-lbl"><span>Resume Backend</span></div>
+                <div id="setup-ckpt-backend-btns" class="btn-row"></div>
+              </div>
+              <div class="btn-row" style="margin-top:8px">
+                <button id="btn-setup-resume-ckpt" class="primary" disabled style="flex:1">Resume Simulation ▶</button>
+              </div>
+              <div id="setup-ckpt-status" class="ckpt-status"></div>
             </div>
           </div>
 
-          <div class="card">
-            <h2>Ocean Islands &amp; Archipelagos</h2>
-            <div class="ctrl">
-              <div class="ctrl-lbl"><span>Ocean Island Density</span><strong id="val-isl-density">60%</strong></div>
-              <input id="sld-isl-density" type="range" min="0" max="100" step="1" value="60" />
-            </div>
-            <div class="ctrl">
-              <div class="ctrl-lbl"><span>Volcanic Island Arcs</span><strong id="val-isl-arc">55%</strong></div>
-              <input id="sld-isl-arc" type="range" min="0" max="100" step="1" value="55" />
-            </div>
-            <div class="ctrl">
-              <div class="ctrl-lbl"><span>Island Scale</span><strong id="val-isl-scale">1.00×</strong></div>
-              <input id="sld-isl-scale" type="range" min="0.60" max="1.80" step="0.05" value="1.00" />
+          <!-- TAB 3: CONNECT TO NATIVE SERVER -->
+          <div id="setup-left-server" class="setup-pane" style="display:none">
+            <div class="card">
+              <div class="card-hdr">
+                <h2>Connect to Weather Server</h2>
+                <span class="badge-sub">Native AVX2 / AVX-512</span>
+              </div>
+              <div class="ctrl">
+                <div class="ctrl-lbl"><span>Server URL</span></div>
+                <input id="setup-server-url" class="srv-input" type="text" value="http://127.0.0.1:8787" placeholder="http://127.0.0.1:8787 or https://weather.example.com" />
+              </div>
+              <div class="ctrl">
+                <div class="ctrl-lbl"><span>Bearer Token (Optional)</span></div>
+                <input id="setup-server-token" class="srv-input" type="password" value="" placeholder="Authorization token (not stored)" />
+              </div>
+              <div class="btn-row" style="margin-top:6px">
+                <button id="btn-setup-probe">Probe Server</button>
+                <button id="btn-setup-connect" class="primary" style="flex:1">Connect &amp; Monitor ▶</button>
+              </div>
+              <div id="setup-server-status" class="ckpt-status"></div>
             </div>
           </div>
         </div>
 
         <div class="hud-col hud-right">
-          <div class="card">
+          <div id="setup-right-ckpt" class="card" style="display:none">
+            <h2>Checkpoint Inspector</h2>
+            <div id="setup-ckpt-summary"></div>
+          </div>
+
+          <div id="setup-right-server" class="card" style="display:none">
+            <h2>Remote Server Preview</h2>
+            <div id="setup-server-preview"></div>
+          </div>
+
+          <div id="setup-right-geo" class="card">
             <h2>Planet Geography Inspector</h2>
             <div id="builder-geo-grid" class="stat-grid"></div>
             <canvas id="lat-land-canvas" class="lat-canvas" width="316" height="74"></canvas>
           </div>
 
-          <div class="card">
+          <div id="setup-right-climate" class="card">
             <h2>Grid &amp; Climate Setup</h2>
             <div class="ctrl">
               <div class="ctrl-lbl"><span>Cubed-Sphere Grid</span><strong id="builder-res-lbl">C${this.resolution}</strong></div>
@@ -1261,7 +1601,7 @@ export class WeatherHudController {
             </div>
           </div>
 
-          <div class="card">
+          <div id="setup-right-probe" class="card">
             <div class="card-hdr">
               <h2>Surface Probe (Click Globe)</h2>
               <label class="chk"><input id="builder-chk-grid" type="checkbox" ${this.renderOpts.showGraticule ? 'checked' : ''} />Lat Grid</label>
@@ -1325,6 +1665,33 @@ export class WeatherHudController {
                 <input id="sim-chk-diurnal" type="checkbox" checked />
                 24-Hour Rotating Sun (Diurnal Cycle)
               </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>Checkpoint &amp; Native Server</h2>
+            <input id="inp-ckpt-file" type="file" accept=".wsck,.bin" style="display:none" />
+            <div class="btn-row" style="margin-bottom:7px">
+              <button id="btn-export-ckpt" title="Export lossless WSCK v1 float32 checkpoint (compatible across WGSL, WASM &amp; Linux AVX2 server)">Export .wsck</button>
+              <button id="btn-import-ckpt" title="Import a WSCK v1 checkpoint into the active backend">Import .wsck</button>
+            </div>
+            <div class="divider">
+              <input id="inp-server-url" class="srv-input" type="text" value="http://127.0.0.1:8787" placeholder="http://&lt;server-host&gt;:8787" />
+              <input id="inp-server-token" class="srv-input" type="password" value="" placeholder="Bearer token (optional)" />
+              <div class="btn-row" style="margin-bottom:5px">
+                <button id="btn-server-connect" title="Connect to live windsim_weather_server Owner God-View stream">Connect</button>
+                <button id="btn-server-push" title="Capture current local simulation state (.wsck) and warm-start the remote Native AVX2 server">Push Local → Srv</button>
+                <button id="btn-server-pull" title="Download remote server checkpoint (.wsck) and resume locally on WGSL/WASM">Pull Srv → Local</button>
+              </div>
+              <div id="srv-controls-row" class="btn-row" style="display:none; margin-top:4px">
+                <button id="btn-srv-pause">Srv Pause</button>
+                <button id="btn-srv-step" title="Advance server by 6 dynamics steps">+6 st</button>
+                <button class="srv-spd-btn" data-rt="1">1×</button>
+                <button class="srv-spd-btn" data-rt="24">24×</button>
+                <button class="srv-spd-btn" data-rt="120">120×</button>
+                <button class="srv-spd-btn" data-rt="0">Max</button>
+              </div>
+              <div id="ckpt-server-status" class="ckpt-status"></div>
             </div>
           </div>
 
@@ -1396,13 +1763,53 @@ export class WeatherHudController {
 
     this.topSwitchBtn.onclick = () => {
       if (this.mode === 'builder') {
-        const parsed = parseInt(this.seedInput.value, 10);
-        if (Number.isFinite(parsed) && parsed >= 1) this.params.seed = parsed;
-        this.cb.onBuildAtmosphere({ ...this.params }, this.resolution);
+        if (this.setupTab === 'new') {
+          const parsed = parseInt(this.seedInput.value, 10);
+          if (Number.isFinite(parsed) && parsed >= 1) this.params.seed = parsed;
+          this.cb.onBuildAtmosphere({ ...this.params }, this.resolution);
+        } else if (this.setupTab === 'checkpoint') {
+          this.setupResumeCkptBtn.click();
+        } else {
+          this.setupConnectServerBtn.click();
+        }
       } else {
         this.cb.onReturnToPreview();
       }
     };
+
+    // Bind 3-tab Setup workbench refs
+    this.setupLeftNewEl = this.root.querySelector('#setup-left-new')!;
+    this.setupLeftCkptEl = this.root.querySelector('#setup-left-ckpt')!;
+    this.setupLeftServerEl = this.root.querySelector('#setup-left-server')!;
+    this.setupRightGeoEl = this.root.querySelector('#setup-right-geo')!;
+    this.setupRightClimateEl = this.root.querySelector('#setup-right-climate')!;
+    this.setupRightCkptEl = this.root.querySelector('#setup-right-ckpt')!;
+    this.setupRightServerEl = this.root.querySelector('#setup-right-server')!;
+    this.setupRightProbeEl = this.root.querySelector('#setup-right-probe')!;
+    this.ckptDropzoneEl = this.root.querySelector('#ckpt-dropzone')!;
+    this.setupCkptFileInput = this.root.querySelector('#inp-setup-ckpt-file') as HTMLInputElement;
+    this.setupResumeCkptBtn = this.root.querySelector('#btn-setup-resume-ckpt') as HTMLButtonElement;
+    this.setupCkptStatusEl = this.root.querySelector('#setup-ckpt-status')!;
+    this.setupCkptSummaryEl = this.root.querySelector('#setup-ckpt-summary')!;
+    this.setupServerUrlInput = this.root.querySelector('#setup-server-url') as HTMLInputElement;
+    this.setupServerTokenInput = this.root.querySelector('#setup-server-token') as HTMLInputElement;
+    this.setupProbeServerBtn = this.root.querySelector('#btn-setup-probe') as HTMLButtonElement;
+    this.setupConnectServerBtn = this.root.querySelector('#btn-setup-connect') as HTMLButtonElement;
+    this.setupServerStatusEl = this.root.querySelector('#setup-server-status')!;
+    this.setupServerPreviewEl = this.root.querySelector('#setup-server-preview')!;
+
+    this.setupTabBtns = [
+      { id: 'new', el: this.root.querySelector('#tab-setup-new') as HTMLButtonElement },
+      { id: 'checkpoint', el: this.root.querySelector('#tab-setup-ckpt') as HTMLButtonElement },
+      { id: 'server', el: this.root.querySelector('#tab-setup-server') as HTMLButtonElement },
+    ];
+    for (const tb of this.setupTabBtns) {
+      tb.el.onclick = () => {
+        if (this.setupTab === tb.id) return;
+        this.setupTab = tb.id;
+        this.applySetupTabView(true);
+      };
+    }
 
     // Bind Planet Builder refs
     const presetGrid = this.root.querySelector('#preset-grid')!;
@@ -1471,6 +1878,24 @@ export class WeatherHudController {
     this.simDiurnalCheck = this.root.querySelector('#sim-chk-diurnal') as HTMLInputElement;
     this.parityOutEl = this.root.querySelector('#parity-out')!;
     this.profileBtn = this.root.querySelector('#btn-profile') as HTMLButtonElement;
+    this.ckptFileInput = this.root.querySelector('#inp-ckpt-file') as HTMLInputElement;
+    this.ckptStatusEl = this.root.querySelector('#ckpt-server-status')!;
+    this.exportCkptBtn = this.root.querySelector('#btn-export-ckpt') as HTMLButtonElement;
+    this.importCkptBtn = this.root.querySelector('#btn-import-ckpt') as HTMLButtonElement;
+    this.serverUrlInput = this.root.querySelector('#inp-server-url') as HTMLInputElement;
+    this.serverTokenInput = this.root.querySelector('#inp-server-token') as HTMLInputElement;
+    this.serverConnectBtn = this.root.querySelector('#btn-server-connect') as HTMLButtonElement;
+    this.serverPushBtn = this.root.querySelector('#btn-server-push') as HTMLButtonElement;
+    this.serverPullBtn = this.root.querySelector('#btn-server-pull') as HTMLButtonElement;
+    this.serverControlsRowEl = this.root.querySelector('#srv-controls-row')!;
+    this.serverPauseBtn = this.root.querySelector('#btn-srv-pause') as HTMLButtonElement;
+    this.serverStepBtn = this.root.querySelector('#btn-srv-step') as HTMLButtonElement;
+    this.serverSpeedBtns = [];
+    this.root.querySelectorAll('.srv-spd-btn').forEach((node) => {
+      const el = node as HTMLButtonElement;
+      const rt = parseFloat(el.dataset.rt ?? '24');
+      this.serverSpeedBtns.push({ rt, el });
+    });
     this.legendEl = this.root.querySelector('#viz-legend')!;
     this.windLevelBoxEl = this.root.querySelector('#wind-level-box')!;
     this.windLevelSlider = this.root.querySelector('#sld-wind-level') as HTMLInputElement;
@@ -1509,6 +1934,7 @@ export class WeatherHudController {
       { id: 'cpu', lbl: 'CPU Ref' },
     ];
     const simBackendWrap = this.root.querySelector('#sim-backend-btns')!;
+    const setupCkptBackendWrap = this.root.querySelector('#setup-ckpt-backend-btns')!;
     for (const bc of backendChoices) {
       const b = document.createElement('button');
       b.textContent = bc.lbl;
@@ -1519,7 +1945,138 @@ export class WeatherHudController {
       };
       this.simBackendButtons.push({ id: bc.id, el: b });
       simBackendWrap.appendChild(b);
+
+      const sb = document.createElement('button');
+      sb.textContent = bc.lbl;
+      if (bc.id === this.activeBackend) sb.classList.add('active');
+      sb.onclick = () => {
+        this.activeBackend = bc.id;
+        for (const item of this.setupCkptBackendBtns) {
+          item.el.classList.toggle('active', item.id === bc.id);
+        }
+        for (const item of this.simBackendButtons) {
+          item.el.classList.toggle('active', item.id === bc.id);
+        }
+      };
+      this.setupCkptBackendBtns.push({ id: bc.id, el: sb });
+      setupCkptBackendWrap.appendChild(sb);
     }
+
+    // Restore persisted server URL (never persist Bearer token) & sync Setup <-> Simulation inputs
+    try {
+      const savedUrl = localStorage.getItem('windsim_weather_server_url');
+      if (savedUrl && savedUrl.trim()) {
+        this.setupServerUrlInput.value = savedUrl;
+        this.serverUrlInput.value = savedUrl;
+      }
+    } catch {
+      // ignore storage restrictions
+    }
+    const syncUrl = (val: string, other: HTMLInputElement) => {
+      other.value = val;
+      try {
+        localStorage.setItem('windsim_weather_server_url', val.trim());
+      } catch {
+        // ignore
+      }
+    };
+    this.setupServerUrlInput.oninput = () => syncUrl(this.setupServerUrlInput.value, this.serverUrlInput);
+    this.serverUrlInput.oninput = () => syncUrl(this.serverUrlInput.value, this.setupServerUrlInput);
+    this.setupServerTokenInput.oninput = () => {
+      this.serverTokenInput.value = this.setupServerTokenInput.value;
+    };
+    this.serverTokenInput.oninput = () => {
+      this.setupServerTokenInput.value = this.serverTokenInput.value;
+    };
+
+    // Setup Tab 2: Load .wsck dropzone, file staging & resume
+    const stageCheckpointFile = async (file: File) => {
+      this.setupCkptStatusEl.textContent = `Validating ${file.name}...`;
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const info = this.cb.onPreviewCheckpoint(bytes, file.name);
+        this.stagedCheckpointBytes = bytes;
+        this.stagedCheckpointInfo = info;
+        this.renderCheckpointPreviewCard(info);
+        this.setupCkptStatusEl.textContent = `Ready: ${file.name} (C${info.gridN} · Day ${(info.simTimeSec / 86400).toFixed(2)} · Step ${info.stepCount})`;
+      } catch (err) {
+        this.stagedCheckpointBytes = null;
+        this.stagedCheckpointInfo = null;
+        this.renderCheckpointPreviewCard(null);
+        this.setupCkptStatusEl.textContent = `Invalid checkpoint: ${String(err)}`;
+      }
+    };
+    this.ckptDropzoneEl.onclick = () => {
+      this.setupCkptFileInput.value = '';
+      this.setupCkptFileInput.click();
+    };
+    this.setupCkptFileInput.onchange = () => {
+      const f = this.setupCkptFileInput.files?.[0];
+      if (f) void stageCheckpointFile(f);
+    };
+    this.ckptDropzoneEl.ondragover = (e) => {
+      e.preventDefault();
+      this.ckptDropzoneEl.classList.add('dragover');
+    };
+    this.ckptDropzoneEl.ondragleave = () => {
+      this.ckptDropzoneEl.classList.remove('dragover');
+    };
+    this.ckptDropzoneEl.ondrop = (e) => {
+      e.preventDefault();
+      this.ckptDropzoneEl.classList.remove('dragover');
+      const f = e.dataTransfer?.files?.[0];
+      if (f) void stageCheckpointFile(f);
+    };
+    this.setupResumeCkptBtn.onclick = async () => {
+      if (!this.stagedCheckpointBytes) return;
+      this.setupResumeCkptBtn.disabled = true;
+      this.setupCkptStatusEl.textContent = `Resuming checkpoint on ${this.activeBackend.toUpperCase()}...`;
+      try {
+        const msg = await this.cb.onResumeCheckpoint(this.stagedCheckpointBytes, this.activeBackend);
+        this.ckptStatusEl.textContent = msg;
+        this.setupCkptStatusEl.textContent = msg;
+      } catch (err) {
+        this.setupCkptStatusEl.textContent = `Resume failed: ${String(err)}`;
+        this.setupResumeCkptBtn.disabled = false;
+      }
+    };
+
+    // Setup Tab 3: Probe Server & direct Connect without starting local simulation
+    this.setupProbeServerBtn.onclick = async () => {
+      this.setupProbeServerBtn.disabled = true;
+      this.setupServerStatusEl.textContent = 'Probing server /api/status...';
+      try {
+        const { status, latencyMs } = await this.cb.onProbeServer(
+          this.setupServerUrlInput.value,
+          this.setupServerTokenInput.value,
+        );
+        this.renderServerPreviewCard(status, latencyMs);
+        this.setupServerStatusEl.textContent = `Online: ${status.server.target} (${status.server.threads}T) · C${status.world.gridN} · Day ${(status.world.simTimeSec / 86400).toFixed(2)} (${latencyMs.toFixed(0)} ms)`;
+      } catch (err) {
+        this.renderServerPreviewCard(null);
+        this.setupServerStatusEl.textContent = `Probe failed: ${String(err)}`;
+      } finally {
+        this.setupProbeServerBtn.disabled = false;
+      }
+    };
+    this.setupConnectServerBtn.onclick = async () => {
+      this.setupConnectServerBtn.disabled = true;
+      this.setupServerStatusEl.textContent = 'Connecting to server Owner God-View stream...';
+      try {
+        await this.cb.onServerConnectToggle(
+          this.setupServerUrlInput.value,
+          this.setupServerTokenInput.value,
+        );
+      } catch (err) {
+        this.setupServerStatusEl.textContent = `Connect failed: ${String(err)}`;
+      } finally {
+        this.setupConnectServerBtn.disabled = false;
+      }
+    };
+
+    this.renderCheckpointPreviewCard(this.stagedCheckpointInfo);
+    this.renderServerPreviewCard(null);
+    this.applySetupTabView(false);
 
     // Resolution buttons in Simulation Mode (rebuilds live atmosphere on new grid size)
     const simResWrap = this.root.querySelector('#sim-res-btns')!;
@@ -1693,6 +2250,100 @@ export class WeatherHudController {
         this.profileBtn.disabled = this.mode !== 'simulation';
       }
     };
+
+    // Checkpoint Export & Import (.wsck) inside Simulation Mode
+    this.importCkptBtn.onclick = () => {
+      this.ckptFileInput.value = '';
+      this.ckptFileInput.click();
+    };
+    this.ckptFileInput.onchange = async () => {
+      const file = this.ckptFileInput.files?.[0];
+      if (!file) return;
+      this.ckptStatusEl.textContent = `Importing ${file.name}...`;
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        this.ckptStatusEl.textContent = await this.cb.onImportCheckpoint(bytes, file.name);
+      } catch (err) {
+        this.ckptStatusEl.textContent = `Import failed: ${String(err)}`;
+      }
+    };
+    this.exportCkptBtn.onclick = async () => {
+      this.exportCkptBtn.disabled = true;
+      this.ckptStatusEl.textContent = 'Exporting lossless WSCK v1 checkpoint...';
+      try {
+        this.ckptStatusEl.textContent = await this.cb.onExportCheckpoint();
+      } catch (err) {
+        this.ckptStatusEl.textContent = `Export failed: ${String(err)}`;
+      } finally {
+        this.exportCkptBtn.disabled = false;
+      }
+    };
+
+    // Remote Authoritative Native Server Monitor & Control
+    this.serverConnectBtn.onclick = async () => {
+      this.serverConnectBtn.disabled = true;
+      try {
+        await this.cb.onServerConnectToggle(this.serverUrlInput.value, this.serverTokenInput.value);
+      } catch (err) {
+        this.ckptStatusEl.textContent = `Server error: ${String(err)}`;
+      } finally {
+        this.serverConnectBtn.disabled = false;
+      }
+    };
+    this.serverPushBtn.onclick = async () => {
+      this.serverPushBtn.disabled = true;
+      this.ckptStatusEl.textContent = 'Capturing local WSCK & pushing to server...';
+      try {
+        this.ckptStatusEl.textContent = await this.cb.onServerPushLocal(
+          this.serverUrlInput.value,
+          this.serverTokenInput.value,
+        );
+      } catch (err) {
+        this.ckptStatusEl.textContent = `Push failed: ${String(err)}`;
+      } finally {
+        this.serverPushBtn.disabled = false;
+      }
+    };
+    this.serverPullBtn.onclick = async () => {
+      this.serverPullBtn.disabled = true;
+      this.ckptStatusEl.textContent = 'Downloading server WSCK checkpoint...';
+      try {
+        this.ckptStatusEl.textContent = await this.cb.onServerPullToLocal(
+          this.serverUrlInput.value,
+          this.serverTokenInput.value,
+        );
+      } catch (err) {
+        this.ckptStatusEl.textContent = `Pull failed: ${String(err)}`;
+      } finally {
+        this.serverPullBtn.disabled = false;
+      }
+    };
+    this.serverPauseBtn.onclick = async () => {
+      if (!this.serverConnected) return;
+      try {
+        await this.cb.onServerControl({ paused: !this.serverPaused });
+      } catch (err) {
+        this.ckptStatusEl.textContent = `Control failed: ${String(err)}`;
+      }
+    };
+    this.serverStepBtn.onclick = async () => {
+      if (!this.serverConnected) return;
+      try {
+        await this.cb.onServerControl({ step: 6 });
+      } catch (err) {
+        this.ckptStatusEl.textContent = `Step failed: ${String(err)}`;
+      }
+    };
+    for (const item of this.serverSpeedBtns) {
+      item.el.onclick = async () => {
+        if (!this.serverConnected) return;
+        try {
+          await this.cb.onServerControl({ speedRt: item.rt });
+        } catch (err) {
+          this.ckptStatusEl.textContent = `Speed control failed: ${String(err)}`;
+        }
+      };
+    }
 
     // Visualization modes, Wind Altitude slider & layer toggles
     const vizWrap = this.root.querySelector('#viz-btns')!;

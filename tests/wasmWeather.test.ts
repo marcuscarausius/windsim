@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { CELL_GEOM_FLOATS, buildCubedSphereGrid } from '../src/weather/cubedSphere';
 import {
+  applyGeographyToGrid,
+  decodeOwnerGlobalSlabIntoRenderBuffers,
+  decodeWsckCheckpoint,
+  encodeWsckCheckpoint,
+  extractStaticGeography,
+} from '../src/weather/nwpCheckpoint';
+import {
   DIAG2D_FLOATS,
   NwpCpuSolver,
   STATE3D_FLOATS,
@@ -210,5 +217,107 @@ describe('WASM SIMD128 Global NWP Weather Engine (C++17 + Google Highway)', () =
 
     engA.destroy();
     engB.destroy();
+  }, 30000);
+
+  it('maintains byte-for-byte WSCK v1 & WSOS v1 cross-compatibility between TypeScript codec and C++ nwp_io', async () => {
+    const rt = await loadWasmWeatherRuntime({ forceSingleThread: true });
+    const params = createDefaultPlanetParams(2026);
+    params.oceanFraction = 0.72;
+    params.axialTiltDeg = 18.5;
+
+    // 1. C++ WASM -> WSCK bytes -> TS decode -> TS re-encode MUST match byte-for-byte (including CRC32!)
+    const engA = rt.createEngine();
+    engA.buildGrid(16, params, { enablePhysics: true, enableHyperdiff: true });
+    engA.generatePlanetSurface(params);
+    engA.initRealisticClimate();
+    expect(engA.stepMany(6)).toBe(true);
+
+    const cppBytes = engA.serializeCheckpoint();
+    const decoded = decodeWsckCheckpoint(cppBytes);
+    expect(decoded.gridN).toBe(16);
+    expect(decoded.stepCount).toBe(6);
+    expect(decoded.params.seed).toBe(2026);
+    expect(decoded.params.axialTiltDeg).toBeCloseTo(18.5, 6);
+
+    const tsReencoded = encodeWsckCheckpoint(decoded);
+    expect(tsReencoded.byteLength).toBe(cppBytes.byteLength);
+    let byteMismatches = 0;
+    for (let i = 0; i < cppBytes.byteLength; i++) {
+      if (tsReencoded[i] !== cppBytes[i]) byteMismatches++;
+    }
+    expect(byteMismatches).toBe(0);
+
+    // 2. Corrupted payload byte MUST fail CRC32 check in TS decoder
+    const corrupted = Uint8Array.from(tsReencoded);
+    corrupted[512] ^= 0x55;
+    expect(() => decodeWsckCheckpoint(corrupted)).toThrow(/CRC32/i);
+
+    // 3. Pure TS NwpCpuSolver -> TS encodeWsckCheckpoint -> C++ WASM deserializeCheckpoint -> 0.0 float diff!
+    const grid = buildCubedSphereGrid(16, params.radiusM);
+    const surface = generatePlanetSurface(grid, params);
+    const cpu = new NwpCpuSolver(grid, params, { enablePhysics: true, enableHyperdiff: true });
+    cpu.stepMany(6);
+    const geo = extractStaticGeography(grid, surface);
+    const tsBytes = encodeWsckCheckpoint({
+      gridN: grid.N,
+      numCells: grid.numCells,
+      physicsInterval: cpu.physicsInterval,
+      enablePhysics: cpu.enablePhysics,
+      enableHyperdiff: cpu.enableHyperdiff,
+      dtDyn: cpu.dtDyn,
+      nu4: cpu.nu4,
+      simTimeSec: cpu.simTimeSec,
+      prevPsTimeSec: cpu.prevPsTimeSec,
+      stepCount: cpu.stepCount,
+      params,
+      ...geo,
+      state3d: cpu.state3d,
+      surf2d: cpu.surf2d,
+      oceanMixDepth: cpu.oceanMixDepth,
+      prevPs: cpu.prevPs,
+      diag2d: cpu.diag2d,
+    });
+
+    const engFromTs = rt.createEngine();
+    engFromTs.buildGrid(16, createDefaultPlanetParams(1), { enablePhysics: true, enableHyperdiff: true });
+    expect(engFromTs.deserializeCheckpoint(tsBytes)).toBe(true);
+    expect(engFromTs.stepCount).toBe(cpu.stepCount);
+    expect(engFromTs.simTimeSec).toBeCloseTo(cpu.simTimeSec, 9);
+
+    const r2 = engFromTs.packRender2D();
+    const r3 = engFromTs.packRender3D();
+    let maxImportDiff = 0;
+    for (let i = 0; i < cpu.surf2d.length; i++) {
+      maxImportDiff = Math.max(maxImportDiff, Math.abs(r2.surf2d[i] - cpu.surf2d[i]));
+    }
+    for (let i = 0; i < cpu.state3d.length; i++) {
+      maxImportDiff = Math.max(maxImportDiff, Math.abs(r3[i] - cpu.state3d[i]));
+    }
+    expect(maxImportDiff).toBe(0);
+
+    // 4. C++ WSOS Owner Global Slab -> TS decodeOwnerGlobalSlabIntoRenderBuffers matches 2D render fields
+    const slab = engFromTs.exportOwnerGlobalSlab();
+    const outSurf = new Float32Array(grid.numCells * SURF2D_FLOATS);
+    const outDiag = new Float32Array(grid.numCells * DIAG2D_FLOATS);
+    const meta = decodeOwnerGlobalSlabIntoRenderBuffers(slab, grid, outSurf, outDiag);
+    expect(meta.gridN).toBe(16);
+    expect(meta.stepCount).toBe(6);
+    let maxMslpErrPa = 0;
+    let maxT2mErrK = 0;
+    for (let c = 0; c < grid.numCells; c++) {
+      const db = c * DIAG2D_FLOATS;
+      maxMslpErrPa = Math.max(maxMslpErrPa, Math.abs(outDiag[db + 3] - r2.diag2d[db + 3]));
+      maxT2mErrK = Math.max(maxT2mErrK, Math.abs(outDiag[db + 12] - r2.diag2d[db + 12]));
+    }
+    expect(maxMslpErrPa).toBeLessThan(3.5); // 0.05 hPa quantization = +/- 2.5 Pa
+    expect(maxT2mErrK).toBeLessThan(0.02); // 0.01 C quantization
+
+    // 5. applyGeographyToGrid reconstructs valid GeneratedPlanetSurface summary
+    const restoredSurf = applyGeographyToGrid(grid, decoded);
+    expect(restoredSurf.actualOceanFraction).toBeGreaterThan(0.65);
+    expect(restoredSurf.actualOceanFraction).toBeLessThan(0.80);
+
+    engA.destroy();
+    engFromTs.destroy();
   }, 30000);
 });

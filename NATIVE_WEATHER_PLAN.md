@@ -5,8 +5,8 @@
 > 1. **Client-side WebAssembly (`WASM SIMD128` + multi-threaded Web Workers / `pthreads`)** for fast, cross-browser, GPU-independent single-player planet exploration (`weather.html`) and World Owner offline climate testing.
 > 2. **Server-side Native Binaries / Node.js Addons (`x86-64 AVX2 / AVX-512` and `ARM64 NEON`)** for cheap, CPU-only authoritative multi-Realm weather hosting (Minecraft Realms model), sub-minute custom-world spin-ups, fog-of-war local weather stencils, World Owner god-view slabs, and zero-IPC coupling with WindSim's native C++ sailboat physics server ([NATIVE_PHYSICS_PLAN.md](./NATIVE_PHYSICS_PLAN.md)).
 >
-> **Current Status (Phases 0–4 Implemented, Optimized & Verified):**
-> The portable C++17 + Google Highway 12-level Global NWP core (`native/weather/`), Emscripten ST & 4T MT (256 MB SAB) WASM SIMD128 bundles (`public/wasm/windsim_weather_{st,mt}.{mjs,wasm}`), live `weather.html` 3-backend integration (**`GPU (WGSL)` default** · `WASM 4T/1T` · `CPU Ref` + 3-way parity), and Phase 4 multi-Realm server runtime (`nwp_io.{hpp,cpp}`, `weather_feed.{hpp,cpp}`, `bench_realms_server`) are all implemented and verified. For full measured 5-backend benchmark tables (`GPU WGSL`, `Native AVX2 8T/1T`, `WASM 4T/1T`, `JS CPU`), ISA/threading analysis, and Realm server sizing, see **[WEATHER_PERFORMANCE.md](./WEATHER_PERFORMANCE.md)**. Existing `nwpCpu.ts` and `nwpGpu.ts` solvers remain live with all **63/63 Vitest tests** passing.
+> **Current Status (Phases 0–4 + Authoritative Server & Checkpoint UI Implemented & Verified):**
+> The portable C++17 + Google Highway 12-level Global NWP core (`native/weather/`), Emscripten ST & 4T MT (256 MB SAB) WASM SIMD128 bundles (`public/wasm/windsim_weather_{st,mt}.{mjs,wasm}`), live `weather.html` 3-tab World Setup (`New World` · `Load .wsck` · `Connect Server`) + 3-backend integration (**`GPU (WGSL)` default** · `WASM 4T/1T` · `CPU Ref` + 3-way parity), lossless cross-backend `.wsck` export/import, and the standalone zero-dependency Native C++ server (`windsim_weather_server`, Linux `Dockerfile`, `nwp_io.{hpp,cpp}`, `weather_feed.{hpp,cpp}`, `bench_realms_server`) are all implemented and verified. See **[WEATHER_PERFORMANCE.md](./WEATHER_PERFORMANCE.md)** for measured 5-backend benchmarks and **[WEATHER_SERVER.md](./WEATHER_SERVER.md)** for server API & GCP deployment steps. All **64/64 Vitest tests** pass.
 
 ---
 
@@ -304,8 +304,8 @@ Every invariant below combines proven lessons from [WEATHER_NWP.md](./WEATHER_NW
 ## 6. Quick-Start & Planned Build / Verification Commands
 
 ```powershell
-# Verified commands (all 12 Vitest suites / 63 tests passing):
-npm test                   # 63/63 Vitest tests (includes 8 JS NWP + 4 WASM ST/4T weather tests)
+# Verified commands (all 12 Vitest suites / 64 tests passing):
+npm test                   # 64/64 Vitest tests (includes 8 JS NWP + 5 WASM ST/4T & WSCK/WSOS cross-codec tests)
 npm run build              # Strict tsc --noEmit + Vite multi-page build (0 errors)
 npm run bench:weather-cpu  # Phase 0: Per-kernel JS CPU baseline (C48: 503 ms, C64: 844 ms)
 npm run build:weather-wasm # Phase 3: Build ST (232 KB) & 4T MT (267 KB, 256 MB SAB) WASM SIMD128 into public/wasm/

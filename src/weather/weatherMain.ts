@@ -29,6 +29,13 @@ import {
   GlobeRenderer,
 } from './globeRenderer';
 import {
+  applyGeographyToGrid,
+  decodeWsckCheckpoint,
+  encodeWsckCheckpoint,
+  extractStaticGeography,
+  isUiGridResolution,
+} from './nwpCheckpoint';
+import {
   DIAG2D_FLOATS,
   NwpCpuSolver,
   STATE3D_FLOATS,
@@ -44,6 +51,11 @@ import {
   createDefaultPlanetParams,
 } from './planetConfig';
 import { GeneratedPlanetSurface, generatePlanetSurface } from './planetGenerator';
+import {
+  RemoteControlCommand,
+  RemoteServerStatus,
+  RemoteWeatherClient,
+} from './remoteWeatherClient';
 import {
   WasmWeatherEngine,
   WasmWeatherRuntime,
@@ -313,6 +325,18 @@ async function bootstrap(): Promise<void> {
   let wasmUpperAirDirty = true;
   let initialMassKg = 1.0;
 
+  // Remote Authoritative Native Server Monitor state
+  let remoteClient: RemoteWeatherClient | null = null;
+  let remoteWorldVersion = -1;
+  let remotePollInFlight = false;
+  let lastRemotePollMs = 0;
+  let remoteSimTimeSec = 0;
+  let remoteDtDyn = 110.0;
+  let remoteSurf2d: Float32Array | null = null;
+  let remoteDiag2d: Float32Array | null = null;
+  let lastRemoteSlabKb = 0;
+  let lastRemoteRttMs = 0;
+
   let cachedSurf2d: Float32Array | null = null;
   let cachedDiag2d: Float32Array | null = null;
   let probeDir: Vec3 | null = null;
@@ -327,13 +351,14 @@ async function bootstrap(): Promise<void> {
   let previewRafId = 0;
 
   function hasActiveAtmosphere(): boolean {
-    return gpuSolver !== null || wasmSolver !== null || cpuSolver !== null;
+    return gpuSolver !== null || wasmSolver !== null || cpuSolver !== null || remoteClient !== null;
   }
 
   function getActiveDtDyn(): number {
     if (gpuSolver) return gpuSolver.dtDyn;
     if (wasmSolver) return wasmSolver.dtDyn;
     if (cpuSolver) return cpuSolver.dtDyn;
+    if (remoteClient) return remoteDtDyn;
     return 110.0;
   }
 
@@ -341,6 +366,7 @@ async function bootstrap(): Promise<void> {
     if (gpuSolver) return gpuSolver.simTimeSec;
     if (wasmSolver) return wasmSolver.simTimeSec;
     if (cpuSolver) return cpuSolver.simTimeSec;
+    if (remoteClient) return remoteSimTimeSec;
     return 0;
   }
 
@@ -370,11 +396,25 @@ async function bootstrap(): Promise<void> {
     wasmUpperAirDirty = true;
   }
 
+  function disconnectRemoteServer(silent = false): void {
+    remoteClient = null;
+    remoteWorldVersion = -1;
+    remotePollInFlight = false;
+    remoteSurf2d = null;
+    remoteDiag2d = null;
+    if (!silent) {
+      hud.setRemoteServerState(false, 'Disconnected from remote server.');
+    } else {
+      hud.setRemoteServerState(false, '');
+    }
+  }
+
   function teardownAtmosphere(): void {
     buildToken++;
     pendingJumpSteps = 0;
     totalJumpSteps = 0;
     paused = false;
+    disconnectRemoteServer(true);
     destroySolvers();
     cachedSurf2d = null;
     cachedDiag2d = null;
@@ -456,6 +496,7 @@ async function bootstrap(): Promise<void> {
     totalJumpSteps = 0;
     paused = false;
 
+    disconnectRemoteServer(true);
     destroySolvers();
 
     params = { ...newParams };
@@ -548,6 +589,8 @@ async function bootstrap(): Promise<void> {
     let snapSurf2d: Float32Array;
     let snapDiag2d: Float32Array;
     let snapOceanMix: Float32Array | null = null;
+    let snapPrevPs: Float32Array | null = null;
+    let snapPrevPsTime = 0;
     const snapTime = getActiveSimTime();
     let snapStepCount = 0;
     const snapDt = getActiveDtDyn();
@@ -559,6 +602,9 @@ async function bootstrap(): Promise<void> {
       snapState3d = full.state3d;
       snapSurf2d = full.surf2d;
       snapDiag2d = full.diag2d;
+      snapOceanMix = full.oceanMixDepth;
+      snapPrevPs = full.prevPs;
+      snapPrevPsTime = full.prevPsTimeSec;
     } else if (wasmSolver) {
       snapStepCount = wasmSolver.stepCount;
       const { surf2d, diag2d } = wasmSolver.packRender2D();
@@ -572,6 +618,15 @@ async function bootstrap(): Promise<void> {
       snapSurf2d = Float32Array.from(cpuSolver.surf2d);
       snapDiag2d = Float32Array.from(cpuSolver.diag2d);
       snapOceanMix = Float32Array.from(cpuSolver.oceanMixDepth);
+      snapPrevPs = Float32Array.from(cpuSolver.prevPs);
+      snapPrevPsTime = cpuSolver.prevPsTimeSec;
+    } else if (remoteClient) {
+      // Switching to a local compute backend while monitoring remote pulls its exact checkpoint!
+      activeBackend = target;
+      const { bytes } = await remoteClient.downloadCheckpoint();
+      if (myToken !== buildToken) return;
+      await loadCheckpointBytes(bytes, target);
+      return;
     } else {
       return;
     }
@@ -601,6 +656,8 @@ async function bootstrap(): Promise<void> {
       cpuBridge.surf2d.set(snapSurf2d);
       cpuBridge.diag2d.set(snapDiag2d);
       if (snapOceanMix) cpuBridge.oceanMixDepth.set(snapOceanMix);
+      if (snapPrevPs) cpuBridge.prevPs.set(snapPrevPs);
+      cpuBridge.prevPsTimeSec = snapPrevPsTime || snapTime;
       cpuBridge.simTimeSec = snapTime;
       cpuBridge.stepCount = snapStepCount;
 
@@ -644,6 +701,8 @@ async function bootstrap(): Promise<void> {
       cpu.surf2d.set(snapSurf2d);
       cpu.diag2d.set(snapDiag2d);
       if (snapOceanMix) cpu.oceanMixDepth.set(snapOceanMix);
+      if (snapPrevPs) cpu.prevPs.set(snapPrevPs);
+      cpu.prevPsTimeSec = snapPrevPsTime || snapTime;
       cpu.simTimeSec = snapTime;
       cpu.stepCount = snapStepCount;
       cpuSolver = cpu;
@@ -658,6 +717,316 @@ async function bootstrap(): Promise<void> {
     stepsDoneWindow = 0;
     stepsWindowStartMs = performance.now();
     refreshHudFrom2D(snapSurf2d, snapDiag2d, snapTime);
+  }
+
+  function makeCheckpointFilename(resN: number, seed: number, simTimeSec: number): string {
+    const dayStr = String(Math.floor(Math.max(0, simTimeSec) / 86400)).padStart(3, '0');
+    return `windsim_C${resN}_s${seed}_d${dayStr}.wsck`;
+  }
+
+  function triggerBinaryDownload(bytes: Uint8Array, filename: string): void {
+    const copy = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(copy).set(bytes);
+    const blob = new Blob([copy], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
+  /** Capture a lossless "WSCK" v1 checkpoint from whichever backend is currently active. */
+  async function captureActiveCheckpointBytes(): Promise<{ bytes: Uint8Array; filename: string }> {
+    if (remoteClient) {
+      return await remoteClient.downloadCheckpoint();
+    }
+    if (gpuSolver) {
+      const full = await gpuSolver.readbackFullState();
+      const geo = extractStaticGeography(grid, surface);
+      const bytes = encodeWsckCheckpoint({
+        gridN: grid.N,
+        numCells: grid.numCells,
+        physicsInterval: gpuSolver.physicsInterval,
+        enablePhysics: gpuSolver.enablePhysics,
+        enableHyperdiff: gpuSolver.enableHyperdiff,
+        dtDyn: gpuSolver.dtDyn,
+        nu4: gpuSolver.nu4,
+        simTimeSec: gpuSolver.simTimeSec,
+        prevPsTimeSec: full.prevPsTimeSec,
+        stepCount: gpuSolver.stepCount,
+        params,
+        ...geo,
+        state3d: full.state3d,
+        surf2d: full.surf2d,
+        oceanMixDepth: full.oceanMixDepth,
+        prevPs: full.prevPs,
+        diag2d: full.diag2d,
+      });
+      return { bytes, filename: makeCheckpointFilename(grid.N, params.seed, gpuSolver.simTimeSec) };
+    }
+    if (wasmSolver) {
+      const bytes = wasmSolver.serializeCheckpoint();
+      return { bytes, filename: makeCheckpointFilename(grid.N, params.seed, wasmSolver.simTimeSec) };
+    }
+    if (cpuSolver) {
+      const geo = extractStaticGeography(grid, surface);
+      const bytes = encodeWsckCheckpoint({
+        gridN: grid.N,
+        numCells: grid.numCells,
+        physicsInterval: cpuSolver.physicsInterval,
+        enablePhysics: cpuSolver.enablePhysics,
+        enableHyperdiff: cpuSolver.enableHyperdiff,
+        dtDyn: cpuSolver.dtDyn,
+        nu4: cpuSolver.nu4,
+        simTimeSec: cpuSolver.simTimeSec,
+        prevPsTimeSec: cpuSolver.prevPsTimeSec,
+        stepCount: cpuSolver.stepCount,
+        params,
+        ...geo,
+        state3d: cpuSolver.state3d,
+        surf2d: cpuSolver.surf2d,
+        oceanMixDepth: cpuSolver.oceanMixDepth,
+        prevPs: cpuSolver.prevPs,
+        diag2d: cpuSolver.diag2d,
+      });
+      return { bytes, filename: makeCheckpointFilename(grid.N, params.seed, cpuSolver.simTimeSec) };
+    }
+    throw new Error('Launch a simulation first before exporting a checkpoint.');
+  }
+
+  /** Hydrate local GPU / WASM / CPU backend from a lossless "WSCK" v1 binary checkpoint. */
+  async function loadCheckpointBytes(
+    bytes: Uint8Array,
+    preferredBackend?: WeatherBackend,
+  ): Promise<string> {
+    const t0 = performance.now();
+    const ckpt = decodeWsckCheckpoint(bytes);
+    if (!isUiGridResolution(ckpt.gridN)) {
+      throw new Error(`Unsupported UI grid resolution C${ckpt.gridN} (expected C48, C64, or C96).`);
+    }
+
+    const myToken = ++buildToken;
+    pendingJumpSteps = 0;
+    totalJumpSteps = 0;
+    paused = false;
+
+    const targetBackend = preferredBackend ?? activeBackend;
+    if (targetBackend === 'wasm') {
+      await ensureWasmRuntime();
+      if (myToken !== buildToken) return 'Cancelled.';
+    }
+
+    disconnectRemoteServer(true);
+    destroySolvers();
+
+    activeBackend = targetBackend;
+    resolution = ckpt.gridN;
+    params = { ...ckpt.params };
+    grid = getOrBuildGrid(resolution, params.radiusM);
+    surface = applyGeographyToGrid(grid, ckpt);
+
+    if (activeBackend === 'gpu') {
+      const cpuBridge = new NwpCpuSolver(grid, params, {
+        dtDyn: ckpt.dtDyn,
+        physicsInterval: ckpt.physicsInterval,
+        enablePhysics: ckpt.enablePhysics,
+        enableHyperdiff: ckpt.enableHyperdiff,
+      });
+      cpuBridge.state3d.set(ckpt.state3d);
+      cpuBridge.surf2d.set(ckpt.surf2d);
+      cpuBridge.diag2d.set(ckpt.diag2d);
+      cpuBridge.oceanMixDepth.set(ckpt.oceanMixDepth);
+      cpuBridge.prevPs.set(ckpt.prevPs);
+      cpuBridge.prevPsTimeSec = ckpt.prevPsTimeSec;
+      cpuBridge.simTimeSec = ckpt.simTimeSec;
+      cpuBridge.stepCount = ckpt.stepCount;
+
+      const solver = await NwpGpuSolver.create(renderer.device, grid, params, {
+        dtDyn: ckpt.dtDyn,
+        physicsInterval: ckpt.physicsInterval,
+        enablePhysics: ckpt.enablePhysics,
+        enableHyperdiff: ckpt.enableHyperdiff,
+      });
+      if (myToken !== buildToken) {
+        solver.destroy();
+        return 'Cancelled.';
+      }
+      gpuSolver = solver;
+      gpuSolver.uploadFromCpu(cpuBridge);
+      renderer.bindSolver(gpuSolver, surface.visualElevM);
+      adaptiveMaxSteps = resolution >= 96 ? 6 : 12;
+    } else if (activeBackend === 'wasm') {
+      const engine = wasmRuntime!.createEngine();
+      engine.buildGrid(resolution, params, {
+        dtDyn: ckpt.dtDyn,
+        physicsInterval: ckpt.physicsInterval,
+        enablePhysics: ckpt.enablePhysics,
+        enableHyperdiff: ckpt.enableHyperdiff,
+      });
+      if (!engine.deserializeCheckpoint(bytes)) {
+        engine.destroy();
+        throw new Error('WASM C++ engine rejected WSCK checkpoint.');
+      }
+      wasmSolver = engine;
+      renderer.bindWasm(grid, surface.visualElevM, true);
+      const { surf2d, diag2d } = wasmSolver.packRender2D();
+      const state3d = wasmSolver.packRender3D();
+      renderer.uploadWasmFrame(surf2d, diag2d, state3d);
+      wasmUpperAirDirty = false;
+      adaptiveMaxSteps = resolution >= 96 ? 1 : 2;
+    } else {
+      const cpu = new NwpCpuSolver(grid, params, {
+        dtDyn: ckpt.dtDyn,
+        physicsInterval: ckpt.physicsInterval,
+        enablePhysics: ckpt.enablePhysics,
+        enableHyperdiff: ckpt.enableHyperdiff,
+      });
+      cpu.state3d.set(ckpt.state3d);
+      cpu.surf2d.set(ckpt.surf2d);
+      cpu.diag2d.set(ckpt.diag2d);
+      cpu.oceanMixDepth.set(ckpt.oceanMixDepth);
+      cpu.prevPs.set(ckpt.prevPs);
+      cpu.prevPsTimeSec = ckpt.prevPsTimeSec;
+      cpu.simTimeSec = ckpt.simTimeSec;
+      cpu.stepCount = ckpt.stepCount;
+      cpuSolver = cpu;
+      renderer.bindWasm(grid, surface.visualElevM, true);
+      renderer.uploadWasmFrame(cpuSolver.surf2d, cpuSolver.diag2d, cpuSolver.state3d);
+      wasmUpperAirDirty = false;
+      adaptiveMaxSteps = 1;
+    }
+
+    const sum = summarizeGlobalState(grid, ckpt.surf2d, ckpt.diag2d, ckpt.simTimeSec, params);
+    initialMassKg = sum.totalMassKg;
+    cachedSurf2d = Float32Array.from(ckpt.surf2d);
+    cachedDiag2d = Float32Array.from(ckpt.diag2d);
+
+    hud.syncFromLoadedWorld(params, resolution, makePreviewSummary(grid, surface, resolution));
+    hud.setBackendState(activeBackend, backendShortLabel(activeBackend));
+    hud.setAtmosphereActive(true, paused);
+    hud.setJumpStatus('');
+    refreshHudFrom2D(cachedSurf2d, cachedDiag2d, ckpt.simTimeSec);
+
+    const ms = performance.now() - t0;
+    const mb = (bytes.byteLength / (1024 * 1024)).toFixed(2);
+    const dayStr = (ckpt.simTimeSec / 86400).toFixed(2);
+    return `Loaded WSCK (${mb} MB in ${ms.toFixed(0)} ms): C${ckpt.gridN} · Day ${dayStr} · Step ${ckpt.stepCount} on ${backendShortLabel(activeBackend)}`;
+  }
+
+  function formatRemoteServerBanner(st: RemoteServerStatus, slabKb: number, rttMs: number): string {
+    const srv = st.server;
+    const spd = srv.paused
+      ? 'PAUSED'
+      : srv.targetSpeedRt <= 0
+        ? `MAX (${srv.effectiveRt.toFixed(0)}× RT)`
+        : `${srv.targetSpeedRt.toFixed(0)}× RT (${srv.effectiveRt.toFixed(1)}× actual)`;
+    return [
+      `LIVE ${srv.target} (${srv.threads}T) · C${st.world.gridN} · ${spd}`,
+      `Step ${st.world.stepCount} · ${srv.msPerStep.toFixed(1)} ms/st · ${srv.persistentRamMb.toFixed(1)} MB RAM`,
+      `Owner Slab: ${slabKb.toFixed(0)} KB @ ${rttMs.toFixed(0)} ms RTT`,
+    ].join('\n');
+  }
+
+  /** Sync geography + latest WSOS Owner God-View slab from connected windsim_weather_server. */
+  async function syncRemoteServerFrame(client: RemoteWeatherClient, forceGeo = false): Promise<void> {
+    if (remotePollInFlight || client !== remoteClient) return;
+    remotePollInFlight = true;
+    try {
+      const { status, latencyMs } = await client.fetchStatus();
+      if (client !== remoteClient) return;
+
+      const srvN = status.world.gridN;
+      if (!isUiGridResolution(srvN)) {
+        throw new Error(`Server grid C${srvN} is outside UI resolutions (C48/C64/C96).`);
+      }
+
+      const needGeo =
+        forceGeo ||
+        status.server.worldVersion !== remoteWorldVersion ||
+        !remoteSurf2d ||
+        !remoteDiag2d ||
+        resolution !== srvN;
+
+      if (needGeo) {
+        const geoPkt = await client.fetchGeography();
+        if (client !== remoteClient) return;
+        resolution = srvN;
+        params = { ...status.world.params };
+        grid = getOrBuildGrid(resolution, params.radiusM);
+        surface = applyGeographyToGrid(grid, geoPkt.geo);
+        remoteSurf2d = new Float32Array(grid.numCells * SURF2D_FLOATS);
+        remoteDiag2d = new Float32Array(grid.numCells * DIAG2D_FLOATS);
+        remoteWorldVersion = geoPkt.worldVersion;
+        initialMassKg = status.summary.totalMassKg > 0 ? status.summary.totalMassKg : 1.0;
+
+        renderer.bindWasm(grid, surface.visualElevM, true);
+        hud.syncFromLoadedWorld(params, resolution, makePreviewSummary(grid, surface, resolution));
+        hud.setAtmosphereActive(true, status.server.paused);
+      }
+
+      const slabMeta = await client.fetchOwnerSlab(grid, remoteSurf2d!, remoteDiag2d!);
+      if (client !== remoteClient) return;
+
+      remoteSimTimeSec = slabMeta.simTimeSec;
+      remoteDtDyn = status.world.dtDyn;
+      lastRemoteSlabKb = slabMeta.bytes / 1024;
+      lastRemoteRttMs = latencyMs + slabMeta.latencyMs;
+
+      renderer.uploadWasmFrame(remoteSurf2d!, remoteDiag2d!, null);
+      cachedSurf2d = remoteSurf2d;
+      cachedDiag2d = remoteDiag2d;
+
+      const massDrift = 0;
+      hud.updateTelemetry(
+        status.summary,
+        massDrift,
+        fpsSmooth,
+        status.server.stepsPerSec,
+        grid.N,
+      );
+      hud.drawZonalChart(
+        computeZonalProfile(grid, remoteDiag2d!, status.summary.declDeg, status.summary.itczLatDeg),
+      );
+      if (probeDir) {
+        hud.updateProbe(
+          buildProbeData(probeDir, grid, surface, remoteSurf2d!, remoteDiag2d!, remoteSimTimeSec, params),
+        );
+      }
+      hud.setRemoteServerState(
+        true,
+        formatRemoteServerBanner(status, lastRemoteSlabKb, lastRemoteRttMs),
+        status.server.paused,
+        status.server.targetSpeedRt,
+      );
+    } finally {
+      remotePollInFlight = false;
+    }
+  }
+
+  async function connectToRemoteServer(url: string, token: string): Promise<boolean> {
+    if (remoteClient) {
+      disconnectRemoteServer(false);
+      applyLandmassPreview(params, resolution);
+      return false;
+    }
+    const cleanUrl = url.trim();
+    if (!cleanUrl) throw new Error('Enter a server URL (e.g. http://localhost:8787).');
+    const client = new RemoteWeatherClient(cleanUrl, token);
+    // Probe status first before tearing down local solver
+    await client.fetchStatus();
+
+    buildToken++;
+    pendingJumpSteps = 0;
+    totalJumpSteps = 0;
+    destroySolvers();
+    remoteClient = client;
+    remoteWorldVersion = -1;
+    await syncRemoteServerFrame(client, true);
+    lastRemotePollMs = performance.now();
+    return true;
   }
 
   async function runThreeWayParity(): Promise<string> {
@@ -907,6 +1276,89 @@ async function bootstrap(): Promise<void> {
       },
       onRunParityCheck: runThreeWayParity,
       onRunGpuProfile: runActiveProfile,
+      onExportCheckpoint: async () => {
+        const t0 = performance.now();
+        const { bytes, filename } = await captureActiveCheckpointBytes();
+        triggerBinaryDownload(bytes, filename);
+        const ms = performance.now() - t0;
+        const mb = (bytes.byteLength / (1024 * 1024)).toFixed(2);
+        return `Exported ${filename} (${mb} MB in ${ms.toFixed(0)} ms)`;
+      },
+      onImportCheckpoint: async (bytes) => {
+        return await loadCheckpointBytes(bytes);
+      },
+      onPreviewCheckpoint: (bytes, filename) => {
+        const ckpt = decodeWsckCheckpoint(bytes);
+        if (!isUiGridResolution(ckpt.gridN)) {
+          throw new Error(`Unsupported UI grid resolution C${ckpt.gridN} (expected C48, C64, or C96).`);
+        }
+        const previewGrid = getOrBuildGrid(ckpt.gridN, ckpt.params.radiusM);
+        const previewSurface = applyGeographyToGrid(previewGrid, ckpt);
+        grid = previewGrid;
+        surface = previewSurface;
+        renderer.bindPreview(previewGrid, previewSurface);
+        hud.updatePreviewSummary(makePreviewSummary(previewGrid, previewSurface, ckpt.gridN));
+        if (probeDir) {
+          hud.updateProbe(buildPreviewProbeData(probeDir, previewGrid, previewSurface));
+        }
+        return {
+          filename,
+          byteLength: bytes.byteLength,
+          gridN: ckpt.gridN,
+          seed: ckpt.params.seed,
+          simTimeSec: ckpt.simTimeSec,
+          stepCount: ckpt.stepCount,
+          oceanFraction: previewSurface.actualOceanFraction,
+          axialTiltDeg: ckpt.params.axialTiltDeg,
+          yearDays: ckpt.params.yearDays,
+          diurnalCycle: ckpt.params.diurnalCycle,
+          enablePhysics: ckpt.enablePhysics,
+        };
+      },
+      onClearCheckpointPreview: () => {
+        applyLandmassPreview(params, resolution);
+      },
+      onResumeCheckpoint: async (bytes, backend) => {
+        return await loadCheckpointBytes(bytes, backend);
+      },
+      onProbeServer: async (url, token) => {
+        const cleanUrl = url.trim();
+        if (!cleanUrl) throw new Error('Enter a server URL (e.g. http://127.0.0.1:8787).');
+        const client = new RemoteWeatherClient(cleanUrl, token);
+        return await client.fetchStatus();
+      },
+      onServerConnectToggle: async (url, token) => {
+        return await connectToRemoteServer(url, token);
+      },
+      onServerPushLocal: async (url, token) => {
+        if (remoteClient) {
+          throw new Error('Disconnect remote monitor (or pull locally) before pushing a local state.');
+        }
+        const t0 = performance.now();
+        const { bytes } = await captureActiveCheckpointBytes();
+        const client = new RemoteWeatherClient(url, token);
+        const status = await client.uploadCheckpoint(bytes);
+        const ms = performance.now() - t0;
+        const mb = (bytes.byteLength / (1024 * 1024)).toFixed(2);
+        const dayStr = (status.world.simTimeSec / 86400).toFixed(2);
+        return `Pushed ${mb} MB WSCK to ${status.server.target} (${status.server.threads}T) in ${ms.toFixed(0)} ms → C${status.world.gridN} Day ${dayStr} Step ${status.world.stepCount}`;
+      },
+      onServerPullToLocal: async (url, token) => {
+        const client = remoteClient ?? new RemoteWeatherClient(url, token);
+        const { bytes } = await client.downloadCheckpoint();
+        return await loadCheckpointBytes(bytes);
+      },
+      onServerControl: async (cmd: RemoteControlCommand) => {
+        if (!remoteClient) return;
+        const st = await remoteClient.sendControl(cmd);
+        hud.setRemoteServerState(
+          true,
+          formatRemoteServerBanner(st, lastRemoteSlabKb, lastRemoteRttMs),
+          st.server.paused,
+          st.server.targetSpeedRt,
+        );
+        void syncRemoteServerFrame(remoteClient, false);
+      },
     },
   );
 
@@ -947,7 +1399,27 @@ async function bootstrap(): Promise<void> {
     fpsSmooth = fpsSmooth * 0.9 + (1000.0 / rawFrameMs) * 0.1;
     frameMsSmooth = frameMsSmooth * 0.85 + rawFrameMs * 0.15;
 
-    if (hasActiveAtmosphere() && !profilingActive) {
+    if (remoteClient) {
+      // Live Server Monitor mode — poll Owner God-View slab (~1.5 Hz) & render 3D WebGPU globe
+      if (!remotePollInFlight && nowMs - lastRemotePollMs >= 650) {
+        lastRemotePollMs = nowMs;
+        const cli = remoteClient;
+        syncRemoteServerFrame(cli, false).catch((err) => {
+          if (cli === remoteClient) {
+            hud.setCheckpointStatus(`Server poll warning: ${String(err)}`);
+          }
+        });
+      }
+      const sun = computeSunDirection(getActiveSimTime(), params);
+      renderer.render(
+        canvas,
+        dtFrame,
+        renderOpts,
+        sun,
+        (params.axialTiltDeg * Math.PI) / 180.0,
+        probeDir,
+      );
+    } else if (hasActiveAtmosphere() && !profilingActive) {
       const tEnc0 = performance.now();
       const hardMaxSteps =
         activeBackend === 'gpu'

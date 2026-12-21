@@ -75,9 +75,17 @@ else()
         target_compile_options(windsim_weather PUBLIC -O3 -Wall -Wextra)
     endif()
 
+    find_package(Threads REQUIRED)
+
     add_executable(bench_nwp_hwy weather/bench_nwp_hwy.cpp)
     target_link_libraries(bench_nwp_hwy PRIVATE windsim_weather)
 
     add_executable(bench_realms_server weather/bench_realms_server.cpp)
     target_link_libraries(bench_realms_server PRIVATE windsim_weather)
+
+    add_executable(windsim_weather_server weather/weather_server.cpp)
+    target_link_libraries(windsim_weather_server PRIVATE windsim_weather Threads::Threads)
+    if (WIN32)
+        target_link_libraries(windsim_weather_server PRIVATE ws2_32)
+    endif()
 endif()

@@ -1,0 +1,57 @@
+# Multi-stage Linux build for WindSim's authoritative Native C++17 + Google Highway Weather Server.
+# Uses Clang + Google Highway HWY_DYNAMIC_DISPATCH so a single x86-64 container image automatically
+# dispatches AVX-512 (HWY_AVX3_ZEN4 / HWY_AVX3) on Zen 4 / Sapphire Rapids GCP VMs (c3 / c4 / c3d),
+# AVX2 on older x86-64 VMs (e2 / n2 / n2d), or NEON on ARM64 VMs (t2a / c4a).
+#
+# Build locally or via Google Cloud Build:
+#   docker build -f docker/Dockerfile.weather-server -t windsim-weather-server .
+# Run locally (with persistent checkpoint volume):
+#   docker run --rm -p 8787:8787 -v "$(pwd)/data:/data" \
+#     -e WINDSIM_AUTOSAVE=/data/world.wsck -e WINDSIM_CHECKPOINT=/data/world.wsck \
+#     windsim-weather-server --threads 4 --speed 24
+
+FROM debian:bookworm-slim AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    clang \
+    cmake \
+    ninja-build \
+    libomp-dev \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY native/ ./native/
+COPY third_party/highway/ ./third_party/highway/
+
+RUN cmake -S native -B native/build/linux_release -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_COMPILER=clang++ \
+    && cmake --build native/build/linux_release --target windsim_weather_server bench_nwp_hwy bench_realms_server \
+    && strip native/build/linux_release/windsim_weather_server
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libomp5 \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 10001 -m windsim \
+    && mkdir -p /data && chown windsim:windsim /data
+
+COPY --from=builder /src/native/build/linux_release/windsim_weather_server /usr/local/bin/windsim_weather_server
+
+USER windsim
+WORKDIR /data
+EXPOSE 8787
+
+ENV WINDSIM_HOST=0.0.0.0 \
+    WINDSIM_PORT=8787
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:${WINDSIM_PORT}/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/windsim_weather_server"]
+CMD ["--grid", "64", "--speed", "24"]

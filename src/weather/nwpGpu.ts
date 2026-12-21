@@ -95,6 +95,7 @@ export class NwpGpuSolver {
 
   // Staging buffers for serialized async readbacks
   private readonly readSurfBuffer: GPUBuffer;
+  private readonly readSurfSlot3Buffer: GPUBuffer;
   private readonly readDiagBuffer: GPUBuffer;
   private readonly readState0Buffer: GPUBuffer;
 
@@ -211,6 +212,11 @@ export class NwpGpuSolver {
     // Readback staging buffers
     this.readSurfBuffer = device.createBuffer({
       label: 'nwp-readSurf',
+      size: this.surfSlotBytes,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    this.readSurfSlot3Buffer = device.createBuffer({
+      label: 'nwp-readSurfSlot3',
       size: this.surfSlotBytes,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
@@ -382,11 +388,19 @@ export class NwpGpuSolver {
     );
   }
 
+  public get prevPsTimeSec(): number {
+    return this.prevBaroSec;
+  }
+
+  public set prevPsTimeSec(v: number) {
+    this.prevBaroSec = v;
+  }
+
   /** Upload initial state from a CPU solver snapshot (guarantees identical initial conditions!) */
   public uploadFromCpu(cpu: NwpCpuSolver): void {
     this.simTimeSec = cpu.simTimeSec;
     this.stepCount = cpu.stepCount;
-    this.prevBaroSec = cpu.simTimeSec;
+    this.prevBaroSec = cpu.prevPsTimeSec;
     this.params = { ...cpu.params };
     this.uploadDynamicsUniforms();
 
@@ -407,7 +421,9 @@ export class NwpGpuSolver {
     // Also initialize barometer prevPs (.y) and ocean mixed-layer depth (.z) in surfPool slot 3
     const slot3Init = new Float32Array(this.grid.numCells * SURF2D_FLOATS);
     for (let c = 0; c < this.grid.numCells; c++) {
-      slot3Init[c * SURF2D_FLOATS + 1] = cpu.surf2d[c * SURF2D_FLOATS + 0];
+      const prevPsVal = cpu.prevPs[c];
+      slot3Init[c * SURF2D_FLOATS + 1] =
+        prevPsVal > 0 ? prevPsVal : cpu.surf2d[c * SURF2D_FLOATS + 0];
       slot3Init[c * SURF2D_FLOATS + 2] = cpu.oceanMixDepth[c];
     }
     this.device.queue.writeBuffer(
@@ -688,22 +704,35 @@ export class NwpGpuSolver {
     return task;
   }
 
-  /** Serialized async readback of full 3D state slot 0 (for CPU vs GPU parity benchmark) */
+  /** Serialized async readback of full lossless 3D/2D state + slot 3 (hMix & prevPs) for parity & checkpoints */
   public readbackFullState(): Promise<{
     state3d: Float32Array;
     surf2d: Float32Array;
     diag2d: Float32Array;
+    oceanMixDepth: Float32Array;
+    prevPs: Float32Array;
+    prevPsTimeSec: number;
   }> {
     const empty = () => ({
       state3d: new Float32Array(this.grid.numCells * NUM_LEVELS * STATE3D_FLOATS),
       surf2d: new Float32Array(this.grid.numCells * SURF2D_FLOATS),
       diag2d: new Float32Array(this.grid.numCells * DIAG2D_FLOATS),
+      oceanMixDepth: new Float32Array(this.grid.numCells),
+      prevPs: new Float32Array(this.grid.numCells),
+      prevPsTimeSec: this.prevBaroSec,
     });
     const task = this.readbackQueue.then(async () => {
       if (this.destroyed) return empty();
       const enc = this.device.createCommandEncoder({ label: 'nwp-readback-full' });
       enc.copyBufferToBuffer(this.statePoolBuffer, 0, this.readState0Buffer, 0, this.stateSlotBytes);
       enc.copyBufferToBuffer(this.surfPoolBuffer, 0, this.readSurfBuffer, 0, this.surfSlotBytes);
+      enc.copyBufferToBuffer(
+        this.surfPoolBuffer,
+        this.surfSlotBytes * 3,
+        this.readSurfSlot3Buffer,
+        0,
+        this.surfSlotBytes,
+      );
       enc.copyBufferToBuffer(this.diag2dBuffer, 0, this.readDiagBuffer, 0, this.diagBytes);
       this.device.queue.submit([enc.finish()]);
 
@@ -711,6 +740,7 @@ export class NwpGpuSolver {
         await Promise.all([
           this.readState0Buffer.mapAsync(GPUMapMode.READ),
           this.readSurfBuffer.mapAsync(GPUMapMode.READ),
+          this.readSurfSlot3Buffer.mapAsync(GPUMapMode.READ),
           this.readDiagBuffer.mapAsync(GPUMapMode.READ),
         ]);
       } catch (err) {
@@ -720,11 +750,28 @@ export class NwpGpuSolver {
       if (this.destroyed) return empty();
       const state3d = new Float32Array(this.readState0Buffer.getMappedRange().slice(0));
       const surf2d = new Float32Array(this.readSurfBuffer.getMappedRange().slice(0));
+      const slot3 = new Float32Array(this.readSurfSlot3Buffer.getMappedRange().slice(0));
       const diag2d = new Float32Array(this.readDiagBuffer.getMappedRange().slice(0));
       this.readState0Buffer.unmap();
       this.readSurfBuffer.unmap();
+      this.readSurfSlot3Buffer.unmap();
       this.readDiagBuffer.unmap();
-      return { state3d, surf2d, diag2d };
+
+      const n = this.grid.numCells;
+      const oceanMixDepth = new Float32Array(n);
+      const prevPs = new Float32Array(n);
+      for (let c = 0; c < n; c++) {
+        prevPs[c] = slot3[c * SURF2D_FLOATS + 1];
+        oceanMixDepth[c] = slot3[c * SURF2D_FLOATS + 2];
+      }
+      return {
+        state3d,
+        surf2d,
+        diag2d,
+        oceanMixDepth,
+        prevPs,
+        prevPsTimeSec: this.prevBaroSec,
+      };
     });
     this.readbackQueue = task.catch(() => {});
     return task;
@@ -1021,6 +1068,7 @@ export class NwpGpuSolver {
     this.gradBuffer.destroy();
     this.diag2dBuffer.destroy();
     this.readSurfBuffer.destroy();
+    this.readSurfSlot3Buffer.destroy();
     this.readDiagBuffer.destroy();
     this.readState0Buffer.destroy();
     this.physUniformRing.destroy();

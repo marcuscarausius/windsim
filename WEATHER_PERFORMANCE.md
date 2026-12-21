@@ -9,6 +9,7 @@ This document is the empirical performance reference for WindSim's 12-level Glob
 5. **TypeScript CPU Reference (`nwpCpu.ts`, `float64`)** — Archival numerical reference for unit tests and live 3-way `CPU · WASM · GPU` parity verification.
 
 > **Companion Docs:**
+> - **[WEATHER_SERVER.md](./WEATHER_SERVER.md)** — Authoritative Native C++ server (`windsim_weather_server`), lossless `.wsck` checkpointing, live browser Server Monitor/Control panel, and Linux Docker / GCP deployment guide.
 > - **[WEATHER_NWP.md](./WEATHER_NWP.md)** — Numerical methods, 12-level hybrid $\sigma$–$p$ primitive equations, column physics, and WebGPU buffer architecture.
 > - **[NATIVE_WEATHER_PLAN.md](./NATIVE_WEATHER_PLAN.md)** — C++17 + Google Highway implementation plan, Level-Major SoA layout, and Phase 4 Realms I/O & `WeatherFeed` specification.
 
@@ -186,7 +187,7 @@ Additional analytical & conservation checks (all passing in `bench_nwp_hwy.exe` 
 - **Lake-at-Rest (3,500 m Gaussian mountain, 20 steps):** `maxWind = 0.000124 kt`, `massDrift = 1.27e-9`.
 - **Williamson Test Case 2 (solid-body rotation, 1 day / 192 steps):** `eqU = 29.808 m/s`, `massDrift = 8.38e-9`.
 - **Jablonowski–Williamson Baroclinic Wave (`C24`, 9 days):** `minMSLP = 968.6 hPa`, `maxW = 33.9 kt`, `massDrift = 1.30e-8`.
-- **Unit Test Coverage:** **63 / 63 Vitest tests** across 12 suites (including 8 JS NWP + 4 WASM ST/4T weather parity, checkpoint, stencil, and `WeatherFeed` tests).
+- **Unit Test Coverage:** **64 / 64 Vitest tests** across 12 suites (including 8 JS NWP + 5 WASM ST/4T weather parity, byte-exact TS↔C++ `"WSCK"`/`"WSOS"` cross-codec, stencil, and `WeatherFeed` tests).
 
 ---
 
